@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import run_tests as rt
 
 
 def make_case_tree(root: Path) -> None:
-    """构造最小用例树：fixtures 2 例（1 golden + 1 .code/.err/.args/.timeout 全套）、
-    conformance 2 例（1 golden + 1 .ast 快照）。"""
+    """构造最小用例树：fixtures 4 例（plain 黄金、full 侧文件全套、dotted.name 带点词干、
+    byte .bc 快照）、conformance 2 例（tok 黄金 + snap .ast 快照附误导 .out）。"""
     fx = root / "tests" / "fixtures" / "demo"
     fx.mkdir(parents=True)
     (fx / "plain.ms").write_text("print(1)\n", encoding="utf-8")
@@ -25,12 +27,17 @@ def make_case_tree(root: Path) -> None:
     (fx / "full.err").write_text("SyntaxError: boom\nsecond line\n", encoding="utf-8")
     (fx / "full.args").write_text("--trace\n", encoding="utf-8")
     (fx / "full.timeout").write_text("7\n", encoding="utf-8")
+    (fx / "dotted.name.ms").write_text("", encoding="utf-8")
+    (fx / "dotted.name.out").write_text("D\n", encoding="utf-8")
+    (fx / "byte.ms").write_text("1\n", encoding="utf-8")
+    (fx / "byte.bc").write_text("dump\n", encoding="utf-8")
     conf = root / "tests" / "conformance" / "lex"
     conf.mkdir(parents=True)
     (conf / "tok.ms").write_text("1\n", encoding="utf-8")
     (conf / "tok.out").write_text("1\n", encoding="utf-8")
     (conf / "snap.ms").write_text("1\n", encoding="utf-8")
     (conf / "snap.ast").write_text("(module)\n", encoding="utf-8")
+    (conf / "snap.out").write_text("WRONG\n", encoding="utf-8")
 
 
 class TestDiscover(unittest.TestCase):
@@ -47,38 +54,58 @@ class TestDiscover(unittest.TestCase):
             [
                 "conformance/lex/snap",
                 "conformance/lex/tok",
+                "fixtures/demo/byte",
+                "fixtures/demo/dotted.name",
                 "fixtures/demo/full",
                 "fixtures/demo/plain",
             ],
         )
-        snap = cases[0]
+        by_rel = {c.rel: c for c in cases}
+        snap = by_rel["conformance/lex/snap"]
         self.assertEqual(snap.mode, "ast")
-        self.assertEqual(snap.expect_out, "(module)\n")  # .ast 内容即期望（.out 可缺省）
-        full = cases[2]
+        self.assertEqual(snap.expect_out, "(module)\n")  # .ast 内容即期望（.out 误导文件被忽略）
+        byte = by_rel["fixtures/demo/byte"]
+        self.assertEqual(byte.mode, "bc")
+        self.assertEqual(byte.expect_out, "dump\n")
+        dotted = by_rel["fixtures/demo/dotted.name"]
+        self.assertEqual(dotted.mode, "golden")
+        self.assertEqual(dotted.expect_out, "D\n")  # 带点词干：侧文件必须命中 dotted.name.out
+        full = by_rel["fixtures/demo/full"]
         self.assertEqual(full.mode, "golden")
         self.assertEqual(full.args, ["--trace"])
         self.assertEqual(full.timeout, 7.0)
         self.assertEqual(full.expect_code, 3)
         self.assertEqual(full.err_needle, "SyntaxError: boom")
+        plain = by_rel["fixtures/demo/plain"]
+        self.assertEqual(plain.expect_out, "1\n")
 
 
 class TestProbe(unittest.TestCase):
 
     def test_probe_missing(self) -> None:
         import tempfile
+        no_ms_env = {k: v for k, v in os.environ.items() if k != "MS_EXE"}
         with tempfile.TemporaryDirectory() as td:
-            with self.assertRaises(rt.ToolError) as cm:
-                rt.find_ms_exe(None, repo_root=Path(td))
-        self.assertIn("ms executable not found", str(cm.exception))
+            with mock.patch.dict(os.environ, no_ms_env, clear=True):
+                with self.assertRaises(rt.ToolError) as cm:
+                    rt.find_ms_exe(None, repo_root=Path(td))
+            self.assertIn("ms executable not found", str(cm.exception))
+            with self.subTest(explicit="explicit invalid fails fast"):
+                with mock.patch.dict(os.environ, no_ms_env, clear=True):
+                    with self.assertRaises(rt.ToolError) as cm:
+                        rt.find_ms_exe(Path(td) / "nope.exe", repo_root=Path(td))
+                self.assertIn(str(Path(td) / "nope.exe"), str(cm.exception))
 
     def test_probe_build_debug(self) -> None:
         import tempfile
+        no_ms_env = {k: v for k, v in os.environ.items() if k != "MS_EXE"}
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             exe = root / "build" / "Debug" / ("ms.exe" if rt.IS_WINDOWS else "ms")
             exe.parent.mkdir(parents=True)
             exe.write_bytes(b"")
-            self.assertEqual(rt.find_ms_exe(None, repo_root=root), exe)
+            with mock.patch.dict(os.environ, no_ms_env, clear=True):
+                self.assertEqual(rt.find_ms_exe(None, repo_root=root), exe)
 
 
 class TestSidecarParse(unittest.TestCase):

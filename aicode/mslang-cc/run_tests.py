@@ -66,29 +66,29 @@ def parse_code(text: str, default: int) -> int:
 
 def load_sidecars(case: Case, timeout_default: float) -> None:
     """按 test_runner 契约填充期望：.ast/.bc 优先定模式，侧文件解析失败一律回退缺省。"""
-    base = case.path.with_suffix("")
-    ast = base.with_suffix(".ast")
-    bc = base.with_suffix(".bc")
+    # 侧文件一律从 case.path 一步换后缀：链式 with_suffix 会误伤带点词干（a.b.ms → a.ast）
+    ast = case.path.with_suffix(".ast")
+    bc = case.path.with_suffix(".bc")
     if ast.exists():
         case.mode = "ast"
         case.expect_out = normalize_lf(ast.read_text(encoding="utf-8"))
     elif bc.exists():
         case.mode = "bc"
         case.expect_out = normalize_lf(bc.read_text(encoding="utf-8"))
-    out = base.with_suffix(".out")
+    out = case.path.with_suffix(".out")
     if case.mode == "golden" and out.exists():  # ast/bc 模式忽略 .out（期望即快照内容）
         case.expect_out = normalize_lf(out.read_text(encoding="utf-8"))
     case.timeout = timeout_default
-    timeout_file = base.with_suffix(".timeout")
+    timeout_file = case.path.with_suffix(".timeout")
     if timeout_file.exists():
         case.timeout = parse_timeout(timeout_file.read_text(encoding="utf-8"), timeout_default)
-    code_file = base.with_suffix(".code")
+    code_file = case.path.with_suffix(".code")
     if code_file.exists():
         case.expect_code = parse_code(code_file.read_text(encoding="utf-8"), 0)
-    args_file = base.with_suffix(".args")
+    args_file = case.path.with_suffix(".args")
     if args_file.exists():
         case.args = args_file.read_text(encoding="utf-8").split()
-    err_file = base.with_suffix(".err")
+    err_file = case.path.with_suffix(".err")
     if err_file.exists():
         needle = normalize_lf(err_file.read_text(encoding="utf-8")).split("\n", 1)[0]
         case.err_needle = needle if needle else None
@@ -114,21 +114,27 @@ def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]
 
 
 def find_ms_exe(explicit: Path | None, repo_root: Path) -> Path:
-    """探测优先级：--ms > 环境变量 MS_EXE > build/Debug > build。"""
-    candidates: list[Path] = []
+    """探测优先级：--ms > 环境变量 MS_EXE > build/Debug > build；--ms 显式给出但无效立即失败。"""
+    build_debug = repo_root / "build" / "Debug" / MS_EXE_NAME
+    build_root = repo_root / "build" / MS_EXE_NAME
     if explicit is not None:
-        candidates.append(explicit)
+        if not explicit.is_file():
+            raise ToolError(f"ms executable not found at {explicit}")
+        return explicit
+    candidates: list[Path] = []
     env = os.environ.get("MS_EXE")
     if env:
-        candidates.append(Path(env))
-    candidates.append(repo_root / "build" / "Debug" / MS_EXE_NAME)
-    candidates.append(repo_root / "build" / MS_EXE_NAME)
+        candidates.append(Path(env))  # 环境变量仅是提示，无效则继续尝试 build 候选
+    candidates.append(build_debug)
+    candidates.append(build_root)
     for cand in candidates:
         if cand.is_file():
             return cand
     raise ToolError(
-        "ms executable not found; build it first "
-        "(cmake --preset msvc && cmake --build build --config Debug) or pass --ms PATH"
+        "ms executable not found; tried MS_EXE hint and build paths:\n"
+        f"  {build_debug}\n"
+        f"  {build_root}\n"
+        "build it first (cmake --build build --config Debug) or pass --ms PATH"
     )
 
 
@@ -138,11 +144,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("patterns", nargs="*", help="substring or glob match on case rel path")
     parser.add_argument(
-        "-k", dest="k_expr", metavar="EXPR", help="boolean filter: and/or/not, parens, bare substrings"
+        "-k", dest="k_expr", metavar="EXPR",
+        help="boolean filter: and/or/not, parens, bare substrings"
     )
     parser.add_argument("--fixtures", action="store_true", help="restrict to tests/fixtures")
     parser.add_argument("--conformance", action="store_true", help="restrict to tests/conformance")
-    parser.add_argument("--update", action="store_true", help="write/fix golden files (.ast/.bc skipped)")
+    parser.add_argument(
+        "--update", action="store_true",
+        help="write/fix golden files (.ast/.bc skipped)"
+    )
     parser.add_argument("--format", choices=("human", "json"), default="human")
     parser.add_argument("--ms", type=Path, default=None, help="explicit path to ms executable")
     parser.add_argument("--list", action="store_true", help="list matching cases and exit")
