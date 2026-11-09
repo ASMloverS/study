@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,7 +64,10 @@ class CaseResult:
     duration_ms: int = 0
     exit_code: int | None = None
     diff: DiffInfo | None = None
-    updates: list[str] = field(default_factory=list)  # --update 文件动作（Task 3）
+    raw_stdout: str = ""  # 实际输出（截断+LF 归一）：--update 同步 golden 的数据源
+    raw_stderr: str = ""
+    raw_exit: int | None = None
+    updates: list[str] = field(default_factory=list)  # --update 文件动作
 
 
 def normalize_lf(text: str) -> str:
@@ -159,8 +164,91 @@ def match_pattern(rel: str, pattern: str) -> bool:
     return pattern in rel
 
 
+def compile_k(expr: str) -> Callable[[str], bool]:
+    """pytest 风格布尔表达式：and/or/not、括号、裸项=子串。语法错抛 ToolError。"""
+    tokens = _tokenize_k(expr)
+    if not tokens:
+        raise ToolError(f"empty -k expression: {expr!r}")
+    pos = 0
+
+    def peek() -> str | None:
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take() -> str:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ToolError(f"unexpected end of -k expression: {expr!r}")
+        tok = tokens[pos]
+        pos += 1
+        return tok
+
+    def parse_or() -> Callable[[str], bool]:
+        left = parse_and()
+        while peek() == "or":
+            take()
+            right = parse_and()
+            left = (lambda l, r: lambda s: l(s) or r(s))(left, right)
+        return left
+
+    def parse_and() -> Callable[[str], bool]:
+        left = parse_not()
+        while peek() == "and":
+            take()
+            right = parse_not()
+            left = (lambda l, r: lambda s: l(s) and r(s))(left, right)
+        return left
+
+    def parse_not() -> Callable[[str], bool]:
+        if peek() == "not":
+            take()
+            inner = parse_not()
+            return (lambda f: lambda s: not f(s))(inner)
+        return parse_atom()
+
+    def parse_atom() -> Callable[[str], bool]:
+        tok = peek()
+        if tok is None:
+            raise ToolError(f"unexpected end of -k expression: {expr!r}")
+        if tok == "(":
+            take()
+            inner = parse_or()
+            if take() != ")":
+                raise ToolError(f"missing ')' in -k expression: {expr!r}")
+            return inner
+        if tok in ("and", "or", "not", ")"):
+            raise ToolError(f"unexpected {tok!r} in -k expression: {expr!r}")
+        take()
+        return (lambda t: lambda s: t in s)(tok)
+
+    pred = parse_or()
+    if pos != len(tokens):
+        raise ToolError(f"trailing tokens in -k expression: {expr!r}")
+    return pred
+
+
+def _tokenize_k(expr: str) -> list[str]:
+    """括号单字符切分 + 空白分隔词元（and/or/not 关键字由语法层判定）。"""
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in expr:
+        if ch in "()":
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            tokens.append(ch)
+        elif ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def filter_cases(cases: list[Case], args: argparse.Namespace) -> list[Case]:
-    """PATTERN（OR 组合）+ 类别过滤 + -k（Task 3 接入）；条件组间 AND。零匹配由 main 判定。"""
+    """PATTERN（OR 组合）+ 类别过滤 + -k 布尔表达式；条件组间 AND。零匹配由 main 判定。"""
     out = cases
     if args.patterns:
         out = [c for c in out if any(match_pattern(c.rel, p) for p in args.patterns)]
@@ -172,7 +260,8 @@ def filter_cases(cases: list[Case], args: argparse.Namespace) -> list[Case]:
             keep.add("conformance")
         out = [c for c in out if c.rel.split("/", 1)[0] in keep]
     if args.k_expr:
-        raise ToolError("-k expression support arrives in Task 3")  # Task 3 替换
+        pred = compile_k(args.k_expr)
+        out = [c for c in out if pred(c.rel)]
     return out
 
 
@@ -227,7 +316,8 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     stdout = normalize_lf(proc.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
     stderr = normalize_lf(proc.stderr[:OUTPUT_CAP].decode("utf-8", errors="replace"))
     result = CaseResult(case=case, status="pass", duration_ms=duration_ms,
-                        exit_code=proc.returncode)
+                        exit_code=proc.returncode, raw_stdout=stdout, raw_stderr=stderr,
+                        raw_exit=proc.returncode)
     if case.expect_out is None:
         result.status = "fail"
         result.reason = "missing golden (.out)"
@@ -249,9 +339,51 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     return result
 
 
-def human_report(results: list[CaseResult], total_duration: float) -> None:
+def update_golden(case_path: Path, stdout: str, exit_code: int, stderr: str,
+                  fix_err: bool = True) -> list[str]:
+    """--update 决策：.out 恒同步；.code 非 0 写/为 0 删；.err 为路径无关子串针，
+    仅 fix_err（用例失败需修复）且针缺失/失效时以实际首行重建，绿树零改写。"""
+    actions: list[str] = []
+    out = case_path.with_suffix(".out")
+    if not out.exists() or out.read_text(encoding="utf-8") != stdout:
+        out.write_text(stdout, encoding="utf-8", newline="\n")
+        actions.append(f"wrote {out.name}")
+    code = case_path.with_suffix(".code")
+    if exit_code != 0:
+        if not code.exists() or code.read_text(encoding="utf-8").strip() != str(exit_code):
+            code.write_text(f"{exit_code}\n", encoding="utf-8", newline="\n")
+            actions.append(f"wrote {code.name}")
+    elif code.exists():
+        code.unlink()
+        actions.append(f"removed {code.name}")
+    err = case_path.with_suffix(".err")
+    if fix_err:
+        if stderr:
+            needle = stderr.split("\n", 1)[0]
+            current = err.read_text(encoding="utf-8").split("\n", 1)[0] if err.exists() else None
+            if current is None or not needle_hit(current, stderr):
+                err.write_text(needle + "\n", encoding="utf-8", newline="\n")
+                actions.append(f"wrote {err.name}")
+        elif err.exists():
+            err.unlink()
+            actions.append(f"removed {err.name}")
+    return actions
+
+
+def human_report(results: list[CaseResult], total_duration: float, update: bool = False) -> None:
     for r in results:
-        if r.status == "pass":
+        if update:
+            # --update 模式以文件动作行代替 PASS/FAIL；未被更新的失败仍走 FAIL 块
+            if r.reason == "skipped-update":
+                print(f"skipped (snapshot) {r.case.rel}")
+                continue
+            if r.updates:
+                print(f"{r.case.rel}: {'; '.join(r.updates)}")
+                continue
+            if r.status == "pass":
+                print(f"unchanged {r.case.rel}")
+                continue
+        elif r.status == "pass":
             print(f"PASS {r.case.rel}")
             continue
         line = f"FAIL {r.case.rel}: {r.reason}"
@@ -268,6 +400,37 @@ def human_report(results: list[CaseResult], total_duration: float) -> None:
     errors = sum(1 for r in results if r.status == "error")
     print(f"{passed} passed, {failed} failed, {timed_out} timeout, {errors} error"
           f" in {total_duration:.2f}s")
+
+
+def json_report(results: list[CaseResult], total_duration: float, update: bool) -> str:
+    payload = {
+        "summary": {
+            "total": len(results),
+            "passed": sum(1 for r in results if r.status == "pass"),
+            "failed": sum(1 for r in results if r.status == "fail"),
+            "timeout": sum(1 for r in results if r.status == "timeout"),
+            "error": sum(1 for r in results if r.status == "error"),
+            "duration_s": round(total_duration, 3),
+            "update": update,
+        },
+        "cases": [
+            {
+                "name": r.case.rel,
+                "status": r.status,
+                "reason": r.reason or None,
+                "duration_ms": r.duration_ms,
+                "exit_code": r.exit_code,
+                "diff": (
+                    {"line": r.diff.line, "expected": r.diff.expected, "actual": r.diff.actual}
+                    if r.diff
+                    else None
+                ),
+                "updates": r.updates or None,
+            }
+            for r in results
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -308,14 +471,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(case.rel)
             return 0
         ms_exe = find_ms_exe(args.ms, repo_root)  # --list 无需 ms.exe（保持 Task 1 不变式）
-        if args.format == "json":
-            raise ToolError("json format arrives in Task 3")  # Task 3 替换
         results: list[CaseResult] = []
         start = time.monotonic()
         for case in matched:
-            results.append(run_case(ms_exe, case))
+            if args.update and case.mode != "golden":
+                results.append(CaseResult(case=case, status="pass", reason="skipped-update"))
+                continue
+            result = run_case(ms_exe, case)
+            if args.update and result.status in ("pass", "fail"):
+                # 以实际输出同步 golden；timeout/error 的产物不可信，不更新。
+                # .err 为子串针：仅在用例失败需修复时重建（fix_err），绿树零改写
+                result.updates = update_golden(case.path, result.raw_stdout, result.raw_exit or 0,
+                                               result.raw_stderr, fix_err=result.status == "fail")
+            results.append(result)
         total = time.monotonic() - start
-        human_report(results, total)
+        if args.format == "json":
+            print(json_report(results, total, args.update))
+        else:
+            human_report(results, total, update=args.update)
         return 0 if all(r.status == "pass" for r in results) else 1
     except ToolError as exc:
         print(f"error: {exc}", file=sys.stderr)

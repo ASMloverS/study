@@ -197,5 +197,70 @@ class TestRunCase(unittest.TestCase):
         self.assertTrue(callable(rt.run_case))
 
 
+class TestKExpr(unittest.TestCase):
+
+    def test_truth_table(self) -> None:
+        pred = rt.compile_k("class and not mro")
+        self.assertTrue(pred("fixtures/class/animal"))
+        self.assertFalse(pred("fixtures/class/mro_basic"))
+        pred = rt.compile_k("class or gen")
+        self.assertTrue(pred("fixtures/gen/fib"))
+        self.assertFalse(pred("conformance/03-expr"))
+        pred = rt.compile_k("(class or gen) and not bc")
+        self.assertFalse(pred("fixtures/class/bc_dump"))
+        self.assertTrue(pred("fixtures/class/animal"))
+
+    def test_syntax_error(self) -> None:
+        with self.assertRaises(rt.ToolError):
+            rt.compile_k("class and")
+        with self.assertRaises(rt.ToolError):
+            rt.compile_k("((class")
+
+
+class TestUpdate(unittest.TestCase):
+
+    def test_update_decision(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ms_file = base / "c.ms"
+            ms_file.write_text("", encoding="utf-8")
+            out = base / "c.out"
+            code = base / "c.code"
+            err = base / "c.err"
+            out.write_text("old\n", encoding="utf-8")
+            code.write_text("9\n", encoding="utf-8")
+            actions = rt.update_golden(case_path=ms_file, stdout="new\n", exit_code=0, stderr="")
+            self.assertEqual(out.read_text(encoding="utf-8"), "new\n")
+            self.assertFalse(code.exists())
+            self.assertFalse(err.exists())
+            self.assertTrue(any(a.startswith("wrote") for a in actions))
+            actions = rt.update_golden(case_path=ms_file, stdout="new\n", exit_code=3,
+                                       stderr="SyntaxError: x\nmore")
+            self.assertEqual(code.read_text(encoding="utf-8"), "3\n")
+            self.assertEqual(err.read_text(encoding="utf-8"), "SyntaxError: x\n")
+            self.assertTrue(any(a.startswith("wrote") for a in actions))
+
+    def test_update_err_needle_policy(self) -> None:
+        # .err 是路径无关子串针（同 test_runner.c）：绿树零改写；针失效才以实际首行重建
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ms_file = base / "c.ms"
+            ms_file.write_text("", encoding="utf-8")
+            err = base / "c.err"
+            stderr = "C:\\abs\\path\\c.ms:1:1: boom\ntrace"
+            err.write_text("boom\n", encoding="utf-8")
+            rt.update_golden(case_path=ms_file, stdout="", exit_code=0, stderr=stderr,
+                             fix_err=False)
+            self.assertEqual(err.read_text(encoding="utf-8"), "boom\n")  # 绿树不重建针
+            rt.update_golden(case_path=ms_file, stdout="", exit_code=0, stderr=stderr)
+            self.assertEqual(err.read_text(encoding="utf-8"), "boom\n")  # 针命中即不重写
+            err.write_text("stale\n", encoding="utf-8")
+            actions = rt.update_golden(case_path=ms_file, stdout="", exit_code=0, stderr=stderr)
+            self.assertEqual(err.read_text(encoding="utf-8"), "C:\\abs\\path\\c.ms:1:1: boom\n")
+            self.assertIn("wrote c.err", actions)
+
+
 if __name__ == "__main__":
     unittest.main()
