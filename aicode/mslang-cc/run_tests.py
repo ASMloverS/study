@@ -26,7 +26,7 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == "nt"
 MS_EXE_NAME = "ms.exe" if IS_WINDOWS else "ms"
-OUTPUT_CAP = 1024 * 1024  # stdout/stderr 各 1MB 截断（对齐 test_runner 防失控约定）
+OUTPUT_CAP = 1024 * 1024  # stdout/stderr 比对前截断上限（捕获期仍全量缓冲）
 
 
 class ToolError(Exception):
@@ -164,7 +164,7 @@ def filter_cases(cases: list[Case], args: argparse.Namespace) -> list[Case]:
     out = cases
     if args.patterns:
         out = [c for c in out if any(match_pattern(c.rel, p) for p in args.patterns)]
-    if getattr(args, "fixtures", False) or getattr(args, "conformance", False):
+    if args.fixtures or args.conformance:
         keep: set[str] = set()
         if args.fixtures:
             keep.add("fixtures")
@@ -203,6 +203,8 @@ def find_ms_exe(explicit: Path | None, repo_root: Path) -> Path:
 
 def run_case(ms_exe: Path, case: Case) -> CaseResult:
     """顺序执行单用例：构造命令 → subprocess.run（timeout）→ 截断 → 归一 → 比对。"""
+    # 参数顺序与 test_runner.c 相异（模式旗标先于 .args，C 版在后）：语料无 .ast/.bc+.args 组合，
+    # 且 ms.c 仅识别位于 argv[1] 的模式旗标，现有语料下两种顺序等价。
     cmd = [str(ms_exe)]
     if case.mode == "ast":
         cmd.append("--dump-ast")
@@ -216,6 +218,10 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     except subprocess.TimeoutExpired:
         elapsed = int((time.monotonic() - start) * 1000)
         return CaseResult(case=case, status="timeout", reason=f"timed out after {case.timeout:g}s",
+                          duration_ms=elapsed)
+    except OSError as exc:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return CaseResult(case=case, status="error", reason=f"failed to execute: {exc}",
                           duration_ms=elapsed)
     duration_ms = int((time.monotonic() - start) * 1000)
     stdout = normalize_lf(proc.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
@@ -259,7 +265,9 @@ def human_report(results: list[CaseResult], total_duration: float) -> None:
     passed = sum(1 for r in results if r.status == "pass")
     failed = sum(1 for r in results if r.status == "fail")
     timed_out = sum(1 for r in results if r.status == "timeout")
-    print(f"{passed} passed, {failed} failed, {timed_out} timeout in {total_duration:.2f}s")
+    errors = sum(1 for r in results if r.status == "error")
+    print(f"{passed} passed, {failed} failed, {timed_out} timeout, {errors} error"
+          f" in {total_duration:.2f}s")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -285,6 +293,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 非 UTF-8 控制台（如 cp936）下失败 diff 可能含 U+FFFD：替换而非崩溃
+    sys.stdout.reconfigure(errors="replace")
+    sys.stderr.reconfigure(errors="replace")
     args = build_arg_parser().parse_args(argv)
     repo_root = Path(__file__).resolve().parent
     try:

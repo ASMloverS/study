@@ -154,6 +154,7 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(rt.first_diff_line("a\nb\n", "a\nc\n"), (2, "b", "c"))
         self.assertEqual(rt.first_diff_line("a\n", "a\nb\n"), (2, "", "b"))
         self.assertEqual(rt.first_diff_line("x", "x"), (0, "", ""))
+        self.assertEqual(rt.first_diff_line("a", "a\n"), (2, "(no such line)", ""))
 
     def test_needle_hit(self) -> None:
         self.assertTrue(rt.needle_hit("boom", "file:1: boom happened"))
@@ -163,6 +164,30 @@ class TestCompare(unittest.TestCase):
         self.assertTrue(rt.match_pattern("fixtures/class/animal", "class"))
         self.assertTrue(rt.match_pattern("fixtures/class/animal", "fixtures/class/*"))
         self.assertFalse(rt.match_pattern("fixtures/gen/fib", "class"))
+        self.assertFalse(rt.match_pattern("fixtures/gen/fib", "*nope*"))
+
+
+class TestHumanReport(unittest.TestCase):
+
+    def test_layout_with_replacement_char(self) -> None:
+        # U+FFFD（ms 输出坏 UTF-8 经 errors="replace" 产生）在 FAIL 报告中的版面锚定；
+        # CLI 层防崩溃由 main() 开头的 reconfigure(errors="replace") 负责（cp936 人工验收覆盖）。
+        import io
+        from contextlib import redirect_stdout
+        case = rt.Case(rel="x/y", path=Path("y.ms"))
+        result = rt.CaseResult(case=case, status="fail", reason="stdout mismatch",
+                               diff=rt.DiffInfo(line=1, expected="a", actual="\ufffd"))
+        buf = io.BytesIO()
+        wrapper = io.TextIOWrapper(buf, encoding="ascii", errors="replace")
+        with redirect_stdout(wrapper):
+            rt.human_report([result], 0.01)
+        wrapper.flush()
+        out = buf.getvalue()
+        self.assertIn(b"FAIL x/y: stdout mismatch", out)
+        self.assertIn(b"first difference at line 1:", out)
+        self.assertIn(b"expected: a", out)
+        self.assertIn(b"actual  : ?", out)  # U+FFFD 经 replace 编码为 '?'
+        self.assertIn(b"0 passed, 1 failed, 0 timeout, 0 error in 0.01s", out)
 
 
 class TestRunCase(unittest.TestCase):
