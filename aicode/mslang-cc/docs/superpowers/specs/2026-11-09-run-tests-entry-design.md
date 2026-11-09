@@ -2,7 +2,7 @@
 
 - 日期: 2026-11-09
 - 任务: 独立小工具（非 roadmap 任务；为 MS 脚本用例提供 Python 入口）
-- 分支: t021-run-tests-entry（worktree .worktrees/run-tests-entry）
+- 分支: t020-run-tests-entry（worktree .worktrees/run-tests-entry）
 - 状态: 已评审通过（用户确认：根目录入口、ms.exe 全自动探测、--update、三档过滤、人读+JSON、纯标准库）
 
 ## 1. 决策记录

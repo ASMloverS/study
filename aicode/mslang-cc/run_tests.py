@@ -3,13 +3,14 @@
 
 用法：
   python run_tests.py                          # 全量跑 tests/fixtures + tests/conformance
-  python run_tests.py class mro*               # 名称子串/通配过滤
+  python run_tests.py class *mro*               # 名称子串/通配过滤
   python run_tests.py -k "class and not mro"   # pytest 风格布尔表达式
   python run_tests.py --fixtures --list        # 只列 fixtures 用例
   python run_tests.py --update                 # 生成/修复 golden（.ast/.bc 快照除外）
   python run_tests.py --format json            # 机器可读输出
 
 退出码：0 全过；1 有失败/超时；2 环境错误（找不到 ms.exe、-k 语法错、零匹配）。
+  --update 修复过失败后仍退出 1，重跑确认转绿。
 语义对齐 tools/test_runner.c（.ast→--dump-ast、.bc→dump、.err 首行子串针、CRLF 归一）。
 """
 
@@ -339,10 +340,36 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     return result
 
 
+def strip_path_prefix(line: str, case_path: Path) -> str:
+    """剥离 stderr 首行的脚本路径前缀与 行:列 定位符（针须路径无关，语料既定约定）。
+
+    形如 "<abs或相对路径>:<行>:<列>: <消息>" / "<路径>:<行>: <消息>" / "<路径>: <消息>"；
+    无匹配前缀则原样返回。
+    """
+    for prefix in (
+        str(case_path),
+        case_path.as_posix(),
+        case_path.name,
+    ):
+        if line.startswith(prefix):
+            rest = line[len(prefix):]
+            if rest.startswith(":"):
+                rest = rest[1:]
+                # 依序吃掉至多两个 "<数字>:" 定位段（行:列 / 行）
+                for _ in range(2):
+                    head, sep, tail = rest.partition(":")
+                    if head.isdigit() and sep:
+                        rest = tail.lstrip(" ")
+                    else:
+                        break
+                return rest.lstrip(" ")
+    return line
+
+
 def update_golden(case_path: Path, stdout: str, exit_code: int, stderr: str,
                   fix_err: bool = True) -> list[str]:
-    """--update 决策：.out 恒同步；.code 非 0 写/为 0 删；.err 为路径无关子串针，
-    仅 fix_err（用例失败需修复）且针缺失/失效时以实际首行重建，绿树零改写。"""
+    """--update 决策：.out 恒同步；.code 非 0 写/为 0 删；.err 为路径无关子串针（剥前缀），
+    仅 fix_err（用例失败需修复）且针缺失/失效时重建，绿树零改写。"""
     actions: list[str] = []
     out = case_path.with_suffix(".out")
     if not out.exists() or out.read_text(encoding="utf-8") != stdout:
@@ -359,7 +386,7 @@ def update_golden(case_path: Path, stdout: str, exit_code: int, stderr: str,
     err = case_path.with_suffix(".err")
     if fix_err:
         if stderr:
-            needle = stderr.split("\n", 1)[0]
+            needle = strip_path_prefix(stderr.split("\n", 1)[0], case_path)
             current = err.read_text(encoding="utf-8").split("\n", 1)[0] if err.exists() else None
             if current is None or not needle_hit(current, stderr):
                 err.write_text(needle + "\n", encoding="utf-8", newline="\n")
@@ -470,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
             for case in matched:
                 print(case.rel)
             return 0
-        ms_exe = find_ms_exe(args.ms, repo_root)  # --list 无需 ms.exe（保持 Task 1 不变式）
+        ms_exe = find_ms_exe(args.ms, repo_root)  # --list 无需 ms.exe（先于探测返回）
         results: list[CaseResult] = []
         start = time.monotonic()
         for case in matched:

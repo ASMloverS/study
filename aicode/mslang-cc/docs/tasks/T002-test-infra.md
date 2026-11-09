@@ -72,3 +72,4 @@ print("hello")
 
 - 跑器与被测 `ms` 之间以子进程隔离，用例崩溃不拖垮整组（与 27-toolchain §4 的测试隔离哲学一致）。
 - Windows 下子进程 stdout 管道编码统一二进制读出后按 UTF-8 处理。
+- 独立 Python 入口：仓库根 `run_tests.py`（纯标准库）可脱离 cmake/ctest 直跑并维护 golden 用例，语义对齐本任务交付的 C 跑器。

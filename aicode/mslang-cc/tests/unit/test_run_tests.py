@@ -126,11 +126,12 @@ class TestPatternFilter(unittest.TestCase):
             rt.Case(rel="conformance/03-expr/literals", path=Path("c.ms")),
         ]
 
+        # 参数桩：过滤条件以类属性承载，断言间直接改写（用例内刻意共享）
         class Args:
             patterns: list[str] = []
             k_expr: str | None = None
-            fixtures = False
-            conformance = False
+            fixtures: bool = False
+            conformance: bool = False
 
         self.assertEqual(
             [c.rel for c in rt.filter_cases(cases, Args())], [c.rel for c in cases]
@@ -242,14 +243,14 @@ class TestUpdate(unittest.TestCase):
             self.assertTrue(any(a.startswith("wrote") for a in actions))
 
     def test_update_err_needle_policy(self) -> None:
-        # .err 是路径无关子串针（同 test_runner.c）：绿树零改写；针失效才以实际首行重建
+        # .err 是路径无关子串针（同 test_runner.c）：绿树零改写；针失效才剥路径前缀重建
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             ms_file = base / "c.ms"
             ms_file.write_text("", encoding="utf-8")
             err = base / "c.err"
-            stderr = "C:\\abs\\path\\c.ms:1:1: boom\ntrace"
+            stderr = f"{ms_file}:1:1: boom\ntrace"  # ms.exe 实际以 str(case_path) 为前缀
             err.write_text("boom\n", encoding="utf-8")
             rt.update_golden(case_path=ms_file, stdout="", exit_code=0, stderr=stderr,
                              fix_err=False)
@@ -258,8 +259,26 @@ class TestUpdate(unittest.TestCase):
             self.assertEqual(err.read_text(encoding="utf-8"), "boom\n")  # 针命中即不重写
             err.write_text("stale\n", encoding="utf-8")
             actions = rt.update_golden(case_path=ms_file, stdout="", exit_code=0, stderr=stderr)
-            self.assertEqual(err.read_text(encoding="utf-8"), "C:\\abs\\path\\c.ms:1:1: boom\n")
+            self.assertEqual(err.read_text(encoding="utf-8"), "boom\n")  # 重建针不含路径前缀
             self.assertIn("wrote c.err", actions)
+
+
+class TestStripPathPrefix(unittest.TestCase):
+
+    def test_locators_and_bare(self) -> None:
+        case = Path("C:/a/b/c.ms")
+        self.assertEqual(rt.strip_path_prefix("C:/a/b/c.ms:1:1: boom", case), "boom")
+        self.assertEqual(rt.strip_path_prefix("C:/a/b/c.ms:2: SyntaxError: x", case),
+                         "SyntaxError: x")
+        self.assertEqual(rt.strip_path_prefix("c.ms:3: msg", case), "msg")  # 文件名前缀
+        self.assertEqual(rt.strip_path_prefix("boom happened", case), "boom happened")
+
+    def test_separator_variants(self) -> None:
+        win = Path("C:/a/b/c.ms")
+        self.assertEqual(rt.strip_path_prefix("C:\\a\\b\\c.ms:1:1: boom", win), "boom")
+        self.assertEqual(rt.strip_path_prefix("C:/a/b/c.ms: boom", win), "boom")  # 无行号
+        posix = Path("/tmp/t/c.ms")
+        self.assertEqual(rt.strip_path_prefix("/tmp/t/c.ms:7:9: msg", posix), "msg")
 
 
 if __name__ == "__main__":
