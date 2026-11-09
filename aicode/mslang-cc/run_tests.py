@@ -16,8 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
+import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,9 +47,43 @@ class Case:
     err_needle: str | None = None  # .err 首行子串针
 
 
+@dataclass
+class DiffInfo:
+    line: int  # 首个差异行（1 起；0 = 无差异）
+    expected: str
+    actual: str
+
+
+@dataclass
+class CaseResult:
+    case: Case
+    status: str  # pass | fail | timeout | error
+    reason: str = ""  # 人类可读失败原因（stdout mismatch / exit code / stderr needle / timeout）
+    duration_ms: int = 0
+    exit_code: int | None = None
+    diff: DiffInfo | None = None
+    updates: list[str] = field(default_factory=list)  # --update 文件动作（Task 3）
+
+
 def normalize_lf(text: str) -> str:
     """CRLF → LF（孤立 \\r 保留，同 test_runner normalizeLf）。"""
     return text.replace("\r\n", "\n")
+
+
+def first_diff_line(expected: str, actual: str) -> tuple[int, str, str]:
+    """首个差异行（1 起，返回 (行号, 期望行, 实际行)）；相等返回 (0, "", "")。"""
+    exp_lines = expected.split("\n")
+    act_lines = actual.split("\n")
+    for i in range(max(len(exp_lines), len(act_lines))):
+        e = exp_lines[i] if i < len(exp_lines) else None
+        a = act_lines[i] if i < len(act_lines) else None
+        if e != a:
+            return i + 1, e if e is not None else "(no such line)", a if a is not None else "(no such line)"
+    return 0, "", ""
+
+
+def needle_hit(needle: str, haystack: str) -> bool:
+    return needle in haystack
 
 
 def parse_timeout(text: str, default: float) -> float:
@@ -113,6 +150,30 @@ def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]
     return cases
 
 
+def match_pattern(rel: str, pattern: str) -> bool:
+    """含通配符走 fnmatch，否则子串。"""
+    if any(ch in pattern for ch in "*?["):
+        return fnmatch.fnmatchcase(rel, pattern)
+    return pattern in rel
+
+
+def filter_cases(cases: list[Case], args: argparse.Namespace) -> list[Case]:
+    """PATTERN（OR 组合）+ 类别过滤 + -k（Task 3 接入）；条件组间 AND。零匹配由 main 判定。"""
+    out = cases
+    if args.patterns:
+        out = [c for c in out if any(match_pattern(c.rel, p) for p in args.patterns)]
+    if getattr(args, "fixtures", False) or getattr(args, "conformance", False):
+        keep: set[str] = set()
+        if args.fixtures:
+            keep.add("fixtures")
+        if args.conformance:
+            keep.add("conformance")
+        out = [c for c in out if c.rel.split("/", 1)[0] in keep]
+    if args.k_expr:
+        raise ToolError("-k expression support arrives in Task 3")  # Task 3 替换
+    return out
+
+
 def find_ms_exe(explicit: Path | None, repo_root: Path) -> Path:
     """探测优先级：--ms > 环境变量 MS_EXE > build/Debug > build；--ms 显式给出但无效立即失败。"""
     build_debug = repo_root / "build" / "Debug" / MS_EXE_NAME
@@ -136,6 +197,66 @@ def find_ms_exe(explicit: Path | None, repo_root: Path) -> Path:
         f"  {build_root}\n"
         "build it first (cmake --build build --config Debug) or pass --ms PATH"
     )
+
+
+def run_case(ms_exe: Path, case: Case) -> CaseResult:
+    """顺序执行单用例：构造命令 → subprocess.run（timeout）→ 截断 → 归一 → 比对。"""
+    cmd = [str(ms_exe)]
+    if case.mode == "ast":
+        cmd.append("--dump-ast")
+    elif case.mode == "bc":
+        cmd.append("dump")
+    cmd.extend(case.args)
+    cmd.append(str(case.path))
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False)
+    except subprocess.TimeoutExpired:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return CaseResult(case=case, status="timeout", reason=f"timed out after {case.timeout:g}s",
+                          duration_ms=elapsed)
+    duration_ms = int((time.monotonic() - start) * 1000)
+    stdout = normalize_lf(proc.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
+    stderr = normalize_lf(proc.stderr[:OUTPUT_CAP].decode("utf-8", errors="replace"))
+    result = CaseResult(case=case, status="pass", duration_ms=duration_ms, exit_code=proc.returncode)
+    if case.expect_out is None:
+        result.status = "fail"
+        result.reason = "missing golden (.out)"
+        return result
+    diff = first_diff_line(case.expect_out, stdout)
+    if diff[0] != 0:
+        result.status = "fail"
+        result.reason = "stdout mismatch"
+        result.diff = DiffInfo(line=diff[0], expected=diff[1], actual=diff[2])
+        return result
+    if proc.returncode != case.expect_code:
+        result.status = "fail"
+        result.reason = f"exit code expected {case.expect_code} got {proc.returncode}"
+        return result
+    if case.err_needle is not None and not needle_hit(case.err_needle, stderr):
+        result.status = "fail"
+        result.reason = f'stderr missing "{case.err_needle}"'
+        return result
+    return result
+
+
+def human_report(results: list[CaseResult], total_duration: float) -> None:
+    for r in results:
+        if r.status == "pass":
+            print(f"PASS {r.case.rel}")
+            continue
+        line = f"FAIL {r.case.rel}: {r.reason}"
+        if r.diff is not None:
+            print(line)
+            print(f"  first difference at line {r.diff.line}:")
+            print(f"  expected: {r.diff.expected}")
+            print(f"  actual  : {r.diff.actual}")
+            continue
+        print(line)
+    passed = sum(1 for r in results if r.status == "pass")
+    failed = sum(1 for r in results if r.status == "fail")
+    timed_out = sum(1 for r in results if r.status == "timeout")
+    print(f"{passed} passed, {failed} failed, {timed_out} timeout in {total_duration:.2f}s")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -163,19 +284,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     repo_root = Path(__file__).resolve().parent
-    cases = discover_cases(repo_root, args.timeout_default)
-    matched = filter_cases(cases, args)  # Task 2 真实现；本任务直通
-    if args.list:
+    try:
+        cases = discover_cases(repo_root, args.timeout_default)
+        matched = filter_cases(cases, args)
+        if not matched:
+            raise ToolError("no cases matched the given filters")
+        if args.list:
+            for case in matched:
+                print(case.rel)
+            return 0
+        ms_exe = find_ms_exe(args.ms, repo_root)  # --list 无需 ms.exe（保持 Task 1 不变式）
+        if args.format == "json":
+            raise ToolError("json format arrives in Task 3")  # Task 3 替换
+        results: list[CaseResult] = []
+        start = time.monotonic()
         for case in matched:
-            print(case.rel)
-        return 0
-    ms_exe = find_ms_exe(args.ms, repo_root)  # --list 先于探测返回；Task 2 移入 try 块
-    print(f"{len(matched)} cases matched")  # Task 2 起替换为执行（ms_exe 即执行目标）
-    return 0
-
-
-def filter_cases(cases: list[Case], args: argparse.Namespace) -> list[Case]:
-    return cases  # Task 2 占位直通
+            results.append(run_case(ms_exe, case))
+        total = time.monotonic() - start
+        human_report(results, total)
+        return 0 if all(r.status == "pass" for r in results) else 1
+    except ToolError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

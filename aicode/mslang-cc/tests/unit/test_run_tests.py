@@ -117,5 +117,60 @@ class TestSidecarParse(unittest.TestCase):
         self.assertEqual(rt.parse_code("", 0), 0)
 
 
+class TestPatternFilter(unittest.TestCase):
+
+    def test_substring_glob_and_category(self) -> None:
+        cases = [
+            rt.Case(rel="fixtures/class/animal", path=Path("a.ms")),
+            rt.Case(rel="fixtures/gen/fib", path=Path("b.ms")),
+            rt.Case(rel="conformance/03-expr/literals", path=Path("c.ms")),
+        ]
+
+        class Args:
+            patterns: list[str] = []
+            k_expr: str | None = None
+            fixtures = False
+            conformance = False
+
+        self.assertEqual(
+            [c.rel for c in rt.filter_cases(cases, Args())], [c.rel for c in cases]
+        )
+        Args.patterns = ["class"]
+        self.assertEqual([c.rel for c in rt.filter_cases(cases, Args())], ["fixtures/class/animal"])
+        Args.patterns = ["*expr*"]
+        self.assertEqual(
+            [c.rel for c in rt.filter_cases(cases, Args())], ["conformance/03-expr/literals"]
+        )
+        Args.patterns = []
+        Args.fixtures = True
+        self.assertEqual(len(rt.filter_cases(cases, Args())), 2)
+        Args.conformance = True
+        self.assertEqual(len(rt.filter_cases(cases, Args())), 3)
+
+
+class TestCompare(unittest.TestCase):
+
+    def test_first_diff(self) -> None:
+        self.assertEqual(rt.first_diff_line("a\nb\n", "a\nc\n"), (2, "b", "c"))
+        self.assertEqual(rt.first_diff_line("a\n", "a\nb\n"), (2, "", "b"))
+        self.assertEqual(rt.first_diff_line("x", "x"), (0, "", ""))
+
+    def test_needle_hit(self) -> None:
+        self.assertTrue(rt.needle_hit("boom", "file:1: boom happened"))
+        self.assertFalse(rt.needle_hit("zap", "boom"))
+
+    def test_match_pattern(self) -> None:
+        self.assertTrue(rt.match_pattern("fixtures/class/animal", "class"))
+        self.assertTrue(rt.match_pattern("fixtures/class/animal", "fixtures/class/*"))
+        self.assertFalse(rt.match_pattern("fixtures/gen/fib", "class"))
+
+
+class TestRunCase(unittest.TestCase):
+
+    def test_run_case_callable(self) -> None:
+        # run_case 的真实执行依赖 ms.exe：单测层仅锚定接口；端到端由 Step 4 集成验收覆盖。
+        self.assertTrue(callable(rt.run_case))
+
+
 if __name__ == "__main__":
     unittest.main()
