@@ -78,7 +78,9 @@ def first_diff_line(expected: str, actual: str) -> tuple[int, str, str]:
         e = exp_lines[i] if i < len(exp_lines) else None
         a = act_lines[i] if i < len(act_lines) else None
         if e != a:
-            return i + 1, e if e is not None else "(no such line)", a if a is not None else "(no such line)"
+            exp_line = e if e is not None else "(no such line)"
+            act_line = a if a is not None else "(no such line)"
+            return i + 1, exp_line, act_line
     return 0, "", ""
 
 
@@ -218,7 +220,8 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     duration_ms = int((time.monotonic() - start) * 1000)
     stdout = normalize_lf(proc.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
     stderr = normalize_lf(proc.stderr[:OUTPUT_CAP].decode("utf-8", errors="replace"))
-    result = CaseResult(case=case, status="pass", duration_ms=duration_ms, exit_code=proc.returncode)
+    result = CaseResult(case=case, status="pass", duration_ms=duration_ms,
+                        exit_code=proc.returncode)
     if case.expect_out is None:
         result.status = "fail"
         result.reason = "missing golden (.out)"
