@@ -1,4 +1,7 @@
 // T021：dunder 全协议单测——str/repr 形态、运算符慢路径、等价序、hash/容器/迭代/调用协议
+#if !defined(_MSC_VER)
+#define _POSIX_C_SOURCE 200809L  // setenv/unsetenv（MS_GC_HEAP_MAX 注入；严格 c11 下需显式暴露）
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,7 +37,7 @@ static char* slurpTmp(FILE* f) {
   return buf;
 }
 
-static RunResult runSrc(const char* src) {
+static RunResult runSrcCommon(const char* src, const char* heapCap) {
   RunResult r = {NULL, false, false, "", -1};
   MsDiagSink diags = {0};
   AstArena arena;
@@ -50,8 +53,24 @@ static RunResult runSrc(const char* src) {
     Chunk c;
     if (compilerCompile(mod, &c, "t.ms", &diags)) {
       r.compileOk = true;
+      if (heapCap != NULL) {
+        char env[64];
+        snprintf(env, sizeof(env), "MS_GC_HEAP_MAX=%s", heapCap);
+#if defined(_MSC_VER)
+        _putenv(env);
+#else
+        setenv("MS_GC_HEAP_MAX", heapCap, 1);
+#endif
+      }
       MsVM vm;
-      msVmInit(&vm);
+      msVmInit(&vm);  // gcHeapInit 在此读取 MS_GC_HEAP_MAX（逐 VM 生效）
+      if (heapCap != NULL) {
+#if defined(_MSC_VER)
+        _putenv("MS_GC_HEAP_MAX=");
+#else
+        unsetenv("MS_GC_HEAP_MAX");
+#endif
+      }
       FILE* f = tmpfile();
       vm.out = f;
       msVmRun(&vm, &c);
@@ -69,6 +88,11 @@ static RunResult runSrc(const char* src) {
   }
   return r;
 }
+
+static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
+
+// 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
+static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
 
 TEST(strReprFallback) {  // __str__ 未定义回落 __repr__（06 §5）；都未定义默认形态带地址
   RunResult r = runSrc(
@@ -166,6 +190,103 @@ TEST(reprReentrantRehash) {  // __repr__ 内插入跨负载门触发 rehash → 
   free(r.out);
 }
 
+TEST(binaryAddSub) {  // Vector 标准样例（任务表 1 行）；03 §6 映射
+  RunResult r = runSrc(
+      "class Vector {\n"
+      "    func __init__(x, y) { this.x = x; this.y = y }\n"
+      "    func __repr__() -> \"Vector(${this.x}, ${this.y})\"\n"
+      "    func __add__(o) -> Vector(this.x + o.x, this.y + o.y)\n"
+      "    func __sub__(o) -> Vector(this.x - o.x, this.y - o.y)\n"
+      "    func __mul__(k) -> Vector(this.x * k, this.y * k)\n"
+      "}\n"
+      "print(Vector(1, 2) + Vector(3, 4))\n"
+      "print(Vector(5, 5) - Vector(1, 2))\n"
+      "print(Vector(2, 3) * 3)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "Vector(4, 6)\nVector(4, 3)\nVector(6, 9)\n", r.out);
+  free(r.out);
+}
+
+TEST(noReflectNumericLeft) {  // 1 + v：数值侧永不调实例 dunder → TypeError（03 §6）
+  RunResult r = runSrc(
+      "class V {\n"
+      "    func __add__(o) -> 99\n"
+      "}\n"
+      "var x = 1 + V()\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(noReflectStringLeft) {  // "a" + v：左 string 无 dunder、右实例 → TypeError（无反射）
+  RunResult r = runSrc(
+      "class V {\n"
+      "    func __add__(o) -> 99\n"
+      "}\n"
+      "var x = \"a\" + V()\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(instanceNoDunder) {  // 左实例无 __add__ → TypeError（非静默）
+  RunResult r = runSrc(
+      "class V {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var x = V() + V()\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  EXPECT(ctx, strstr(r.err, "'instance' and 'instance'") != NULL);
+  free(r.out);
+}
+
+TEST(unaryNegInvert) {  // __neg__ / __invert__（03 §6 一元）
+  RunResult r = runSrc(
+      "class Num {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __neg__() -> Num(-this.v)\n"
+      "    func __invert__() -> Num(~this.v)\n"
+      "    func __repr__() -> \"Num(${this.v})\"\n"
+      "}\n"
+      "print(-Num(5))\n"
+      "print(~Num(5))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "Num(-5)\nNum(-6)\n", r.out);
+  free(r.out);
+}
+
+TEST(bitwiseDunders) {  // & | ^ << >>（03 §6 位族）
+  RunResult r = runSrc(
+      "class B {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __and__(o) -> B(this.v & o.v)\n"
+      "    func __or__(o) -> B(this.v | o.v)\n"
+      "    func __xor__(o) -> B(this.v ^ o.v)\n"
+      "    func __shl__(o) -> B(this.v << o.v)\n"
+      "    func __shr__(o) -> B(this.v >> o.v)\n"
+      "    func __repr__() -> \"B(${this.v})\"\n"
+      "}\n"
+      "print(B(6) & B(3))\nprint(B(6) | B(3))\nprint(B(6) ^ B(3))\n"
+      "print(B(1) << B(3))\nprint(B(-8) >> B(1))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "B(2)\nB(7)\nB(5)\nB(8)\nB(-4)\n", r.out);
+  free(r.out);
+}
+
+TEST(binarySlowPathGcStress) {  // intern miss 分配窗口内 argv 保持 root（T021 review UAF 回归）
+  RunResult r = runSrcHeapCap(
+      "class V {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var x = V() + V()\n",
+      "1");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError: unsupported operand types for '+'") == r.err);
+  EXPECT(ctx, strstr(r.err, "'instance' and 'instance'") != NULL);  // b 未被清扫（否则 'object'）
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -174,6 +295,13 @@ int main(void) {
   strMustReturnString(&ctx);
   reprReentrantMapChange(&ctx);
   reprReentrantRehash(&ctx);
+  binaryAddSub(&ctx);
+  noReflectNumericLeft(&ctx);
+  noReflectStringLeft(&ctx);
+  instanceNoDunder(&ctx);
+  unaryNegInvert(&ctx);
+  bitwiseDunders(&ctx);
+  binarySlowPathGcStress(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;

@@ -22,6 +22,7 @@
 #include "plat/plat_math.h"
 #include "vm/call.h"
 #include "vm/class_ops.h"
+#include "vm/dunder.h"
 #include "vm/generator.h"
 
 #define MS_STACK_MAX (64 * 1024)  // 值栈条目上限（溢出报错；帧深上限见 call.h MS_VM_MAX_FRAMES；可增长栈归 T028）
@@ -207,6 +208,16 @@ typedef enum BinArith {
 } BinArith;
 
 static const char* kBinArithNames[] = {"+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"};
+
+// T021：BinArith → dunder 算符（designated 显式关联；长度断言防中部插项静默错位）
+static const MsDuOp kBinArithToDu[] = {
+    [BA_ADD] = MS_DU_OP_ADD,   [BA_SUB] = MS_DU_OP_SUB,     [BA_MUL] = MS_DU_OP_MUL,
+    [BA_DIV] = MS_DU_OP_DIV,   [BA_MOD] = MS_DU_OP_MOD,     [BA_POW] = MS_DU_OP_POW,
+    [BA_BIT_AND] = MS_DU_OP_BIT_AND, [BA_BIT_OR] = MS_DU_OP_BIT_OR,
+    [BA_BIT_XOR] = MS_DU_OP_BIT_XOR, [BA_SHL] = MS_DU_OP_SHL, [BA_SHR] = MS_DU_OP_SHR,
+};
+_Static_assert(sizeof(kBinArithToDu) / sizeof(kBinArithToDu[0]) == BA_SHR + 1,
+               "kBinArithToDu must cover every BinArith member");
 
 static bool isNumVal(const MsValue* v) {  // 数值域（02 §3.4）：int/float/bigint（bool 排除）
   if (v->kind == MS_VAL_I64 || v->kind == MS_VAL_F64) {
@@ -458,6 +469,18 @@ static bool arithBinary(MsVM* vm, BinArith k, MsValue a, MsValue b, MsValue* out
     }
     snprintf(vm->errMsg, sizeof(vm->errMsg), "OverflowError: string repetition result too large");
     return false;
+  }
+  if (a.kind == MS_VAL_OBJ && a.as.obj->type == MS_OBJ_INSTANCE) {  // T021 慢路径：左实例 dunder
+    MsValue r;
+    MsDuStatus du = msDunderBinary(vm, kBinArithToDu[k], &a, &b, &r);
+    if (du == MS_DU_OK) {
+      *out = r;
+      return true;
+    }
+    if (du == MS_DU_ERR) {
+      return false;  // 槽已置
+    }
+    // MISS：左实例无该 dunder → 落入下方通用 TypeError（措辞含 instance）
   }
   snprintf(vm->errMsg, sizeof(vm->errMsg), "TypeError: unsupported operand types for '%s': '%s' and '%s'",
            kBinArithNames[k], msValueTypeName(&a), msValueTypeName(&b));
@@ -1005,6 +1028,17 @@ void msVmRunFrames(MsVM* vm) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           msVmPush(vm, msValueObj(&r->head));
+        } else if (msIsInstance(&a)) {  // T021：__neg__
+          MsValue r;
+          MsDuStatus du = msDunderUnary(vm, false, &a, &r);
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_OK) {
+            msVmPush(vm, r);
+            NEXT();
+          }
+          RUNTIME_ERROR("TypeError: unary '-' requires a numeric operand, got '%s'", msValueTypeName(&a));
         } else {
           RUNTIME_ERROR("TypeError: unary '-' requires a numeric operand, got '%s'", msValueTypeName(&a));
         }
@@ -1029,6 +1063,17 @@ void msVmRunFrames(MsVM* vm) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           msVmPush(vm, msValueObj(&r->head));
+        } else if (msIsInstance(&a)) {  // T021：__invert__
+          MsValue r;
+          MsDuStatus du = msDunderUnary(vm, true, &a, &r);
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_OK) {
+            msVmPush(vm, r);
+            NEXT();
+          }
+          RUNTIME_ERROR("TypeError: '~' requires int or bigint operand, got '%s'", msValueTypeName(&a));
         } else {
           RUNTIME_ERROR("TypeError: '~' requires int or bigint operand, got '%s'", msValueTypeName(&a));
         }

@@ -37,7 +37,7 @@ typedef enum { MS_DU_CMP_LT = 0, MS_DU_CMP_LE, MS_DU_CMP_GT, MS_DU_CMP_GE } MsDu
 bool msDunderFind(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
                   MsValue* outMethod);
 
-// 调用实例 dunder 方法（argv 不含接收者）；GC 纪律：inst 先压栈 root 再 intern/调用（设计 §3）
+// 调用实例 dunder 方法（argv 不含接收者）；GC 纪律：inst 与 argv 先压栈 root 再 intern/调用（intern miss 分配窗口与调用窗口内均可达）
 MsDuStatus msDunderInvoke(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
                           const MsValue* argv, int32_t argc, MsValue* out);
 
