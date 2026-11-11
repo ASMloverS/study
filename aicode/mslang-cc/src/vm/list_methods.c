@@ -11,6 +11,7 @@
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
 #include "vm/call.h"
+#include "vm/dunder.h"
 #include "vm/vm.h"
 
 static void methodError(MsVM* vm, const char* fmt, ...) {
@@ -105,13 +106,24 @@ static MsValue lstRemove(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: remove expects 1 argument");
     return msValueNil();
   }
+  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
   MsObjList* list = recvList(args);
-  int32_t at = msObjListIndexOf(list, &args[1]);
+  int32_t at = -1;
+  for (int32_t i = 0; i < list->count && at < 0; i++) {  // T021 vm-ful；逐迭代重取 items
+    bool eq = false;
+    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
+      at = i;
+    }
+  }
   if (at < 0) {
     methodError(vm, "ValueError: value not in list");
     return msValueNil();
   }
   MsValue out = msValueNil();
+  // __eq__ 窗口内缩短可致 at 越界：RemoveAt 界检失败即静默 no-op（文档化风险自负语义）
   (void)msObjListRemoveAt(list, at, &out);
   return msValueNil();
 }
@@ -162,7 +174,18 @@ static MsValue lstIndexOf(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: indexOf expects 1 argument");
     return msValueNil();
   }
-  return msValueInt(msObjListIndexOf(recvList(args), &args[1]));
+  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
+  MsObjList* list = recvList(args);
+  for (int32_t i = 0; i < list->count; i++) {  // T021 vm-ful；逐迭代重取 items（__eq__ 内可变更）
+    bool eq = false;
+    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
+      return msValueInt(i);
+    }
+  }
+  return msValueInt(-1);
 }
 
 static MsValue lstContains(MsVM* vm, int32_t argc, const MsValue* args) {
@@ -170,7 +193,18 @@ static MsValue lstContains(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: contains expects 1 argument");
     return msValueNil();
   }
-  return msValueBool(msObjListIndexOf(recvList(args), &args[1]) >= 0);
+  MsValue needle = args[1];  // 值拷贝（同 lstIndexOf 纪律）
+  MsObjList* list = recvList(args);
+  for (int32_t i = 0; i < list->count; i++) {
+    bool eq = false;
+    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
+      return msValueBool(true);
+    }
+  }
+  return msValueBool(false);
 }
 
 static MsValue lstFirst(MsVM* vm, int32_t argc, const MsValue* args) {

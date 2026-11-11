@@ -6,6 +6,7 @@
 
 #include "obj/obj_list.h"
 #include "obj/obj_tuple.h"
+#include "vm/dunder.h"
 #include "vm/vm.h"
 
 static void methodError(MsVM* vm, const char* fmt, ...) {
@@ -25,10 +26,15 @@ static MsValue tupCount(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: count expects 1 argument");
     return msValueNil();
   }
+  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
   const MsObjTuple* t = recvTuple(args);
   int32_t n = 0;
-  for (int32_t i = 0; i < t->count; i++) {
-    if (msValueEqual(&t->items[i], &args[1])) {
+  for (int32_t i = 0; i < t->count; i++) {  // T021 vm-ful（tuple 定长，无实时界问题）
+    bool eq = false;
+    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
       n++;
     }
   }
@@ -41,9 +47,14 @@ static MsValue tupIndexOf(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: indexOf expects 1 argument");
     return msValueNil();
   }
+  MsValue needle = args[1];  // 值拷贝（同 tupCount 纪律）
   const MsObjTuple* t = recvTuple(args);
   for (int32_t i = 0; i < t->count; i++) {
-    if (msValueEqual(&t->items[i], &args[1])) {
+    bool eq = false;
+    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
       return msValueInt(i);
     }
   }
@@ -55,9 +66,14 @@ static MsValue tupContains(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: contains expects 1 argument");
     return msValueNil();
   }
+  MsValue needle = args[1];  // 值拷贝（同 tupCount 纪律）
   const MsObjTuple* t = recvTuple(args);
   for (int32_t i = 0; i < t->count; i++) {
-    if (msValueEqual(&t->items[i], &args[1])) {
+    bool eq = false;
+    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+      return msValueNil();  // 槽已置
+    }
+    if (eq) {
       return msValueBool(true);
     }
   }

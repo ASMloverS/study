@@ -90,3 +90,16 @@ MsDuStatus msDunderUnary(MsVM* vm, bool invert, const MsValue* a, MsValue* out) 
   const char* name = invert ? "__invert__" : "__neg__";
   return msDunderInvoke(vm, (const MsObjInstance*)a->as.obj, name, strlen(name), NULL, 0, out);
 }
+
+bool msDunderEqual(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
+  if (msValueEqual(a, b)) {  // 纯快路径：同引用/纯域相等（引用相等实例短路——vm-ful 必真）
+    *out = true;
+    return true;
+  }
+  if (!msVmPush(vm, *a) || !msVmPush(vm, *b)) {  // root：深递归 __eq__ 窗口内两操作数可达
+    return false;  // StackOverflow 槽已置（错误路径整场废弃，不恢复 stackTop）
+  }
+  bool ok = msValueEqualVm(vm, a, b, out);  // 传原始指针（C 局部稳定；栈槽地址会随扩容搬移悬垂）
+  vm->stackTop -= 2;  // 弹 root 对（嵌套 push/pop 均在本对之上）
+  return ok;
+}

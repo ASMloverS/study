@@ -38,6 +38,7 @@ bool msDunderFind(MsVM* vm, const MsObjInstance* inst, const char* name, size_t 
                   MsValue* outMethod);
 
 // 调用实例 dunder 方法（argv 不含接收者）；GC 纪律：inst 与 argv 先压栈 root 再 intern/调用（intern miss 分配窗口与调用窗口内均可达）
+// argv 须引用调用方持有存储（C 局部/容器槽），不得别名 vm->stack 内部（扩容搬移悬垂）
 MsDuStatus msDunderInvoke(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
                           const MsValue* argv, int32_t argc, MsValue* out);
 

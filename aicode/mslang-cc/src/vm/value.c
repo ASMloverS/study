@@ -225,6 +225,156 @@ bool msValueIsTruthy(const MsValue* v) {
   return v->kind != MS_VAL_NIL;  // 其余（含 0/""/迭代器）均为真（02 §2）
 }
 
+// vm-ful 深相等（T021，02 §6 全量 vm 化）：实例走 __eq__（真值化）、容器逐元素递归；
+// a/b 为调用方持有存储（C 局部——vm->stack 扩容搬移不影响）；容器元素逐迭代重取；
+// map 键查找走纯面（实例键归 Task 4）；__eq__ 内变更容器 → 保守判不等（文档化语义）
+static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
+                              bool* out);
+
+static bool listEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
+                             bool* out) {
+  if (a->as.obj == b->as.obj) {
+    *out = true;  // 同一对象短路（自引用安全）
+    return true;
+  }
+  const MsObjList* la = (const MsObjList*)a->as.obj;
+  const MsObjList* lb = (const MsObjList*)b->as.obj;
+  if (la->count != lb->count) {
+    *out = false;  // 计数先比（__eq__ 再入变更后保守 false——风险自负语义）
+    return true;
+  }
+  if (depth >= MS_EQ_MAX_DEPTH) {
+    *out = false;
+    return true;
+  }
+  for (int32_t i = 0; i < la->count && i < lb->count; i++) {  // 实时界：__eq__ 内可缩短容器
+    bool eq = false;
+    if (!valueEqualVmDepth(vm, &la->items[i], &lb->items[i], depth + 1, &eq)) {
+      return false;  // 槽已置
+    }
+    if (!eq) {
+      *out = false;
+      return true;
+    }
+  }
+  *out = true;
+  return true;
+}
+
+// tuple vm-ful（与 listEqualVmDepth 同构）：身份短路、计数、深度限幅、逐元素
+static bool tupleEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
+                              bool* out) {
+  if (a->as.obj == b->as.obj) {
+    *out = true;  // 同一对象短路（自引用安全）
+    return true;
+  }
+  const MsObjTuple* ta = (const MsObjTuple*)a->as.obj;
+  const MsObjTuple* tb = (const MsObjTuple*)b->as.obj;
+  if (ta->count != tb->count) {
+    *out = false;
+    return true;
+  }
+  if (depth >= MS_EQ_MAX_DEPTH) {
+    *out = false;
+    return true;
+  }
+  for (int32_t i = 0; i < ta->count && i < tb->count; i++) {  // 实时界（同 list）
+    bool eq = false;
+    if (!valueEqualVmDepth(vm, &ta->items[i], &tb->items[i], depth + 1, &eq)) {
+      return false;  // 槽已置
+    }
+    if (!eq) {
+      *out = false;
+      return true;
+    }
+  }
+  *out = true;
+  return true;
+}
+
+// map 值递归 vm-ful：键查找纯面（实例键 Task 4）；快照双表结构（slots 指针 + liveCount），
+// __eq__ 值窗口内变更任一侧 → 保守判不等（cursor 失守显式化，同 mapForm 快照哲学）
+static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
+                            bool* out) {
+  if (a->as.obj == b->as.obj) {
+    *out = true;  // 同一对象短路（自引用安全）
+    return true;
+  }
+  const MsObjMap* ma = (const MsObjMap*)a->as.obj;
+  const MsObjMap* mb = (const MsObjMap*)b->as.obj;
+  if (ma->liveCount != mb->liveCount) {
+    *out = false;
+    return true;
+  }
+  if (depth >= MS_EQ_MAX_DEPTH) {
+    *out = false;
+    return true;
+  }
+  const MsMapSlot* slotsA0 = ma->slots;  // 结构快照：指针变 = 再哈希（realloc）；liveCount 变 = 增删/清空
+  const MsMapSlot* slotsB0 = mb->slots;
+  int32_t liveA0 = ma->liveCount;
+  int32_t liveB0 = mb->liveCount;
+  for (ms_i64 cur = msObjMapFirst(ma); cur >= 0; cur = msObjMapNext(ma, cur)) {
+    if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
+        mb->liveCount != liveB0) {
+      *out = false;  // 结构失守：__eq__ 内变更（布局无关快照检测）
+      return true;
+    }
+    MsValue ov = msValueNil();
+    if (msObjMapGet(mb, msObjMapKeyAt(ma, cur), &ov) != MS_MAP_OK) {
+      *out = false;  // 键缺失
+      return true;
+    }
+    bool eq = false;
+    if (!valueEqualVmDepth(vm, msObjMapValueAt(ma, cur), &ov, depth + 1, &eq)) {
+      return false;  // 槽已置
+    }
+    if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
+        mb->liveCount != liveB0 || !eq) {
+      *out = false;  // 窗口闭合校验（结构或值）
+      return true;
+    }
+  }
+  *out = true;
+  return true;
+}
+
+static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
+                              bool* out) {
+  if (a->kind == MS_VAL_OBJ && a->as.obj->type == MS_OBJ_INSTANCE) {  // 实例侧：__eq__ 或引用比较
+    if (b->kind != MS_VAL_OBJ || b->as.obj->type != MS_OBJ_INSTANCE) {
+      *out = false;  // 跨类型恒 false（02 §6；不报错）
+      return true;
+    }
+    const MsObjInstance* ia = (const MsObjInstance*)a->as.obj;
+    MsValue r = msValueNil();
+    MsDuStatus du = msDunderInvoke(vm, ia, "__eq__", 6, b, 1, &r);
+    if (du == MS_DU_ERR) {
+      return false;  // 槽已置
+    }
+    *out = du == MS_DU_OK ? msValueIsTruthy(&r) : a->as.obj == b->as.obj;  // 无 __eq__ → 引用
+    return true;
+  }
+  if (a->kind == MS_VAL_OBJ && b->kind == MS_VAL_OBJ) {
+    if (a->as.obj->type == MS_OBJ_LIST && b->as.obj->type == MS_OBJ_LIST) {
+      return listEqualVmDepth(vm, a, b, depth, out);
+    }
+    if (a->as.obj->type == MS_OBJ_TUPLE && b->as.obj->type == MS_OBJ_TUPLE) {
+      return tupleEqualVmDepth(vm, a, b, depth, out);
+    }
+    if (a->as.obj->type == MS_OBJ_MAP && b->as.obj->type == MS_OBJ_MAP) {
+      return mapEqualVmDepth(vm, a, b, depth, out);
+    }
+  }
+  *out = msValueEqual(a, b);  // 纯域叶子：容器递归不经 msDunderEqual 快路径，此处补判（实例对已被上方分支拦截）
+  return true;
+}
+
+// vm-ful 深相等公共面（dunder.c msDunderEqual 委托）；false 仅表错误槽已置
+bool msValueEqualVm(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
+  return valueEqualVmDepth(vm, a, b, 0, out);
+}
+
 static bool valueEqualDepth(const MsValue* a, const MsValue* b, int32_t depth) {
   if (isNumeric(a) && isNumeric(b)) {  // 数值塔：int/float/bigint 数值互比（02 §6）；bool 不参与
     int32_t cmp = 0;

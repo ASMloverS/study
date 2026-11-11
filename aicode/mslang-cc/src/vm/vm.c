@@ -1088,8 +1088,28 @@ void msVmRunFrames(MsVM* vm) {
     NEXT();                        \
   }
 
-      COMPARE_CASE(OP_COMPARE_EQ, msValueEqual(&a, &b))
-      COMPARE_CASE(OP_COMPARE_NE, !msValueEqual(&a, &b))
+      OPCODE(OP_COMPARE_EQ) {  // T021：vm-ful 深相等（__eq__ 覆盖，02 §6）
+        MsValue b = pop(vm);
+        MsValue a = pop(vm);
+        bool eq = false;
+        if (!msDunderEqual(vm, &a, &b, &eq)) {
+          RUNTIME_ERROR("%s", vm->errMsg);
+        }
+        msVmPush(vm, msValueBool(eq));
+        NEXT();
+      }
+
+      OPCODE(OP_COMPARE_NE) {  // T021：!= = vm-ful 相等取反（02 §6）
+        MsValue b = pop(vm);
+        MsValue a = pop(vm);
+        bool eq = false;
+        if (!msDunderEqual(vm, &a, &b, &eq)) {
+          RUNTIME_ERROR("%s", vm->errMsg);
+        }
+        msVmPush(vm, msValueBool(!eq));
+        NEXT();
+      }
+
       COMPARE_CASE(OP_IS, msValueEqual(&a, &b))  // T011 即值同一；堆对象身份 T012 修正
 
 #define ORDERED_COMPARE_CASE(opname, symbol, okExpr)                     \
@@ -1110,9 +1130,9 @@ void msVmRunFrames(MsVM* vm) {
       ORDERED_COMPARE_CASE(OP_COMPARE_GT, ">", cmp > 0)
       ORDERED_COMPARE_CASE(OP_COMPARE_GE, ">=", cmp >= 0)
 
-      OPCODE(OP_IN) {  // 03 §5：probe in container（__contains__ 协议 T021；此处内置容器路径）
-        MsValue b = pop(vm);  // 编译序 lhs=probe → rhs=container（21 §3）：先弹容器
-        MsValue a = pop(vm);
+      OPCODE(OP_IN) {  // 03 §5：probe in container；T021 peek 纪律 + vm-ful 元素相等（__contains__ 归 Task 6）
+        MsValue b = vm->stack[vm->stackTop - 1];  // 编译序 lhs=probe → rhs=container（21 §3）
+        MsValue a = vm->stack[vm->stackTop - 2];
         bool hit = false;
         if (msIsString(&b)) {  // string 语义为子串包含；probe 须 string（03 §5）
           if (!msIsString(&a)) {
@@ -1125,19 +1145,30 @@ void msVmRunFrames(MsVM* vm) {
             hit = n->byteLen == 0 ||
                   (h->bytes[i] == n->bytes[0] && memcmp(h->bytes + i, n->bytes, n->byteLen) == 0);
           }
-        } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_LIST) {
-          hit = msObjListIndexOf((const MsObjList*)b.as.obj, &a) >= 0;
-        } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_TUPLE) {  // 定长线性深探测
+        } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_LIST) {  // T021：vm-ful 元素相等
+          const MsObjList* l = (const MsObjList*)b.as.obj;
+          for (int32_t i = 0; !hit && i < l->count; i++) {
+            bool eq = false;
+            if (!msDunderEqual(vm, &l->items[i], &a, &eq)) {
+              RUNTIME_ERROR("%s", vm->errMsg);
+            }
+            hit = eq;
+          }
+        } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_TUPLE) {
           const MsObjTuple* t = (const MsObjTuple*)b.as.obj;
           for (int32_t i = 0; !hit && i < t->count; i++) {
-            hit = msValueEqual(&t->items[i], &a);
+            bool eq = false;
+            if (!msDunderEqual(vm, &t->items[i], &a, &eq)) {
+              RUNTIME_ERROR("%s", vm->errMsg);
+            }
+            hit = eq;
           }
         } else if (b.kind == MS_VAL_OBJ &&
                    (b.as.obj->type == MS_OBJ_MAP || b.as.obj->type == MS_OBJ_SET)) {
-          // map 键 / set 元素：set 直探内层 map——msObjSetHas 对不可 hash 恒 false，无法区分 TypeError
+          // map 键 / set 元素：set 直探内层 map（实例探测键归 Task 4 升级）
           const MsObjMap* m = b.as.obj->type == MS_OBJ_MAP ? (const MsObjMap*)b.as.obj
                                                            : ((const MsObjSet*)b.as.obj)->map;
-          MsMapOp mop = msObjMapGet(m, &a, NULL);  // 无分配路径：弹栈后局部引用安全
+          MsMapOp mop = msObjMapGet(m, &a, NULL);
           if (mop == MS_MAP_UNHASHABLE) {
             RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&a));
           }
@@ -1145,6 +1176,7 @@ void msVmRunFrames(MsVM* vm) {
         } else {
           RUNTIME_ERROR("TypeError: 'in' not supported for '%s'", msValueTypeName(&b));
         }
+        vm->stackTop -= 2;
         msVmPush(vm, msValueBool(hit));
         NEXT();
       }

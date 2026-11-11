@@ -287,6 +287,125 @@ TEST(binarySlowPathGcStress) {  // intern miss 分配窗口内 argv 保持 root�
   free(r.out);
 }
 
+TEST(eqDunderOverride) {  // __eq__ 覆盖 + != 取反（02 §6）
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "}\n"
+      "print(P(1) == P(1))\nprint(P(1) == P(2))\n"
+      "print(P(1) != P(2))\nprint(P(1) != P(1))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\ntrue\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(eqDefaultRefCompare) {  // 无 __eq__：引用比较（02 §6）
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "}\n"
+      "var a = P(1)\nprint(a == a)\nprint(P(1) == P(1))\nprint(P(1) == 1)\nprint(1 == P(1))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\nfalse\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(eqDeepInContainers) {  // 容器递归（02 §6 全量 vm 化）
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> not (o is nil) && this.x == o.x\n"
+      "}\n"
+      "print([P(1)] == [P(1)])\nprint([P(1)] == [P(2)])\n"
+      "print((P(1),) == (P(1),))\nprint({1: P(1)} == {1: P(1)})\n"
+      "print([P(1)] == [1])\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\ntrue\ntrue\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(eqInListAndTuple) {  // v in [w] / list.indexOf 走 __eq__
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "}\n"
+      "var xs = [P(1), P(2)]\n"
+      "print(P(2) in xs)\nprint(P(9) in xs)\n"
+      "print(xs.indexOf(P(1)))\n"
+      "print(P(1) in (P(3), P(1)))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\n0\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(eqErrInContainerPropagates) {  // 容器递归内 __eq__ 抛错 → 传播中止（不得静默判不等续跑）
+  RunResult r = runSrc(
+      "class E {\n"
+      "    func __eq__(o) -> o.x\n"
+      "}\n"
+      "print([E()] == [E()])\n"
+      "print(\"unreachable\")\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "", r.out);  // 传播中止：print 未写即 unwind（吞错则已写 "false\n"）
+  EXPECT(ctx, strstr(r.err, "has no attribute") != NULL);  // 原生用户错误保留（I1 回归）
+  free(r.out);
+}
+
+TEST(removeUsesDunderEq) {  // xs.remove 走 __eq__（与 indexOf 同族语义）
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> not (o is nil) && this.x == o.x\n"
+      "}\n"
+      "var xs = [P(1), P(2)]\n"
+      "xs.remove(P(1))\n"
+      "print(len(xs))\n"
+      "print(xs[0] == P(2))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(eqMixedPureLeaves) {  // 容器混纯域叶子（C1 回归：递归内纯值须经纯相等判定）
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> not (o is nil) && this.x == o.x\n"
+      "}\n"
+      "print([P(1), 1] == [P(1), 1])\n"
+      "print([P(1), \"a\"] == [P(1), \"a\"])\n"
+      "print([P(1), [1]] == [P(1), [1]])\n"
+      "print({1: P(1), 2: \"a\"} == {1: P(1), 2: \"a\"})\n"
+      "print((P(1), nil) == (P(1), nil))\n"
+      "print([P(1), 2] == [P(1), 3])\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\ntrue\ntrue\ntrue\ntrue\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(eqMapMutatedDuringCompare) {  // __eq__ 内变更被比较 map → 保守 false + 存活（M1 回归）
+  RunResult r = runSrc(
+      "var first = true\n"
+      "class Evil {\n"
+      "    func __eq__(o) {\n"
+      "        if first {\n"
+      "            first = false\n"
+      "            c.clear()\n"
+      "        }\n"
+      "        return true\n"
+      "    }\n"
+      "}\n"
+      "var c = {1: Evil()}\n"
+      "var d = {1: Evil()}\n"
+      "print(c == d)\n"
+      "print(len(c))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "false\n0\n", r.out);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -302,6 +421,14 @@ int main(void) {
   unaryNegInvert(&ctx);
   bitwiseDunders(&ctx);
   binarySlowPathGcStress(&ctx);
+  eqDunderOverride(&ctx);
+  eqDefaultRefCompare(&ctx);
+  eqDeepInContainers(&ctx);
+  eqInListAndTuple(&ctx);
+  eqErrInContainerPropagates(&ctx);
+  removeUsesDunderEq(&ctx);
+  eqMixedPureLeaves(&ctx);
+  eqMapMutatedDuringCompare(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;
