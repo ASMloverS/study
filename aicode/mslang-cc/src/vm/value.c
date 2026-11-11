@@ -227,7 +227,7 @@ bool msValueIsTruthy(const MsValue* v) {
 
 // vm-ful 深相等（T021，02 §6 全量 vm 化）：实例走 __eq__（真值化）、容器逐元素递归；
 // a/b 为调用方持有存储（C 局部——vm->stack 扩容搬移不影响）；容器元素逐迭代重取；
-// map 键查找走纯面（实例键归 Task 4）；__eq__ 内变更容器 → 保守判不等（文档化语义）
+// map/set 键探测走 dunder 面（实例键 __hash__/__eq__）；__eq__ 内变更容器 → 保守判不等（文档化语义）
 static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
                               bool* out);
 
@@ -292,8 +292,9 @@ static bool tupleEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int3
   return true;
 }
 
-// map 值递归 vm-ful：键查找纯面（实例键 Task 4）；快照双表结构（slots 指针 + liveCount），
-// __eq__ 值窗口内变更任一侧 → 保守判不等（cursor 失守显式化，同 mapForm 快照哲学）
+// map vm-ful 深相等（T021）：键查找经 msDunderMapGet（键可为实例）、值递归 vm-ful；
+// 快照双表结构（slots 指针 + liveCount），__hash__/__eq__ 窗口内变更任一侧 → 保守判不等
+// （cursor 失守显式化，同 mapForm 快照哲学）
 static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
                             bool* out) {
   if (a->as.obj == b->as.obj) {
@@ -320,18 +321,67 @@ static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
       *out = false;  // 结构失守：__eq__ 内变更（布局无关快照检测）
       return true;
     }
+    MsValue mk = *msObjMapKeyAt(ma, cur);  // 槽键拷贝：__hash__/__eq__ 内再哈希可迁槽载荷
     MsValue ov = msValueNil();
-    if (msObjMapGet(mb, msObjMapKeyAt(ma, cur), &ov) != MS_MAP_OK) {
-      *out = false;  // 键缺失
+    MsMapOp mop = msDunderMapGet(vm, mb, &mk, &ov);  // T021：实例键 vm-ful
+    if (vm->hasError) {
+      return false;  // 键 __hash__/__eq__ 用户错误
+    }
+    if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
+        mb->liveCount != liveB0 || mop != MS_MAP_OK) {
+      *out = false;  // 键窗口失守或键缺失（保守判不等）
       return true;
     }
+    MsValue av = *msObjMapValueAt(ma, cur);  // 槽值拷贝：值 __eq__ 窗口内 ma 可再哈希迁槽
+    if (!msVmPush(vm, av) || !msVmPush(vm, ov)) {  // root 对：值窗口内源槽可被再入清除（C1 同款锚定）
+      return false;  // StackOverflow 槽已置
+    }
     bool eq = false;
-    if (!valueEqualVmDepth(vm, msObjMapValueAt(ma, cur), &ov, depth + 1, &eq)) {
+    bool okv = valueEqualVmDepth(vm, &av, &ov, depth + 1, &eq);
+    vm->stackTop -= 2;  // 弹 root 对
+    if (!okv) {
       return false;  // 槽已置
     }
     if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
         mb->liveCount != liveB0 || !eq) {
       *out = false;  // 窗口闭合校验（结构或值）
+      return true;
+    }
+  }
+  *out = true;
+  return true;
+}
+
+// set 深相等 vm-ful（T021）：元素经 msDunderSetHas 探测（元素可为实例键）；
+// 快照双表结构，__hash__/__eq__ 窗口失守保守判不等（同 mapEqualVmDepth 哲学）
+static bool setEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth, bool* out) {
+  if (a->as.obj == b->as.obj) {
+    *out = true;  // 同一对象短路（自引用安全）
+    return true;
+  }
+  const MsObjSet* sa = (const MsObjSet*)a->as.obj;
+  const MsObjSet* sb = (const MsObjSet*)b->as.obj;
+  if (msObjSetCount(sa) != msObjSetCount(sb)) {
+    *out = false;
+    return true;
+  }
+  if (depth >= MS_EQ_MAX_DEPTH) {
+    *out = false;
+    return true;
+  }
+  const MsMapSlot* slotsA0 = sa->map->slots;  // 结构快照（mapEqualVmDepth 同款）
+  const MsMapSlot* slotsB0 = sb->map->slots;
+  int32_t liveA0 = sa->map->liveCount;
+  int32_t liveB0 = sb->map->liveCount;
+  for (ms_i64 cur = msObjMapFirst(sa->map); cur >= 0; cur = msObjMapNext(sa->map, cur)) {
+    MsValue k = *msObjMapKeyAt(sa->map, cur);  // 槽键拷贝（再哈希防护）
+    MsMapOp mop = msDunderSetHas(vm, sb, &k);
+    if (vm->hasError) {
+      return false;
+    }
+    if (sa->map->slots != slotsA0 || sb->map->slots != slotsB0 || sa->map->liveCount != liveA0 ||
+        sb->map->liveCount != liveB0 || mop != MS_MAP_OK) {
+      *out = false;  // 结构失守或元素缺失
       return true;
     }
   }
@@ -364,6 +414,9 @@ static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int3
     }
     if (a->as.obj->type == MS_OBJ_MAP && b->as.obj->type == MS_OBJ_MAP) {
       return mapEqualVmDepth(vm, a, b, depth, out);
+    }
+    if (a->as.obj->type == MS_OBJ_SET && b->as.obj->type == MS_OBJ_SET) {  // T021：元素可为实例键
+      return setEqualVmDepth(vm, a, b, depth, out);
     }
   }
   *out = msValueEqual(a, b);  // 纯域叶子：容器递归不经 msDunderEqual 快路径，此处补判（实例对已被上方分支拦截）

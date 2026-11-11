@@ -20,6 +20,7 @@
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
 #include "vm/call.h"
+#include "vm/dunder.h"
 
 static void bErr(MsVM* vm, const char* fmt, ...) {  // 同 list_methods.c methodError 形态
   va_list ap;
@@ -459,14 +460,18 @@ static MsValue nativeBool(MsVM* vm, int32_t argc, const MsValue* args) {  // 真
   return msValueBool(msValueIsTruthy(&args[0]));
 }
 
-static MsValue nativeHash(MsVM* vm, int32_t argc, const MsValue* args) {  // 数值塔归一（02 §7）
+static MsValue nativeHash(MsVM* vm, int32_t argc, const MsValue* args) {  // 数值塔归一（02 §7）；T021 实例协议
   if (argc != 1) {
     bErr(vm, "ArgumentError: hash expects 1 argument");
     return msValueNil();
   }
+  MsValue v = args[0];  // C 局部拷贝：args 即 vm->stack 内部（__hash__ 窗口扩容搬移禁令）
   ms_u64 h = 0;
-  if (msValueHash(&args[0], &h) != MS_HASH_OK) {
-    bErr(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&args[0]));
+  if (msDunderHash(vm, &v, &h) != MS_HASH_OK) {
+    if (vm->hasError) {
+      return msValueNil();  // __hash__ 用户错误/返回类型错误槽已置
+    }
+    bErr(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&v));
     return msValueNil();
   }
   return msValueInt((ms_i64)h);

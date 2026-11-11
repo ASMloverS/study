@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "obj/obj_bigint.h"
 #include "obj/obj_func.h"
 #include "obj/obj_string.h"
 #include "vm/call.h"
@@ -102,4 +103,207 @@ bool msDunderEqual(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
   bool ok = msValueEqualVm(vm, a, b, out);  // 传原始指针（C 局部稳定；栈槽地址会随扩容搬移悬垂）
   vm->stackTop -= 2;  // 弹 root 对（嵌套 push/pop 均在本对之上）
   return ok;
+}
+
+// 实例键 hash（设计 §4）：齐备规则（06 §7：__eq__+__hash__ 同时定义）+ __hash__ 调用 + 数值塔归一（02 §7）。
+// key 须已 root（调用方栈上/容器内）；true=OK；false 且 hasError=用户/类型错误；
+// false 且 !hasError 且 *unhashable=true=不可哈希
+static bool duHashKey(MsVM* vm, const MsValue* key, ms_u64* out, bool* unhashable) {
+  *unhashable = false;
+  if (!msIsInstance(key)) {
+    if (msValueHash(key, out) != MS_HASH_OK) {
+      *unhashable = true;
+    }
+    return !*unhashable;
+  }
+  const MsObjInstance* inst = (const MsObjInstance*)key->as.obj;
+  MsValue eqm;
+  MsValue hm;
+  bool hasEq = msDunderFind(vm, inst, "__eq__", 6, &eqm);
+  bool hasHash = hasEq ? msDunderFind(vm, inst, "__hash__", 8, &hm) : false;  // 短路省查表
+  if (vm->hasError) {
+    return false;  // OOM 槽已置
+  }
+  if (!hasEq || !hasHash) {
+    *unhashable = true;  // 06 §7：齐备才可哈希
+    return false;
+  }
+  MsValue r = msValueNil();
+  if (msDunderInvoke(vm, inst, "__hash__", 8, NULL, 0, &r) != MS_DU_OK) {
+    return false;  // 用户错误槽已置
+  }
+  if (r.kind == MS_VAL_I64) {
+    *out = msHashNumericI64(r.as.i);
+    return true;
+  }
+  if (r.kind == MS_VAL_F64) {
+    *out = msHashNumericF64(r.as.f);
+    return true;
+  }
+  if (msIsBigint(&r)) {
+    *out = msHashNumericBigint((const MsObjBigInt*)r.as.obj);
+    return true;
+  }
+  duErr(vm, "TypeError: __hash__ must return a number");
+  return false;
+}
+
+MsHashStatus msDunderHash(MsVM* vm, const MsValue* v, ms_u64* out) {
+  bool unhashable = false;
+  if (!duHashKey(vm, v, out, &unhashable)) {
+    return MS_HASH_UNHASHABLE;  // 用户错误：hasError 已置（调用方区分）
+  }
+  return MS_HASH_OK;
+}
+
+typedef enum { DU_MAP_GET = 0, DU_MAP_PUT, DU_MAP_REMOVE } DuMapKind;
+
+// vm-ful 探测（设计 §3）：线性步进；实例槽键经 msDunderEqual（__hash__/__eq__ 可执行用户代码）；
+// 每次用户窗口后校验快照（cap/usedCount/槽 state+hash+占据者身份），失守整体重启（不设上限，同 CPython）；
+// 记录墓穴提交前复验（窗口内复用即重启）。key/value 须由调用方 root（OP peek 栈槽/natives args/
+// 容器内部）——本函数不再压栈
+static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value, MsValue* outOld,
+                       DuMapKind kind) {
+  ms_u64 hash = 0;
+  bool unhashable = false;
+  if (!duHashKey(vm, key, &hash, &unhashable)) {
+    return MS_MAP_UNHASHABLE;  // 用户错误：hasError 已置（调用方先查）
+  }
+  for (;;) {
+    if (kind == DU_MAP_PUT && !msMapEnsureRoom(vm, m)) {
+      return MS_MAP_OOM;
+    }
+    if (m->cap == 0) {
+      return MS_MAP_NOENT;
+    }
+    int32_t cap0 = m->cap;
+    int32_t used0 = m->usedCount;
+    ms_i64 mask = m->cap - 1;
+    ms_i64 idx = (ms_i64)(hash & (ms_u64)mask);
+    ms_i64 insert = -1;  // 首个墓穴（无墓穴则 EMPTY 落点；全表皆活 → -1 满表防御路径）
+    bool insertWasTomb = false;  // insert 源自探测期记录的墓穴（跨用户窗口，提交前须复验）
+    bool restart = false;
+    ms_i64 hit = -1;
+    for (int32_t n = 0; n < m->cap; n++) {
+      const MsMapSlot* s = &m->slots[idx];
+      if (s->state == MS_MSS_EMPTY) {
+        if (insert < 0) {
+          insert = idx;  // 无墓穴：EMPTY 落点（窗口后观察——安全，insertWasTomb 保持 false）
+        }
+        break;  // 探测终止
+      }
+      if (s->state == MS_MSS_TOMBSTONE) {
+        if (insert < 0) {
+          insert = idx;
+          insertWasTomb = true;
+        }
+      } else if (s->hash == hash) {
+        MsValue sk = s->key;  // 拷贝：__eq__ 内再哈希可迁/清槽载荷
+        bool eq = false;
+        if (!msDunderEqual(vm, &sk, key, &eq)) {
+          return MS_MAP_UNHASHABLE;  // hasError 已置
+        }
+        if (m->cap != cap0 || m->usedCount != used0 || m->slots[idx].state != MS_MSS_ACTIVE ||
+            m->slots[idx].hash != hash || m->slots[idx].key.kind != sk.kind ||
+            (sk.kind == MS_VAL_OBJ && m->slots[idx].key.as.obj != sk.as.obj)) {
+          restart = true;  // 快照失守：结构变更或占据者被换（CPython startkey 同款身份校验）
+          break;
+        }
+        if (eq) {
+          hit = idx;
+          break;
+        }
+      }
+      idx = (idx + 1) & mask;
+    }
+    if (restart) {
+      continue;
+    }
+    if (hit >= 0) {
+      if (kind == DU_MAP_PUT) {
+        m->slots[hit].value = *value;  // 改值不动序（22 §4）
+        return MS_MAP_OK;
+      }
+      if (kind == DU_MAP_GET) {
+        if (outOld != NULL) {
+          *outOld = m->slots[hit].value;
+        }
+        return MS_MAP_OK;
+      }
+      // DU_MAP_REMOVE：墓碑 + seq 链摘除（同 msObjMapRemove 语义）
+      MsMapSlot* s = &m->slots[hit];
+      if (outOld != NULL) {
+        *outOld = s->value;
+      }
+      s->state = MS_MSS_TOMBSTONE;
+      if (s->seqPrev >= 0) {
+        m->slots[s->seqPrev].seqNext = s->seqNext;
+      } else {
+        m->seqHead = s->seqNext;
+      }
+      if (s->seqNext >= 0) {
+        m->slots[s->seqNext].seqPrev = s->seqPrev;
+      } else {
+        m->seqTail = s->seqPrev;
+      }
+      m->liveCount--;
+      return MS_MAP_OK;
+    }
+    if (kind == DU_MAP_PUT) {
+      if (insertWasTomb && m->slots[insert].state != MS_MSS_TOMBSTONE) {
+        continue;  // 记录墓穴被 __eq__ 窗口内复用：重启探测
+      }
+      if (insert < 0) {
+        if (!msMapRehash(m, m->cap * 2)) {  // 满表防御（负载门控下不可达；纯面同款）
+          return MS_MAP_OOM;
+        }
+        continue;  // 扩容后重探（必有 EMPTY 落点）
+      }
+      bool reuseTomb = m->slots[insert].state == MS_MSS_TOMBSTONE;
+      MsMapSlot* s = &m->slots[insert];
+      s->key = *key;
+      s->value = *value;
+      s->hash = hash;
+      s->state = MS_MSS_ACTIVE;
+      s->seqPrev = m->seqTail;
+      s->seqNext = -1;
+      if (m->seqTail >= 0) {
+        m->slots[m->seqTail].seqNext = insert;
+      } else {
+        m->seqHead = insert;
+      }
+      m->seqTail = insert;
+      m->liveCount++;
+      if (!reuseTomb) {
+        m->usedCount++;
+      }
+      return MS_MAP_OK;
+    }
+    return MS_MAP_NOENT;
+  }
+}
+
+MsMapOp msDunderMapGet(MsVM* vm, const MsObjMap* m, const MsValue* key, MsValue* outValue) {
+  return mapOpVm(vm, (MsObjMap*)m, key, NULL, outValue, DU_MAP_GET);  // GET 只读，const 安全
+}
+
+MsMapOp msDunderMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value) {
+  return mapOpVm(vm, m, key, value, NULL, DU_MAP_PUT);
+}
+
+MsMapOp msDunderMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOld) {
+  return mapOpVm(vm, m, key, NULL, outOld, DU_MAP_REMOVE);
+}
+
+MsMapOp msDunderSetAdd(MsVM* vm, MsObjSet* st, const MsValue* v) {
+  MsValue ph = msValueBool(true);  // 值占位（obj_set.c 同款）
+  return mapOpVm(vm, st->map, v, &ph, NULL, DU_MAP_PUT);
+}
+
+MsMapOp msDunderSetHas(MsVM* vm, const MsObjSet* st, const MsValue* v) {
+  return mapOpVm(vm, st->map, v, NULL, NULL, DU_MAP_GET);
+}
+
+MsMapOp msDunderSetRemove(MsVM* vm, MsObjSet* st, const MsValue* v) {
+  return mapOpVm(vm, st->map, v, NULL, NULL, DU_MAP_REMOVE);
 }

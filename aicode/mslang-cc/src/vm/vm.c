@@ -910,7 +910,7 @@ void msVmRunFrames(MsVM* vm) {
           MsObjSet* r = msObjSetDiff(vm, (MsObjSet*)vm->stack[vm->stackTop - 2].as.obj,
                                      (MsObjSet*)vm->stack[vm->stackTop - 1].as.obj);
           if (r == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            RUNTIME_ERROR("%s", vm->errMsg);  // 元素 __hash__/__eq__ 用户错误或 OOM（槽已置；T021）
           }
           vm->stackTop -= 2;
           msVmPush(vm, msValueObj(&r->head));
@@ -938,7 +938,7 @@ void msVmRunFrames(MsVM* vm) {
           MsObjSet* r = msObjSetIntersect(vm, (MsObjSet*)vm->stack[vm->stackTop - 2].as.obj,
                                           (MsObjSet*)vm->stack[vm->stackTop - 1].as.obj);
           if (r == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            RUNTIME_ERROR("%s", vm->errMsg);  // 元素 __hash__/__eq__ 用户错误或 OOM（槽已置；T021）
           }
           vm->stackTop -= 2;
           msVmPush(vm, msValueObj(&r->head));
@@ -962,7 +962,7 @@ void msVmRunFrames(MsVM* vm) {
           MsObjSet* r = msObjSetUnion(vm, (MsObjSet*)vm->stack[vm->stackTop - 2].as.obj,
                                       (MsObjSet*)vm->stack[vm->stackTop - 1].as.obj);
           if (r == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            RUNTIME_ERROR("%s", vm->errMsg);  // 元素 __hash__/__eq__ 用户错误或 OOM（槽已置；T021）
           }
           vm->stackTop -= 2;
           msVmPush(vm, msValueObj(&r->head));
@@ -986,7 +986,7 @@ void msVmRunFrames(MsVM* vm) {
           MsObjSet* r = msObjSetSymDiff(vm, (MsObjSet*)vm->stack[vm->stackTop - 2].as.obj,
                                         (MsObjSet*)vm->stack[vm->stackTop - 1].as.obj);
           if (r == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            RUNTIME_ERROR("%s", vm->errMsg);  // 元素 __hash__/__eq__ 用户错误或 OOM（槽已置；T021）
           }
           vm->stackTop -= 2;
           msVmPush(vm, msValueObj(&r->head));
@@ -1165,10 +1165,13 @@ void msVmRunFrames(MsVM* vm) {
           }
         } else if (b.kind == MS_VAL_OBJ &&
                    (b.as.obj->type == MS_OBJ_MAP || b.as.obj->type == MS_OBJ_SET)) {
-          // map 键 / set 元素：set 直探内层 map（实例探测键归 Task 4 升级）
+          // map 键 / set 元素：vm-ful 探测（实例键 __hash__/__eq__；T021）；a 为 peek C 局部（root 于栈）
           const MsObjMap* m = b.as.obj->type == MS_OBJ_MAP ? (const MsObjMap*)b.as.obj
                                                            : ((const MsObjSet*)b.as.obj)->map;
-          MsMapOp mop = msObjMapGet(m, &a, NULL);
+          MsMapOp mop = msDunderMapGet(vm, m, &a, NULL);
+          if (vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);  // 键 __hash__/__eq__ 用户错误
+          }
           if (mop == MS_MAP_UNHASHABLE) {
             RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&a));
           }
@@ -1239,9 +1242,12 @@ void msVmRunFrames(MsVM* vm) {
           msVmPush(vm, item);
           NEXT();
         }
-        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_MAP) {  // T015：任意 hashable 键（02 §5.2）
+        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_MAP) {  // T015 键 hashable；T021 vm-ful
           MsValue out = msValueNil();
-          MsMapOp mop = msObjMapGet((const MsObjMap*)obj.as.obj, &idx, &out);  // 无分配：peek 期无 GC 点
+          MsMapOp mop = msDunderMapGet(vm, (const MsObjMap*)obj.as.obj, &idx, &out);
+          if (vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);  // 键 __hash__/__eq__ 用户错误
+          }
           if (mop == MS_MAP_OK) {
             vm->stackTop -= 2;
             msVmPush(vm, out);
@@ -1268,21 +1274,25 @@ void msVmRunFrames(MsVM* vm) {
         RUNTIME_ERROR("TypeError: '%s' is not indexable", msValueTypeName(&obj));
       }
 
-      OPCODE(OP_SET_INDEX) {  // 弹序 val/idx/obj（03 §4 求值序 obj→idx→v 已在编译侧定型）
-        MsValue val = pop(vm);
-        MsValue idx = pop(vm);
-        MsValue obj = pop(vm);
-        // T015：put 再哈希为 malloc 路径（无 GC 点）——弹栈后局部引用安全（02 §5.2）
-        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_MAP) {
-          MsMapOp mop = msObjMapPut(vm, (MsObjMap*)obj.as.obj, &idx, &val);
+      OPCODE(OP_SET_INDEX) {  // 求值序 obj→idx→v 已在编译侧定型；T021 peek：vm-ful put 调用窗口 root
+        MsValue val = vm->stack[vm->stackTop - 1];
+        MsValue idx = vm->stack[vm->stackTop - 2];
+        MsValue obj = vm->stack[vm->stackTop - 3];
+        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_MAP) {  // T015/T021 vm-ful put
+          MsMapOp mop = msDunderMapPut(vm, (MsObjMap*)obj.as.obj, &idx, &val);
+          if (vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);  // 键 __hash__/__eq__ 用户错误
+          }
           if (mop == MS_MAP_UNHASHABLE) {
             RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&idx));
           }
           if (mop == MS_MAP_OOM) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
+          vm->stackTop -= 3;
           NEXT();
         }
+        vm->stackTop -= 3;  // 以下纯路径：弹入局部（原纪律——无用户代码窗口）
         if (msIsString(&obj)) {
           RUNTIME_ERROR("TypeError: 'string' does not support item assignment");
         }
@@ -2189,11 +2199,17 @@ void msVmRunFrames(MsVM* vm) {
         if (vm->hasError) {  // push 溢出：后续槽位腾挪（-1-2n 索引）会越界，须立即 unwind（同 OP_BUILD_LIST）
           goto dispatchExit;
         }
-        const MsValue* src = &vm->stack[vm->stackTop - 1 - 2 * n];  // 首键（map 之下）
-        for (int32_t i = 0; i < n; i++) {  // put 再哈希为 malloc 路径，无 GC 窗口
-          MsMapOp mop = msObjMapPut(vm, map, &src[2 * i], &src[2 * i + 1]);
+        for (int32_t i = 0; i < n; i++) {  // T021 vm-ful put：键 __hash__/__eq__ 可触发 GC/扩栈搬移——
+          // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
+          MsValue mk = vm->stack[vm->stackTop - 1 - 2 * n + 2 * i];  // C 局部拷贝（禁持栈内指针过窗口）
+          MsValue mv = vm->stack[vm->stackTop - 2 * n + 2 * i];
+          MsMapOp mop = msDunderMapPut(vm, map, &mk, &mv);
+          if (vm->hasError) {
+            vm->errLine = chunkLineAt(chunk, instrOff);
+            goto dispatchExit;  // 键用户错误
+          }
           if (mop == MS_MAP_UNHASHABLE) {
-            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&src[2 * i]));
+            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&mk));
           }
           if (mop == MS_MAP_OOM) {
             RUNTIME_ERROR("RuntimeError: out of memory");
@@ -2231,11 +2247,16 @@ void msVmRunFrames(MsVM* vm) {
         if (vm->hasError) {
           goto dispatchExit;
         }
-        const MsValue* src = &vm->stack[vm->stackTop - 1 - n];  // 首元素（set 之下）
-        for (int32_t i = 0; i < n; i++) {  // add 内层 put 再哈希为 malloc 路径，无 GC 窗口
-          MsMapOp mop = msObjSetAdd(vm, set, &src[i]);
+        for (int32_t i = 0; i < n; i++) {  // T021 vm-ful add：元素 __hash__/__eq__ 可触发 GC/扩栈搬移——
+          // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
+          MsValue ev = vm->stack[vm->stackTop - 1 - n + i];  // C 局部拷贝（禁持栈内指针过窗口）
+          MsMapOp mop = msDunderSetAdd(vm, set, &ev);
+          if (vm->hasError) {
+            vm->errLine = chunkLineAt(chunk, instrOff);
+            goto dispatchExit;  // 元素用户错误
+          }
           if (mop == MS_MAP_UNHASHABLE) {
-            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&src[i]));
+            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&ev));
           }
           if (mop == MS_MAP_OOM) {
             RUNTIME_ERROR("RuntimeError: out of memory");

@@ -20,7 +20,9 @@ bool msObjSetHas(const MsObjSet* st, const MsValue* v);  // 不可 hash 一律 f
 MsMapOp msObjSetRemove(MsObjSet* st, const MsValue* v);
 void msObjSetClear(MsObjSet* st);
 int32_t msObjSetCount(const MsObjSet* st);
-// 快照/拷贝/运算族：分配点——结果先落 VM 栈 root（D6）；源 a/b 由调用方 root；OOM 返回 NULL
+// 快照/拷贝/运算族：分配点——结果先落 VM 栈 root（D6）；源 a/b 由调用方 root；
+// ToList 纯快照（NULL 仅 OOM，槽未置）；Copy/Union/Intersect/Diff/SymDiff 为 T021 vm-ful
+// （元素 __hash__/__eq__ 用户代码窗口；源受护快照失守 → RuntimeError）——NULL ⇔ 错误槽已置
 MsObjList* msObjSetToList(MsVM* vm, const MsObjSet* st);  // 插入序快照
 MsObjSet* msObjSetCopy(MsVM* vm, const MsObjSet* st);
 // 运算结果序：左操作数序在前，并入右操作数新元素（symDiff：a-only 后 b-only）

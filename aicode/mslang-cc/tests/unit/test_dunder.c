@@ -406,6 +406,234 @@ TEST(eqMapMutatedDuringCompare) {  // __eq__ 内变更被比较 map → 保守 f
   free(r.out);
 }
 
+TEST(hashBothUsableAsKey) {  // __eq__+__hash__ 齐备 → 可作 map 键/set 元素/hash()（任务表 3 行）
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "    func __hash__() -> this.x\n"
+      "}\n"
+      "var m = {}\n"
+      "m[K(1)] = \"a\"\n"
+      "print(m[K(1)])\n"
+      "print(K(1) in m)\n"
+      "print(hash(K(5)) == hash(5))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "a\ntrue\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(hashEqOnlyRejected) {  // 只 __eq__ → TypeError（02 §7 防坑：齐备才可哈希）
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> true\n"
+      "}\n"
+      "var m = {}\n"
+      "m[K(1)] = 1\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  EXPECT(ctx, strstr(r.err, "unhashable") != NULL);
+  free(r.out);
+}
+
+TEST(hashDefaultInstanceRejected) {  // 无 dunder 默认不可哈希（06 §7）
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var s = set()\n"
+      "s.add(K())\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(hashMustReturnNumber) {  // __hash__ 返回 string → TypeError
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> true\n"
+      "    func __hash__() -> \"x\"\n"
+      "}\n"
+      "var v = hash(K(1))\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "__hash__") != NULL);
+  free(r.out);
+}
+
+TEST(mapEqualInstanceKeys) {  // 实例键 map 相等（键查找 vm-ful）
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "    func __hash__() -> this.x\n"
+      "}\n"
+      "var a = {}\nvar b = {}\n"
+      "a[K(1)] = 1\nb[K(1)] = 1\n"
+      "print(a == b)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\n", r.out);
+  free(r.out);
+}
+
+TEST(setWithInstanceKeys) {  // set.add/in/相等/remove（元素为实例键）
+  RunResult r = runSrc(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "    func __hash__() -> this.x\n"
+      "}\n"
+      "var s = set()\n"
+      "s.add(K(1))\n"
+      "s.add(K(1))\n"
+      "print(len(s))\n"
+      "print(K(1) in s)\n"
+      "var t = set()\n"
+      "t.add(K(1))\n"
+      "print(s == t)\n"
+      "s.remove(K(1))\n"
+      "print(len(s))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\ntrue\ntrue\n0\n", r.out);
+  free(r.out);
+}
+
+TEST(hashKeyGcStress) {  // __hash__ 调用窗口内键值保活（GC 每分配触发；T2 UAF 同类回归）
+  RunResult r = runSrcHeapCap(
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "    func __hash__() -> len(\"${this.x}\") * 31 + this.x\n"
+      "}\n"
+      "var m = {}\n"
+      "m[K(7)] = \"val\"\n"
+      "print(m[K(7)])\n"
+      "print(len(m))\n",
+      "1");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "val\n1\n", r.out);
+  free(r.out);
+}
+
+TEST(mapTombRefillDuringEq) {  // 探测期墓穴被 __eq__ 窗口内复用 → 提交前复验（Bug 1 回归）：
+  // 全键 hash=1 强制单链（槽位确定）：删 K(2) 留墓穴@2；PUT K(4) 探测经 K(3) 时 __eq__ 插入
+  // K(99) 恰好复用墓穴@2（净 usedCount/cap 不变）——提交若不复验即覆盖活槽 → seq 自环/计数虚增
+  RunResult r = runSrc(
+      "var armed = false\n"
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) {\n"
+      "        if armed && this.x == 3 {\n"
+      "            armed = false\n"
+      "            m[K(99)] = \"z\"\n"
+      "        }\n"
+      "        return this.x == o.x\n"
+      "    }\n"
+      "    func __hash__() -> 1\n"
+      "}\n"
+      "var m = {}\n"
+      "m[K(1)] = \"a\"\n"
+      "m[K(2)] = \"b\"\n"
+      "m[K(3)] = \"c\"\n"
+      "m.remove(K(2))\n"
+      "armed = true\n"
+      "m[K(4)] = \"d\"\n"
+      "print(len(m))\n"
+      "print(m.has(K(99)))\n"
+      "var n = 0\n"
+      "for k in m {\n"
+      "    n = n + 1\n"
+      "    if n > 10 { break }\n"
+      "}\n"
+      "print(n)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "4\ntrue\n4\n", r.out);  // 键集 K(1),K(3),K(99),K(4)；seq 链无自环
+  free(r.out);
+}
+
+TEST(mapOccupantSwapDuringEq) {  // 候选槽占据者被 __eq__ 窗口内同位调包 → 身份复验（Bug 2 回归）：
+  // PUT 新 K(2) 探测至槽 2（旧 K(2) 占据）时 __eq__ 先删 K(2) 再插 hash=1 的 K(9)（墓穴复用，
+  // 净计数零、state/hash 复原）——旧守卫全过但占据者已换；eq 结果系对旧占据者计算 → 命中转写错条目
+  RunResult r = runSrc(
+      "var armed = false\n"
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) {\n"
+      "        if armed && this.x == 2 {\n"
+      "            armed = false\n"
+      "            m.remove(K(2))\n"
+      "            m[K(9)] = \"z\"\n"
+      "        }\n"
+      "        return this.x == o.x\n"
+      "    }\n"
+      "    func __hash__() -> 1\n"
+      "}\n"
+      "var m = {}\n"
+      "m[K(1)] = \"a\"\n"
+      "m[K(2)] = \"b\"\n"
+      "m[K(3)] = \"c\"\n"
+      "armed = true\n"
+      "m[K(2)] = \"b2\"\n"
+      "print(m[K(2)])\n"
+      "print(m[K(3)])\n"
+      "print(m[K(9)])\n"
+      "print(len(m))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "b2\nc\nz\n4\n", r.out);  // 新 K(2) 落位、K(3)/K(9) 值完好
+  free(r.out);
+}
+
+TEST(mapUpdateValueGcStress) {  // C1 回归：update/copy 源值跨 put 窗口 root——武装 __hash__ 删当次条目
+  // + 净计数再平衡（绕过快照守卫）+ 垃圾分配触发 GC；墓碑载荷不标记 → 未 root 的值被回收
+  // （修前 dst[K(1)] 类型混淆；修后原样列表）。cap 8192，update/copy 两相全覆盖
+  RunResult r = runSrcHeapCap(
+      "var armed = false\n"
+      "var armAt = 0\n"
+      "var victim = nil\n"
+      "class K {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __eq__(o) -> this.x == o.x\n"
+      "    func __hash__() {\n"
+      "        if armed && this.x == armAt {\n"
+      "            armed = false\n"
+      "            victim.remove(this)\n"
+      "            victim[K(2)] = \"rebalance\"\n"
+      "            var junk = \"\"\n"
+      "            var i = 0\n"
+      "            while i < 40 {\n"
+      "                junk = junk + \"xxxxxxxxxxxxxxxx\"\n"
+      "                i += 1\n"
+      "            }\n"
+      "        }\n"
+      "        return this.x\n"
+      "    }\n"
+      "}\n"
+      "var src = {}\n"
+      "src[K(1)] = [11, 22, 33]\n"
+      "src[K(3)] = \"keep\"\n"
+      "var dst = {}\n"
+      "victim = src\n"
+      "armAt = 1\n"
+      "armed = true\n"
+      "dst.update(src)\n"
+      "print(dst[K(1)])\n"
+      "print(len(dst[K(1)]))\n"
+      "var src2 = {}\n"
+      "src2[K(4)] = [44, 55]\n"
+      "src2[K(6)] = \"keep2\"\n"
+      "victim = src2\n"
+      "armAt = 4\n"
+      "armed = true\n"
+      "var cp = src2.copy()\n"
+      "print(cp[K(4)])\n"
+      "print(len(cp[K(4)]))\n",
+      "8192");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "[11, 22, 33]\n3\n[44, 55]\n2\n", r.out);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -429,6 +657,16 @@ int main(void) {
   removeUsesDunderEq(&ctx);
   eqMixedPureLeaves(&ctx);
   eqMapMutatedDuringCompare(&ctx);
+  hashBothUsableAsKey(&ctx);
+  hashEqOnlyRejected(&ctx);
+  hashDefaultInstanceRejected(&ctx);
+  hashMustReturnNumber(&ctx);
+  mapEqualInstanceKeys(&ctx);
+  setWithInstanceKeys(&ctx);
+  hashKeyGcStress(&ctx);
+  mapTombRefillDuringEq(&ctx);
+  mapOccupantSwapDuringEq(&ctx);
+  mapUpdateValueGcStress(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;

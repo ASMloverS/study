@@ -117,7 +117,8 @@ static ms_i64 mapProbe(const MsObjMap* m, ms_u64 hash, const MsValue* key, ms_i6
 }
 
 // 再哈希：沿旧 seq 链序重探入新表并重建链（插入序保持；墓碑丢弃）
-static bool mapRehash(MsObjMap* m, int32_t newCap) {
+// T021 导出（msMapRehash）：dunder.c vm-ful 面复用（再哈希不涉 __eq__，导出防复制漂移）
+bool msMapRehash(MsObjMap* m, int32_t newCap) {
   ms_i64 oldHead = m->seqHead;
   MsMapSlot* old = m->slots;
   MsMapSlot* slots = calloc((size_t)newCap, sizeof(MsMapSlot));
@@ -150,7 +151,8 @@ static bool mapRehash(MsObjMap* m, int32_t newCap) {
 }
 
 // 扩容门控：负载 > 75%（usedCount+1 计）再哈希——密集（live 过半）倍容，否则原容净化墓碑
-static bool mapEnsureRoom(MsVM* vm, MsObjMap* m) {
+// T021 导出（msMapEnsureRoom）：同上（扩容不涉 __eq__）
+bool msMapEnsureRoom(MsVM* vm, MsObjMap* m) {
   (void)vm;  // 再哈希为 malloc 路径（非 GC 触发点；文件头 GC 纪律）
   if (m->cap == 0) {
     MsMapSlot* slots = calloc(MS_MAP_INIT_CAP, sizeof(MsMapSlot));
@@ -163,7 +165,7 @@ static bool mapEnsureRoom(MsVM* vm, MsObjMap* m) {
   }
   if ((ms_i64)(m->usedCount + 1) * 4 > (ms_i64)m->cap * 3) {  // int64 防大容量乘法溢出
     int32_t newCap = (ms_i64)m->liveCount * 2 >= m->cap ? m->cap * 2 : m->cap;
-    return mapRehash(m, newCap);
+    return msMapRehash(m, newCap);
   }
   return true;
 }
@@ -173,7 +175,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
   if (msValueHash(key, &hash) != MS_HASH_OK) {
     return MS_MAP_UNHASHABLE;
   }
-  if (!mapEnsureRoom(vm, m)) {
+  if (!msMapEnsureRoom(vm, m)) {
     return MS_MAP_OOM;
   }
   for (;;) {
@@ -205,7 +207,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
       }
       return MS_MAP_OK;
     }
-    if (!mapRehash(m, m->cap * 2)) {  // 满表防御路径（负载门控下不可达）
+    if (!msMapRehash(m, m->cap * 2)) {  // 满表防御路径（负载门控下不可达）
       return MS_MAP_OOM;
     }
   }

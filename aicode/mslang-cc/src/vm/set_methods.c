@@ -1,5 +1,6 @@
 // set 方法族（T015，10 §4）：args[0] 恒为接收者；错误约定同 list_methods.c
-// 运算族委托 obj_set 助手（源/结果 GC 契约：源由 CALL_METHOD 栈 root，结果寄存器返回）
+// T021：元素可为实例——add/remove/has 经 dunder 面（__hash__/__eq__ 用户代码窗口），
+// 元素先拷 C 局部（args 即 vm->stack 内部）；运算族委托 obj_set 助手（vm-ful，槽契约见 obj_set.h）
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 
 #include "obj/obj_list.h"
 #include "obj/obj_set.h"
+#include "vm/dunder.h"
 #include "vm/vm.h"
 
 static void methodError(MsVM* vm, const char* fmt, ...) {
@@ -21,30 +23,25 @@ static MsObjSet* recvSet(const MsValue* args) {
   return (MsObjSet*)args[0].as.obj;
 }
 
-// 不可 hash 元素 → TypeError（与 in 探测路径一致，03 §5）
-static bool elemHashable(MsVM* vm, const MsValue* v, ms_u64* outHash) {
-  if (msValueHash(v, outHash) != MS_HASH_OK) {
-    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(v));
-    return false;
-  }
-  return true;
-}
-
 static MsValue setAdd(MsVM* vm, int32_t argc, const MsValue* args) {
   if (argc != 2) {
     methodError(vm, "ArgumentError: add expects 1 argument");
     return msValueNil();
   }
-  switch (msObjSetAdd(vm, recvSet(args), &args[1])) {
-    case MS_MAP_OK:
-      return msValueNil();
-    case MS_MAP_UNHASHABLE:
-      methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&args[1]));
-      return msValueNil();
-    default:
-      methodError(vm, "RuntimeError: out of memory");
-      return msValueNil();
+  MsObjSet* st = recvSet(args);
+  MsValue v = args[1];  // C 局部拷贝：args 即 vm->stack 内部（扩容搬移禁令）
+  MsMapOp mop = msDunderSetAdd(vm, st, &v);  // T021：实例元素 vm-ful
+  if (vm->hasError) {
+    return msValueNil();  // __hash__/__eq__ 用户错误槽已置
   }
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&v));
+    return msValueNil();
+  }
+  if (mop != MS_MAP_OK) {
+    methodError(vm, "RuntimeError: out of memory");
+  }
+  return msValueNil();
 }
 
 // remove(x)：缺元素 KeyError；返回 nil（list.remove / map.remove 先例）
@@ -53,11 +50,17 @@ static MsValue setRemove(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: remove expects 1 argument");
     return msValueNil();
   }
-  ms_u64 hash = 0;
-  if (!elemHashable(vm, &args[1], &hash)) {
+  MsObjSet* st = recvSet(args);
+  MsValue v = args[1];  // C 局部拷贝（同 add）
+  MsMapOp mop = msDunderSetRemove(vm, st, &v);  // T021：实例元素 vm-ful
+  if (vm->hasError) {
     return msValueNil();
   }
-  if (msObjSetRemove(recvSet(args), &args[1]) == MS_MAP_NOENT) {
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&v));
+    return msValueNil();
+  }
+  if (mop == MS_MAP_NOENT) {
     methodError(vm, "KeyError: key not found");
   }
   return msValueNil();
@@ -68,11 +71,17 @@ static MsValue setHas(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: has expects 1 argument");
     return msValueNil();
   }
-  ms_u64 hash = 0;
-  if (!elemHashable(vm, &args[1], &hash)) {
+  MsObjSet* st = recvSet(args);
+  MsValue v = args[1];  // C 局部拷贝（同 add）
+  MsMapOp mop = msDunderSetHas(vm, st, &v);  // T021：实例元素 vm-ful
+  if (vm->hasError) {
     return msValueNil();
   }
-  return msValueBool(msObjSetHas(recvSet(args), &args[1]));
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&v));
+    return msValueNil();
+  }
+  return msValueBool(mop == MS_MAP_OK);
 }
 
 static MsValue setClear(MsVM* vm, int32_t argc, const MsValue* args) {
@@ -91,8 +100,7 @@ static MsValue setCopy(MsVM* vm, int32_t argc, const MsValue* args) {
   }
   MsObjSet* r = msObjSetCopy(vm, recvSet(args));  // 接收者在 CALL_METHOD 栈 root
   if (r == NULL) {
-    methodError(vm, "RuntimeError: out of memory");
-    return msValueNil();
+    return msValueNil();  // T021：vm-ful 助手 NULL ⇔ 错误槽已置（用户错误/RuntimeError）
   }
   return msValueObj(&r->head);
 }
@@ -123,8 +131,7 @@ static MsValue setAlgebra(MsVM* vm, int32_t argc, const MsValue* args, const cha
   }
   MsObjSet* r = op(vm, recvSet(args), (const MsObjSet*)args[1].as.obj);  // 双源均在栈
   if (r == NULL) {
-    methodError(vm, "RuntimeError: out of memory");
-    return msValueNil();
+    return msValueNil();  // T021：vm-ful 助手 NULL ⇔ 错误槽已置（用户错误/RuntimeError）
   }
   return msValueObj(&r->head);
 }

@@ -1,6 +1,7 @@
 // map 方法族（T015，10 §4）：args[0] 恒为接收者（D5 机制复用；错误约定同 list_methods）
 // GC 纪律：接收者与实参由 CALL_METHOD peek 保栈 root；keys/values/items 快照逐值落栈后
-// msVmCollectStackToList 收集（D10）；copy 结果经寄存器返回（put 内部 calloc 无 GC 触发点）
+// msVmCollectStackToList 收集（D10）；T021：键可为实例——get/has/remove/update/copy 经
+// dunder 面（__hash__/__eq__ 用户代码窗口），键值一律先拷 C 局部（args 即 vm->stack 内部）
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include "obj/obj_list.h"
 #include "obj/obj_map.h"
 #include "obj/obj_tuple.h"
+#include "vm/dunder.h"
 #include "vm/vm.h"
 
 static void methodError(MsVM* vm, const char* fmt, ...) {
@@ -23,15 +25,6 @@ static MsObjMap* recvMap(const MsValue* args) {
   return (MsObjMap*)args[0].as.obj;
 }
 
-// 不可 hash 键 → TypeError（与 m[k] 索引路径一致，02 §5.2）
-static bool keyHashable(MsVM* vm, const MsValue* key, ms_u64* outHash) {
-  if (msValueHash(key, outHash) != MS_HASH_OK) {
-    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(key));
-    return false;
-  }
-  return true;
-}
-
 // ---- 查询族 ----
 
 // get(k[, default])：缺键回 default/nil 永不抛（10 §4）；不可 hash 键仍为类型错
@@ -40,15 +33,22 @@ static MsValue mapGet(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: get expects 1-2 arguments");
     return msValueNil();
   }
-  ms_u64 hash = 0;
-  if (!keyHashable(vm, &args[1], &hash)) {
+  MsObjMap* m = recvMap(args);  // 指针/键值先拷：dunder 窗口可扩栈搬移 args 区
+  MsValue k = args[1];
+  MsValue dflt = argc == 3 ? args[2] : msValueNil();
+  MsValue out = msValueNil();
+  MsMapOp mop = msDunderMapGet(vm, m, &k, &out);  // T021：实例键 vm-ful
+  if (vm->hasError) {
+    return msValueNil();  // 键 __hash__/__eq__ 用户错误槽已置
+  }
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&k));
     return msValueNil();
   }
-  MsValue out = msValueNil();
-  if (msObjMapGet(recvMap(args), &args[1], &out) == MS_MAP_OK) {
+  if (mop == MS_MAP_OK) {
     return out;
   }
-  return argc == 3 ? args[2] : msValueNil();
+  return dflt;
 }
 
 static MsValue mapHas(MsVM* vm, int32_t argc, const MsValue* args) {
@@ -56,11 +56,17 @@ static MsValue mapHas(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: has expects 1 argument");
     return msValueNil();
   }
-  ms_u64 hash = 0;
-  if (!keyHashable(vm, &args[1], &hash)) {
+  MsObjMap* m = recvMap(args);
+  MsValue k = args[1];  // C 局部拷贝：args 即 vm->stack 内部（扩容搬移禁令）
+  MsMapOp mop = msDunderMapGet(vm, m, &k, NULL);
+  if (vm->hasError) {
     return msValueNil();
   }
-  return msValueBool(msObjMapGet(recvMap(args), &args[1], NULL) == MS_MAP_OK);
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&k));
+    return msValueNil();
+  }
+  return msValueBool(mop == MS_MAP_OK);
 }
 
 static MsValue mapLen(MsVM* vm, int32_t argc, const MsValue* args) {
@@ -79,11 +85,17 @@ static MsValue mapRemove(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: remove expects 1 argument");
     return msValueNil();
   }
-  ms_u64 hash = 0;
-  if (!keyHashable(vm, &args[1], &hash)) {
+  MsObjMap* m = recvMap(args);
+  MsValue k = args[1];  // C 局部拷贝：args 即 vm->stack 内部（扩容搬移禁令）
+  MsMapOp mop = msDunderMapRemove(vm, m, &k, NULL);  // T021：实例键 vm-ful
+  if (vm->hasError) {
     return msValueNil();
   }
-  if (msObjMapRemove(recvMap(args), &args[1], NULL) == MS_MAP_NOENT) {
+  if (mop == MS_MAP_UNHASHABLE) {
+    methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&k));
+    return msValueNil();
+  }
+  if (mop == MS_MAP_NOENT) {
     methodError(vm, "KeyError: key not found");
   }
   return msValueNil();
@@ -99,6 +111,7 @@ static MsValue mapClear(MsVM* vm, int32_t argc, const MsValue* args) {
 }
 
 // update(other)：other 须为 map；既有键原位改值、新键按 other 插入序追加（22 §4）
+// T021：键可为实例——put 经 dunder 面；源迭代受护快照失守 → RuntimeError（保守中止）
 static MsValue mapUpdate(MsVM* vm, int32_t argc, const MsValue* args) {
   if (argc != 2) {
     methodError(vm, "ArgumentError: update expects 1 argument");
@@ -113,12 +126,34 @@ static MsValue mapUpdate(MsVM* vm, int32_t argc, const MsValue* args) {
   if (dst == other) {
     return msValueNil();  // 自别名：按语义 no-op（put 再哈希会失效遍历下标，obj_map.h 契约）
   }
-  for (ms_i64 s = msObjMapFirst(other); s >= 0; s = msObjMapNext(other, s)) {
-    // put 内部 calloc 再哈希无 GC 触发点；dst/other 均在 CALL_METHOD 栈
-    if (msObjMapPut(vm, dst, msObjMapKeyAt(other, s), msObjMapValueAt(other, s)) == MS_MAP_OOM) {
+  const MsMapSlot* slots0 = other->slots;  // 结构快照：__hash__/__eq__ 窗口内源可被再哈希/增删
+  int32_t live0 = other->liveCount;
+  for (ms_i64 cur = msObjMapFirst(other); cur >= 0;) {
+    if (other->slots != slots0 || other->liveCount != live0 || cur >= other->cap ||
+        other->slots[cur].state != MS_MSS_ACTIVE) {  // 防御纵深：游标非活亦失守
+      methodError(vm, "RuntimeError: container changed during update");
+      return msValueNil();
+    }
+    MsValue k = other->slots[cur].key;         // 槽载荷拷贝（窗口内可迁移）
+    MsValue v = other->slots[cur].value;
+    ms_i64 next = other->slots[cur].seqNext;   // 后继先行读出（载荷留存契约）
+    if (!msVmPush(vm, k) || !msVmPush(vm, v)) {  // root 对：put 窗口内源槽可被再入清/迁（C1：值载荷墓碑不标记）
+      return msValueNil();  // StackOverflow 槽已置
+    }
+    MsMapOp mop = msDunderMapPut(vm, dst, &k, &v);  // dst/other 均在 CALL_METHOD 栈
+    vm->stackTop -= 2;  // 弹 root 对
+    if (vm->hasError) {
+      return msValueNil();  // 键 __hash__/__eq__ 用户错误槽已置
+    }
+    if (mop == MS_MAP_UNHASHABLE) {
+      methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&k));
+      return msValueNil();
+    }
+    if (mop == MS_MAP_OOM) {
       methodError(vm, "RuntimeError: out of memory");
       return msValueNil();
     }
+    cur = next;  // 下轮顶部快照复验窗口内变更
   }
   return msValueNil();
 }
@@ -182,6 +217,8 @@ static MsValue mapItems(MsVM* vm, int32_t argc, const MsValue* args) {
   return msVmCollectStackToList(vm, n);
 }
 
+// copy()：T021 vm-ful——键可为实例（put 经 dunder 面，结果先落栈 root 跨用户代码窗口）；
+// 源迭代受护快照失守 → RuntimeError（保守中止）
 static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
   if (argc != 1) {
     methodError(vm, "ArgumentError: copy expects 0 arguments");
@@ -193,13 +230,45 @@ static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "RuntimeError: out of memory");
     return msValueNil();
   }
-  for (ms_i64 s = msObjMapFirst(src); s >= 0; s = msObjMapNext(src, s)) {
-    if (msObjMapPut(vm, r, msObjMapKeyAt(src, s), msObjMapValueAt(src, s)) == MS_MAP_OOM) {
-      methodError(vm, "RuntimeError: out of memory");
-      return msValueNil();
-    }
+  if (!msVmPush(vm, msValueObj(&r->head))) {  // 结果 root：put 窗口用户代码可触发 GC
+    return msValueNil();  // StackOverflow 槽已置；孤儿 r 交 GC 回收
   }
-  return msValueObj(&r->head);
+  const MsMapSlot* slots0 = src->slots;  // 结构快照（mapUpdate 同款）
+  int32_t live0 = src->liveCount;
+  bool ok = true;
+  for (ms_i64 cur = msObjMapFirst(src); ok && cur >= 0;) {
+    if (src->slots != slots0 || src->liveCount != live0 || cur >= src->cap ||
+        src->slots[cur].state != MS_MSS_ACTIVE) {
+      methodError(vm, "RuntimeError: container changed during copy");
+      break;
+    }
+    MsValue k = src->slots[cur].key;        // 槽载荷拷贝（窗口内可迁移）
+    MsValue v = src->slots[cur].value;
+    ms_i64 next = src->slots[cur].seqNext;
+    if (!msVmPush(vm, k) || !msVmPush(vm, v)) {  // root 对：put 窗口内源槽可被再入清/迁（C1 同 update）
+      ok = false;  // StackOverflow 槽已置
+      break;
+    }
+    MsMapOp mop = msDunderMapPut(vm, r, &k, &v);
+    vm->stackTop -= 2;  // 弹 root 对
+    if (vm->hasError) {
+      ok = false;  // 键 __hash__/__eq__ 用户错误槽已置
+      break;
+    }
+    if (mop == MS_MAP_OOM) {
+      methodError(vm, "RuntimeError: out of memory");
+      ok = false;
+      break;
+    }
+    if (mop != MS_MAP_OK) {  // UNHASHABLE 防御路径（源键入表即证）
+      methodError(vm, "TypeError: unhashable type: '%s'", msValueTypeName(&k));
+      ok = false;
+      break;
+    }
+    cur = next;
+  }
+  vm->stackTop--;  // 弹 root（失败：孤儿 r 交 GC；成功：此后无分配）
+  return ok ? msValueObj(&r->head) : msValueNil();
 }
 
 // ---- 方法表（10 §4 行序） ----
