@@ -15,6 +15,7 @@
 #include "obj/obj_set.h"
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
+#include "vm/dunder.h"
 
 MsValue msValueNil(void) {
   MsValue v = {MS_VAL_NIL, {0}};
@@ -483,16 +484,66 @@ static MsObjString* fallbackForm(MsVM* vm, const MsValue* v) {
   return msObjStringNew(vm, buf, (int32_t)strlen(buf));
 }
 
-// 类/实例形态（T020；__str__/__repr__ 归 T021）：截断安全——snprintf 返回期望长度须钳制，
+// 类形态（T020）：截断安全——snprintf 返回期望长度须钳制，
 // 否则超长类名（扫描器无标识符长度上限）下按返回值拷贝越界读栈缓冲（C1）
-static MsObjString* classForm(MsVM* vm, const MsObjClass* c, bool isInstance) {
+static MsObjString* classForm(MsVM* vm, const MsObjClass* c) {
   char buf[96];
-  int len = isInstance ? snprintf(buf, sizeof(buf), "<%.*s instance>", (int)c->name->byteLen, c->name->bytes)
-                       : snprintf(buf, sizeof(buf), "<class %.*s>", (int)c->name->byteLen, c->name->bytes);
+  int len = snprintf(buf, sizeof(buf), "<class %.*s>", (int)c->name->byteLen, c->name->bytes);
   if (len < 0 || len >= (int)sizeof(buf)) {
     len = (int)sizeof(buf) - 1;  // 截断：拷贝长度以缓冲实际内容为准
   }
   return msObjStringNew(vm, buf, len);
+}
+
+// 实例默认形态（T021，06 §5）：<ClassName instance at 0x...>；截断钳制同 classForm
+// 地址段 0x%llx 显式前缀：MSVC %p 无 0x 前缀（实现定义行为），沿 msValueToStr 强转可移植模式
+static MsObjString* instanceForm(MsVM* vm, const MsObjInstance* inst) {
+  char buf[96];
+  const MsObjClass* c = inst->klass;
+  int len = snprintf(buf, sizeof(buf), "<%.*s instance at 0x%llx>", (int)c->name->byteLen, c->name->bytes,
+                     (unsigned long long)(uintptr_t)inst);
+  if (len < 0 || len >= (int)sizeof(buf)) {
+    len = (int)sizeof(buf) - 1;
+  }
+  return msObjStringNew(vm, buf, len);
+}
+
+// dunder 形态返回值校验：非 string → TypeError 槽置 + NULL（沿 form NULL+hasError 收口契约）
+static MsObjString* instFormResult(MsVM* vm, const MsObjInstance* inst, const char* who,
+                                   const MsValue* r) {
+  if (!msIsString(r)) {
+    if (!vm->hasError) {  // 不覆盖已置错误（duErr 同款纪律）
+      const MsObjClass* c = inst->klass;
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "TypeError: %s of %.*s must return a string", who,
+               (int)c->name->byteLen, c->name->bytes);
+      vm->hasError = true;
+    }
+    return NULL;
+  }
+  return (MsObjString*)r->as.obj;
+}
+
+// 实例形态（T021，06 §5）：str 侧 __str__ → __repr__ → 默认；repr 侧仅 __repr__ → 默认。
+// v 由调用方持有处 root（既有形态纪律）；__str__/__repr__ 调用经 msDunderInvoke 自 root
+static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool strSide) {
+  MsValue r;
+  if (strSide) {
+    MsDuStatus du = msDunderInvoke(vm, inst, "__str__", 7, NULL, 0, &r);
+    if (du == MS_DU_ERR) {
+      return NULL;  // 槽已置
+    }
+    if (du == MS_DU_OK) {
+      return instFormResult(vm, inst, "__str__", &r);
+    }
+  }
+  MsDuStatus du = msDunderInvoke(vm, inst, "__repr__", 8, NULL, 0, &r);
+  if (du == MS_DU_ERR) {
+    return NULL;
+  }
+  if (du == MS_DU_OK) {
+    return instFormResult(vm, inst, "__repr__", &r);
+  }
+  return instanceForm(vm, inst);
 }
 
 // 深度限幅（T014 review）：SET_INDEX 落地后自引用/深嵌套可构造，超限层级渲染 `[...]`/`(...)`/`{...}`
@@ -508,34 +559,31 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
 static MsObjString* seqForm(MsVM* vm, const MsValue* v, int32_t depth, const char* open, const char* close,
                             bool trailingComma) {
   bool isTuple = v->as.obj->type == MS_OBJ_TUPLE;
-  const MsValue* items;
-  int32_t count;
-  if (isTuple) {
-    const MsObjTuple* t = (const MsObjTuple*)v->as.obj;
-    items = t->items;
-    count = t->count;
-  } else {
-    const MsObjList* list = (const MsObjList*)v->as.obj;
-    items = list->items;
-    count = list->count;
-  }
+  int32_t count = isTuple ? ((const MsObjTuple*)v->as.obj)->count : ((const MsObjList*)v->as.obj)->count;
   if (depth >= MS_FORM_MAX_DEPTH) {
     return msObjStringNew(vm, isTuple ? "(...)" : "[...]", 5);  // 深嵌套/循环截断（调用方持有处已 root）
   }
   int32_t startTop = vm->stackTop;
-  for (int32_t i = 0; i < count; i++) {
-    MsObjString* f = reprFormDepth(vm, &items[i], depth + 1);
+  int32_t count0 = count;  // 快照仅作上界：元素 form 内可变容器（T021 __repr__ 再入）
+  for (int32_t i = 0; i < count0; i++) {
+    const MsValue* item =
+        isTuple ? &((const MsObjTuple*)v->as.obj)->items[i] : &((const MsObjList*)v->as.obj)->items[i];
+    if (i >= (isTuple ? ((const MsObjTuple*)v->as.obj)->count : ((const MsObjList*)v->as.obj)->count)) {
+      break;  // 容器被缩短：以现 count 为准
+    }
+    MsObjString* f = reprFormDepth(vm, item, depth + 1);
     if (f == NULL || !msVmPush(vm, msValueObj(&f->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
     }
   }
+  int32_t pushed = vm->stackTop - startTop;  // 实际产出数（容器再入后可少于 count0）
   FormBuf b = {NULL, 0, 0};
   bool ok = formAppend(&b, open, (int32_t)strlen(open));
-  for (int32_t i = 0; ok && i < count; i++) {
+  for (int32_t i = 0; ok && i < pushed; i++) {
     const MsObjString* f = (const MsObjString*)vm->stack[startTop + i].as.obj;
     ok = (i == 0 || formAppend(&b, ", ", 2)) && formAppend(&b, f->bytes, (int32_t)f->byteLen);
   }
-  if (ok && trailingComma && count == 1) {
+  if (ok && trailingComma && pushed == 1) {
     ok = formAppend(&b, ",", 1);  // 单元素 tuple：close 前尾随逗号（`(1,)` 无空格）
   }
   ok = ok && formAppend(&b, close, (int32_t)strlen(close));
@@ -555,28 +603,54 @@ static MsObjString* tupleForm(MsVM* vm, const MsValue* v, int32_t depth) {
   return seqForm(vm, v, depth, "(", ")", ((const MsObjTuple*)v->as.obj)->count == 1);
 }
 
+// 渲染期容器结构失守统一出口（T021 再入）：错误槽置（不覆盖已置）+ NULL；
+// 不恢复 stackTop：错误路径整场废弃（D10 纪律）
+static MsObjString* formMutatedErr(MsVM* vm) {
+  if (!vm->hasError) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: container changed during formatting");
+    vm->hasError = true;
+  }
+  return NULL;
+}
+
 // map 形态（T015，22 §4）：`{` + `k: v`（`, ` 连接）+ `}`；空表 `{}`；str/repr 同构（键值一律 repr）
-// GC 纪律同 seqForm（D10）：键/值 form 逐个落 VM 栈 root（每条目 2 push）后统一拼装
+// GC 纪律同 seqForm（D10）：键/值 form 逐个落 VM 栈 root（每条目 2 push）后统一拼装；
+// 渲染期容器被再入变更 → RuntimeError（结构快照检测，布局无关；T021）
 static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
   const MsObjMap* m = (const MsObjMap*)v->as.obj;
   if (depth >= MS_FORM_MAX_DEPTH) {
     return msObjStringNew(vm, "{...}", 5);  // 深嵌套/循环截断（调用方持有处已 root）
   }
   int32_t startTop = vm->stackTop;
+  const MsMapSlot* slots0 = m->slots;  // 结构快照：指针变 = 再哈希（realloc）；liveCount 变 = 增删/清空
+  int32_t live0 = m->liveCount;
+  // 键/值槽指针不跨 form 调用持有：每次调用前实时读槽；每用户代码窗口闭合处比对快照
   for (ms_i64 cur = msObjMapFirst(m); cur >= 0; cur = msObjMapNext(m, cur)) {
+    if (m->slots != slots0 || m->liveCount != live0) {  // 结构失守（布局无关，主防线）
+      return formMutatedErr(vm);
+    }
+    if (cur >= m->cap || m->slots[cur].state != MS_MSS_ACTIVE) {  // 防御纵深：游标指向非活槽
+      return formMutatedErr(vm);
+    }
     MsObjString* fk = reprFormDepth(vm, msObjMapKeyAt(m, cur), depth + 1);
     if (fk == NULL || !msVmPush(vm, msValueObj(&fk->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
+    }
+    if (m->slots != slots0 || m->liveCount != live0) {  // 键 form 窗口闭合：值消费前校验
+      return formMutatedErr(vm);
     }
     MsObjString* fv = reprFormDepth(vm, msObjMapValueAt(m, cur), depth + 1);
     if (fv == NULL || !msVmPush(vm, msValueObj(&fv->head))) {
       return NULL;
     }
+    if (m->slots != slots0 || m->liveCount != live0) {  // 值 form 窗口闭合：Next 消费前校验
+      return formMutatedErr(vm);
+    }
   }
   FormBuf b = {NULL, 0, 0};
   bool ok = formAppend(&b, "{", 1);
-  int32_t i = 0;
-  for (ms_i64 cur = msObjMapFirst(m); ok && cur >= 0; cur = msObjMapNext(m, cur), i++) {
+  int32_t pushed = (vm->stackTop - startTop) / 2;  // 实际产出对数（容器再入后可少于快照）
+  for (int32_t i = 0; ok && i < pushed; i++) {
     const MsObjString* fk = (const MsObjString*)vm->stack[startTop + i * 2].as.obj;
     const MsObjString* fv = (const MsObjString*)vm->stack[startTop + i * 2 + 1].as.obj;
     ok = (i == 0 || formAppend(&b, ", ", 2)) && formAppend(&b, fk->bytes, (int32_t)fk->byteLen) &&
@@ -590,7 +664,8 @@ static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
 }
 
 // set 形态（T015，22 §4）：`{` + 元素 repr（`, ` 连接）+ `}`；空集 `set()`（`{}` 为空 map，02 §5.4）
-// GC 纪律同 mapForm（D10）：元素 form 逐个落 VM 栈 root 后统一拼装
+// GC 纪律同 mapForm（D10）：元素 form 逐个落 VM 栈 root 后统一拼装；
+// 渲染期容器被再入变更 → RuntimeError（结构快照检测，布局无关；T021）
 static MsObjString* setForm(MsVM* vm, const MsValue* v, int32_t depth) {
   const MsObjSet* st = (const MsObjSet*)v->as.obj;
   if (depth >= MS_FORM_MAX_DEPTH) {
@@ -600,16 +675,28 @@ static MsObjString* setForm(MsVM* vm, const MsValue* v, int32_t depth) {
     return msObjStringNew(vm, "set()", 5);  // 空集（`{}` 已被空 map 占用）
   }
   int32_t startTop = vm->stackTop;
+  const MsMapSlot* slots0 = st->map->slots;  // 结构快照（mapForm 同款；set 内层 map）
+  int32_t live0 = st->map->liveCount;
+  // 元素槽指针不跨 form 调用持有：每次调用前实时读槽；每用户代码窗口闭合处比对快照
   for (ms_i64 cur = msObjMapFirst(st->map); cur >= 0; cur = msObjMapNext(st->map, cur)) {
+    if (st->map->slots != slots0 || st->map->liveCount != live0) {  // 结构失守（布局无关，主防线）
+      return formMutatedErr(vm);
+    }
+    if (cur >= st->map->cap || st->map->slots[cur].state != MS_MSS_ACTIVE) {  // 防御纵深：非活槽
+      return formMutatedErr(vm);
+    }
     MsObjString* f = reprFormDepth(vm, msObjMapKeyAt(st->map, cur), depth + 1);
     if (f == NULL || !msVmPush(vm, msValueObj(&f->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
     }
+    if (st->map->slots != slots0 || st->map->liveCount != live0) {  // 元素 form 窗口闭合
+      return formMutatedErr(vm);
+    }
   }
   FormBuf b = {NULL, 0, 0};
   bool ok = formAppend(&b, "{", 1);
-  int32_t i = 0;
-  for (ms_i64 cur = msObjMapFirst(st->map); ok && cur >= 0; cur = msObjMapNext(st->map, cur), i++) {
+  int32_t pushed = vm->stackTop - startTop;  // 实际产出数（容器再入后可少于快照）
+  for (int32_t i = 0; ok && i < pushed; i++) {
     const MsObjString* f = (const MsObjString*)vm->stack[startTop + i].as.obj;
     ok = (i == 0 || formAppend(&b, ", ", 2)) && formAppend(&b, f->bytes, (int32_t)f->byteLen);
   }
@@ -643,13 +730,13 @@ static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
     if (v->as.obj->type == MS_OBJ_CLASS) {  // T020：类形态 <class Name>
       const MsObjClass* c = (const MsObjClass*)v->as.obj;
       if (c->name != NULL) {  // C 直构可无名：回落兜底形态
-        return classForm(vm, c, false);
+        return classForm(vm, c);
       }
     }
-    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T020：实例形态（__str__ 归 T021）
-      const MsObjInstance* i = (const MsObjInstance*)v->as.obj;
-      if (i->klass != NULL && i->klass->name != NULL) {
-        return classForm(vm, i->klass, true);
+    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021：__str__ → __repr__ → 默认形态
+      const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
+      if (inst->klass != NULL && inst->klass->name != NULL) {
+        return instanceStrForm(vm, inst, true);
       }
     }
   }
@@ -689,13 +776,13 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
     if (v->as.obj->type == MS_OBJ_CLASS) {  // T020：类形态 <class Name>
       const MsObjClass* c = (const MsObjClass*)v->as.obj;
       if (c->name != NULL) {  // C 直构可无名：回落兜底形态
-        return classForm(vm, c, false);
+        return classForm(vm, c);
       }
     }
-    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T020：实例形态（__repr__ 归 T021）
-      const MsObjInstance* i = (const MsObjInstance*)v->as.obj;
-      if (i->klass != NULL && i->klass->name != NULL) {
-        return classForm(vm, i->klass, true);
+    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021：repr 侧不走 __str__（06 §5）
+      const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
+      if (inst->klass != NULL && inst->klass->name != NULL) {
+        return instanceStrForm(vm, inst, false);
       }
     }
   }

@@ -1,0 +1,182 @@
+// T021：dunder 全协议单测——str/repr 形态、运算符慢路径、等价序、hash/容器/迭代/调用协议
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "binder/binder.h"
+#include "compiler/chunk.h"
+#include "compiler/compiler.h"
+#include "parser/parser.h"
+#include "scanner/scanner.h"
+#include "test_harness.h"
+#include "vm/dunder.h"
+#include "vm/vm.h"
+
+// 执行驱动（同 test_class.c）：scan → parse → bind → compile → run（stdout 捕获 tmpfile）
+typedef struct RunResult {
+  char* out;
+  bool compileOk;
+  bool hasError;
+  char err[240];
+  int32_t errLine;
+} RunResult;
+
+static char* slurpTmp(FILE* f) {
+  fflush(f);
+  long len = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char* buf = malloc((size_t)len + 1);
+  size_t got = fread(buf, 1, (size_t)len, f);
+  buf[got] = '\0';
+  fclose(f);
+  return buf;
+}
+
+static RunResult runSrc(const char* src) {
+  RunResult r = {NULL, false, false, "", -1};
+  MsDiagSink diags = {0};
+  AstArena arena;
+  astArenaInit(&arena);
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "t.ms", &arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  if (mod != NULL) {
+    Binder b;
+    binderInit(&b, &arena, "t.ms", &diags);
+    binderBind(&b, mod);
+    binderDestroy(&b);
+    Chunk c;
+    if (compilerCompile(mod, &c, "t.ms", &diags)) {
+      r.compileOk = true;
+      MsVM vm;
+      msVmInit(&vm);
+      FILE* f = tmpfile();
+      vm.out = f;
+      msVmRun(&vm, &c);
+      r.hasError = vm.hasError;
+      snprintf(r.err, sizeof(r.err), "%s", vm.errMsg);
+      r.errLine = vm.errLine;
+      r.out = slurpTmp(f);
+      msVmFree(&vm);
+      chunkFree(&c);
+    }
+  }
+  astArenaDestroy(&arena);
+  if (r.out == NULL) {
+    r.out = calloc(1, 1);
+  }
+  return r;
+}
+
+TEST(strReprFallback) {  // __str__ 未定义回落 __repr__（06 §5）；都未定义默认形态带地址
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "    func __repr__() -> \"P(${this.x})\"\n"
+      "}\n"
+      "print(str(P(7)))\n"
+      "print(repr(P(7)))\n"
+      "print(\"interp ${P(8)}\")\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "P(7)\nP(7)\ninterp P(8)\n", r.out);
+  free(r.out);
+}
+
+TEST(strDefaultForm) {  // 无 __str__/__repr__ → <Name instance at 0x...>（06 §5）
+  RunResult r = runSrc(
+      "class Q {\n"
+      "    func __init__(x) { this.x = x }\n"
+      "}\n"
+      "print(str(Q(1)))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT(ctx, strncmp("<Q instance at 0x", r.out, 17) == 0);
+  free(r.out);
+}
+
+TEST(reprNotUsedByStrWhenBoth) {  // 两者齐备：str 走 __str__、repr 走 __repr__
+  RunResult r = runSrc(
+      "class R {\n"
+      "    func __str__() -> \"S\"\n"
+      "    func __repr__() -> \"RP\"\n"
+      "}\n"
+      "print(str(R()))\n"
+      "print(repr(R()))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "S\nRP\n", r.out);
+  free(r.out);
+}
+
+TEST(strMustReturnString) {  // __str__ 返回非 string → TypeError
+  RunResult r = runSrc(
+      "class T {\n"
+      "    func __str__() -> 1\n"
+      "}\n"
+      "print(str(T()))\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  EXPECT(ctx, strstr(r.err, "__str__") != NULL);
+  free(r.out);
+}
+
+TEST(reprReentrantMapChange) {  // __repr__ 内变更被渲染 map → RuntimeError（游标失守显式化）
+  RunResult r = runSrc(
+      "class Evil {\n"
+      "    func __repr__() {\n"
+      "        m.clear()\n"
+      "        return \"E\"\n"
+      "    }\n"
+      "}\n"
+      "var m = {1: Evil()}\n"
+      "print(m)\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "RuntimeError") == r.err);
+  free(r.out);
+}
+
+TEST(reprReentrantRehash) {  // __repr__ 内插入跨负载门触发 rehash → RuntimeError（快照检测，布局无关）
+  // 12 前置键恰好压在 cap16 负载门下（(11+1)*4=48 ≯ 48）：再入插入第 13 键必触发再哈希（slots 指针变）
+  RunResult r = runSrc(
+      "class A {\n"
+      "    func __repr__() -> \"A\"\n"
+      "}\n"
+      "var m = {}\n"
+      "m[\"a\"] = A()\n"
+      "m[\"b\"] = 2\n"
+      "m[\"c\"] = 3\n"
+      "m[\"d\"] = 4\n"
+      "m[\"e\"] = 5\n"
+      "m[\"f\"] = 6\n"
+      "m[\"g\"] = 7\n"
+      "m[\"h\"] = 8\n"
+      "m[\"i\"] = 9\n"
+      "m[\"j\"] = 10\n"
+      "m[\"k\"] = 11\n"
+      "class Late {\n"
+      "    func __repr__() {\n"
+      "        m[\"x\"] = 99\n"
+      "        return \"L\"\n"
+      "    }\n"
+      "}\n"
+      "m[\"l\"] = Late()\n"
+      "print(m)\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "RuntimeError") == r.err);
+  free(r.out);
+}
+
+int main(void) {
+  TestCtx ctx = {0};
+  strReprFallback(&ctx);
+  strDefaultForm(&ctx);
+  reprNotUsedByStrWhenBoth(&ctx);
+  strMustReturnString(&ctx);
+  reprReentrantMapChange(&ctx);
+  reprReentrantRehash(&ctx);
+  if (ctx.failures > 0) {
+    fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
+    return 1;
+  }
+  return 0;
+}

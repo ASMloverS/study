@@ -909,7 +909,7 @@ TEST(typeReturnsClassName) {  // type(instance) 返回类名（06 DoD）
       "print(str(a))");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
-  EXPECT_STREQ(ctx, "Animal\n<Animal instance>\n", r.out);
+  EXPECT(ctx, strncmp("Animal\n<Animal instance at 0x", r.out, 29) == 0);  // T021 默认形态带地址
   free(r.out);
 }
 
