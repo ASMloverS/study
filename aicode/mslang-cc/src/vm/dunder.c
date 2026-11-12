@@ -105,6 +105,68 @@ bool msDunderEqual(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
   return ok;
 }
 
+MsDuStatus msDunderOrder(MsVM* vm, MsDuCmp k, const MsValue* a, const MsValue* b, bool* out) {
+  if (!msIsInstance(a)) {
+    return MS_DU_MISS;  // 左非实例（含右实例）：数值侧永不调实例 dunder（03 §6）→ 调用方 TypeError
+  }
+  const MsObjInstance* ia = (const MsObjInstance*)a->as.obj;
+  static const char* kOwn[] = {  // 显式有序 dunder（designated 显式关联，防错位）
+      [MS_DU_CMP_LT] = "__lt__", [MS_DU_CMP_LE] = "__le__",
+      [MS_DU_CMP_GT] = "__gt__", [MS_DU_CMP_GE] = "__ge__",
+  };
+  _Static_assert(sizeof(kOwn) / sizeof(kOwn[0]) == MS_DU_CMP_GE + 1,
+                 "kOwn must cover every MsDuCmp member");
+  MsValue r = msValueNil();
+  MsDuStatus du = msDunderInvoke(vm, ia, kOwn[k], 6, b, 1, &r);
+  if (du != MS_DU_MISS) {
+    if (du == MS_DU_ERR) {
+      return MS_DU_ERR;
+    }
+    *out = msValueIsTruthy(&r);
+    return MS_DU_OK;
+  }
+  bool bInst = msIsInstance(b);
+  switch (k) {  // 推导（06 §5）：a>b≡b<a、a>=b≡!(a<b)、a<=b≡!(b<a)；推导左须为实例（无反射）
+    case MS_DU_CMP_GT:
+      if (bInst) {
+        du = msDunderInvoke(vm, (const MsObjInstance*)b->as.obj, "__lt__", 6, a, 1, &r);
+        if (du == MS_DU_ERR) {
+          return MS_DU_ERR;
+        }
+        if (du == MS_DU_OK) {
+          *out = msValueIsTruthy(&r);
+          return MS_DU_OK;
+        }
+      }
+      break;
+    case MS_DU_CMP_GE:
+      du = msDunderInvoke(vm, ia, "__lt__", 6, b, 1, &r);
+      if (du == MS_DU_ERR) {
+        return MS_DU_ERR;
+      }
+      if (du == MS_DU_OK) {
+        *out = !msValueIsTruthy(&r);
+        return MS_DU_OK;
+      }
+      break;
+    case MS_DU_CMP_LE:
+      if (bInst) {
+        du = msDunderInvoke(vm, (const MsObjInstance*)b->as.obj, "__lt__", 6, a, 1, &r);
+        if (du == MS_DU_ERR) {
+          return MS_DU_ERR;
+        }
+        if (du == MS_DU_OK) {
+          *out = !msValueIsTruthy(&r);
+          return MS_DU_OK;
+        }
+      }
+      break;
+    case MS_DU_CMP_LT:
+      break;
+  }
+  return MS_DU_MISS;
+}
+
 // 实例键 hash（设计 §4）：齐备规则（06 §7：__eq__+__hash__ 同时定义）+ __hash__ 调用 + 数值塔归一（02 §7）。
 // key 须已 root（调用方栈上/容器内）；true=OK；false 且 hasError=用户/类型错误；
 // false 且 !hasError 且 *unhashable=true=不可哈希

@@ -1112,23 +1112,36 @@ void msVmRunFrames(MsVM* vm) {
 
       COMPARE_CASE(OP_IS, msValueEqual(&a, &b))  // T011 即值同一；堆对象身份 T012 修正
 
-#define ORDERED_COMPARE_CASE(opname, symbol, okExpr)                     \
-  OPCODE(opname) {                                                       \
-    MsValue b = pop(vm);                                                 \
-    MsValue a = pop(vm);                                                 \
-    int32_t cmp = 0;                                                     \
-    if (!msValueOrder(&a, &b, &cmp)) {                                   \
+#define ORDERED_COMPARE_CASE(opname, symbol, duCmp, okExpr)                     \
+  OPCODE(opname) {                                                              \
+    MsValue b = pop(vm);                                                        \
+    MsValue a = pop(vm);                                                        \
+    if (msIsInstance(&a) || msIsInstance(&b)) { /* T021：实例参与即走协议 */     \
+      bool res = false;                                                         \
+      MsDuStatus du = msDunderOrder(vm, (duCmp), &a, &b, &res);                 \
+      if (du == MS_DU_ERR) {                                                    \
+        RUNTIME_ERROR("%s", vm->errMsg);                                        \
+      }                                                                         \
+      if (du == MS_DU_OK) {                                                     \
+        msVmPush(vm, msValueBool(res));                                         \
+        NEXT();                                                                 \
+      }                                                                         \
       RUNTIME_ERROR("TypeError: '%s' not supported between '%s' and '%s'", symbol, \
-                    msValueTypeName(&a), msValueTypeName(&b));           \
-    }                                                                    \
-    msVmPush(vm, msValueBool(okExpr));                                       \
-    NEXT();                                                              \
+                    msValueTypeName(&a), msValueTypeName(&b));                  \
+    }                                                                           \
+    int32_t cmp = 0;                                                            \
+    if (!msValueOrder(&a, &b, &cmp)) {                                          \
+      RUNTIME_ERROR("TypeError: '%s' not supported between '%s' and '%s'", symbol, \
+                    msValueTypeName(&a), msValueTypeName(&b));                  \
+    }                                                                           \
+    msVmPush(vm, msValueBool(okExpr));                                          \
+    NEXT();                                                                     \
   }
 
-      ORDERED_COMPARE_CASE(OP_COMPARE_LT, "<", cmp < 0)
-      ORDERED_COMPARE_CASE(OP_COMPARE_LE, "<=", cmp <= 0)
-      ORDERED_COMPARE_CASE(OP_COMPARE_GT, ">", cmp > 0)
-      ORDERED_COMPARE_CASE(OP_COMPARE_GE, ">=", cmp >= 0)
+      ORDERED_COMPARE_CASE(OP_COMPARE_LT, "<", MS_DU_CMP_LT, cmp < 0)
+      ORDERED_COMPARE_CASE(OP_COMPARE_LE, "<=", MS_DU_CMP_LE, cmp <= 0)
+      ORDERED_COMPARE_CASE(OP_COMPARE_GT, ">", MS_DU_CMP_GT, cmp > 0)
+      ORDERED_COMPARE_CASE(OP_COMPARE_GE, ">=", MS_DU_CMP_GE, cmp >= 0)
 
       OPCODE(OP_IN) {  // 03 §5：probe in container；T021 peek 纪律 + vm-ful 元素相等（__contains__ 归 Task 6）
         MsValue b = vm->stack[vm->stackTop - 1];  // 编译序 lhs=probe → rhs=container（21 §3）

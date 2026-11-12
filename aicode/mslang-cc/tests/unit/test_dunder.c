@@ -634,6 +634,105 @@ TEST(mapUpdateValueGcStress) {  // C1 回归：update/copy 源值跨 put 窗口 
   free(r.out);
 }
 
+TEST(orderExplicitLtLe) {  // __lt__/__le__ 显式（03 §6）
+  RunResult r = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o.v\n"
+      "    func __le__(o) -> this.v <= o.v\n"
+      "}\n"
+      "print(N(1) < N(2))\nprint(N(2) < N(1))\n"
+      "print(N(1) <= N(1))\nprint(N(2) <= N(1))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\ntrue\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(orderDerivedFromLtOnly) {  // 仅 __lt__：> >= <= 推导（06 §5 公式）
+  RunResult r = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o.v\n"
+      "}\n"
+      "print(N(2) > N(1))\nprint(N(1) > N(2))\n"
+      "print(N(1) >= N(1))\nprint(N(2) >= N(1))\n"
+      "print(N(1) <= N(1))\nprint(N(1) <= N(2))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\ntrue\ntrue\ntrue\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(orderMixedNumericRight) {  // 左实例×右数值：>= 经 !(a<b) 可用；> 需右实例 __lt__ → TypeError
+  RunResult r = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o\n"
+      "}\n"
+      "print(N(5) >= 5)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\n", r.out);
+  free(r.out);
+
+  RunResult e = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o\n"
+      "}\n"
+      "var x = N(5) > 4\n");
+  EXPECT(ctx, e.hasError);
+  EXPECT(ctx, strstr(e.err, "TypeError") == e.err);
+  free(e.out);
+
+  RunResult le = runSrc(  // LE 推导需右实例：右数值 → TypeError（对称防线）
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o\n"
+      "}\n"
+      "var x = N(1) <= 5\n");
+  EXPECT(ctx, le.hasError);
+  EXPECT(ctx, strstr(le.err, "TypeError") == le.err);
+  free(le.out);
+}
+
+TEST(orderNumericLeftRejected) {  // 5 < v：数值侧永不调实例 dunder → TypeError
+  RunResult r = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> true\n"
+      "}\n"
+      "var x = 5 < N(1)\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(orderExplicitBeatsDerivation) {  // 显式 __gt__/__ge__ 优先于推导（防线：表错位会静默）
+  RunResult r = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> this.v < o.v\n"
+      "    func __gt__(o) -> false\n"
+      "    func __ge__(o) -> false\n"
+      "}\n"
+      "print(N(2) > N(1))\n"
+      "print(N(2) >= N(1))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "false\nfalse\n", r.out);  // 推导会给 true——显式唱反调必须胜出
+  free(r.out);
+}
+
+TEST(orderLtErrorPropagates) {  // __lt__ 体内用户错误（除零）→ ArithmeticError 传播
+  RunResult err = runSrc(
+      "class N {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __lt__(o) -> 1 / 0 < 2\n"
+      "}\n"
+      "var x = N(1) < N(2)\n");
+  EXPECT(ctx, err.hasError);
+  EXPECT(ctx, strstr(err.err, "ArithmeticError") == err.err);
+  free(err.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -667,6 +766,12 @@ int main(void) {
   mapTombRefillDuringEq(&ctx);
   mapOccupantSwapDuringEq(&ctx);
   mapUpdateValueGcStress(&ctx);
+  orderExplicitLtLe(&ctx);
+  orderDerivedFromLtOnly(&ctx);
+  orderMixedNumericRight(&ctx);
+  orderNumericLeftRejected(&ctx);
+  orderExplicitBeatsDerivation(&ctx);
+  orderLtErrorPropagates(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;
