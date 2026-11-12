@@ -733,6 +733,105 @@ TEST(orderLtErrorPropagates) {  // __lt__ 体内用户错误（除零）→ Arit
   free(err.out);
 }
 
+TEST(containerLenContains) {  // __len__ / __contains__（任务表 6/5 行）
+  RunResult r = runSrc(
+      "class Bag {\n"
+      "    func __init__() { this.n = 0 }\n"
+      "    func __len__() -> this.n\n"
+      "    func __contains__(x) -> x == 42\n"
+      "}\n"
+      "var b = Bag()\n"
+      "print(len(b))\n"
+      "print(42 in b)\nprint(1 in b)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "0\ntrue\nfalse\n", r.out);
+  free(r.out);
+}
+
+TEST(containerGetSetIndex) {  // __getitem__/__setitem__（负索引用户自理）
+  RunResult r = runSrc(
+      "class Grid {\n"
+      "    func __init__(n) { this.xs = []\n"
+      "        for i in range(n) { this.xs.append(i * i) } }\n"
+      "    func __getitem__(i) -> this.xs[i]\n"
+      "    func __setitem__(i, v) { this.xs[i] = v }\n"
+      "}\n"
+      "var g = Grid(3)\n"
+      "print(g[2])\n"
+      "g[0] = 9\n"
+      "print(g[0])\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "4\n9\n", r.out);
+  free(r.out);
+}
+
+TEST(containerGetitemSliceTuple) {  // obj[1:3] 收 tuple(1,3,1)；省略位 nil、step 缺省 1（06 §5）
+  RunResult r = runSrc(
+      "class S {\n"
+      "    func __getitem__(k) -> k\n"
+      "}\n"
+      "var s = S()\n"
+      "var k = s[1:3]\n"
+      "print(type(k))\nprint(len(k))\n"
+      "print(k[0])\nprint(k[1])\nprint(k[2])\n"
+      "var k2 = s[1:]\n"
+      "print(k2[0])\nprint(k2[1])\nprint(k2[2])\n"
+      "var k3 = s[1:9:2]\n"
+      "print(k3[2])\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "tuple\n3\n1\n3\n1\n1\nnil\n1\n2\n", r.out);
+  free(r.out);
+}
+
+TEST(lenMustReturnInt) {  // __len__ 返回非 int → TypeError
+  RunResult r = runSrc(
+      "class B {\n"
+      "    func __len__() -> \"x\"\n"
+      "}\n"
+      "var n = len(B())\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "__len__") != NULL);
+  free(r.out);
+}
+
+TEST(containerMissTypeErrors) {  // 无对应 dunder 的实例协议 MISS → TypeError（防静默回归）
+  RunResult a = runSrc(
+      "class P {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var x = P()[0]\n");
+  EXPECT(ctx, a.hasError);
+  EXPECT(ctx, strstr(a.err, "not indexable") != NULL);
+  free(a.out);
+
+  RunResult b = runSrc(
+      "class P {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "P()[0] = 1\n");
+  EXPECT(ctx, b.hasError);
+  EXPECT(ctx, strstr(b.err, "does not support item assignment") != NULL);
+  free(b.out);
+
+  RunResult c = runSrc(
+      "class P {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var x = 1 in P()\n");
+  EXPECT(ctx, c.hasError);
+  EXPECT(ctx, strstr(c.err, "'in' not supported") != NULL);
+  free(c.out);
+
+  RunResult d = runSrc(
+      "class P {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "var x = len(P())\n");
+  EXPECT(ctx, d.hasError);
+  EXPECT(ctx, strstr(d.err, "__len__") != NULL);
+  free(d.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -772,6 +871,11 @@ int main(void) {
   orderNumericLeftRejected(&ctx);
   orderExplicitBeatsDerivation(&ctx);
   orderLtErrorPropagates(&ctx);
+  containerLenContains(&ctx);
+  containerGetSetIndex(&ctx);
+  containerGetitemSliceTuple(&ctx);
+  lenMustReturnInt(&ctx);
+  containerMissTypeErrors(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;

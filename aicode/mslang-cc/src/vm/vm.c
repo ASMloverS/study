@@ -1143,7 +1143,7 @@ void msVmRunFrames(MsVM* vm) {
       ORDERED_COMPARE_CASE(OP_COMPARE_GT, ">", MS_DU_CMP_GT, cmp > 0)
       ORDERED_COMPARE_CASE(OP_COMPARE_GE, ">=", MS_DU_CMP_GE, cmp >= 0)
 
-      OPCODE(OP_IN) {  // 03 §5：probe in container；T021 peek 纪律 + vm-ful 元素相等（__contains__ 归 Task 6）
+      OPCODE(OP_IN) {  // 03 §5：probe in container；T021 peek 纪律 + vm-ful 元素相等/实例 __contains__
         MsValue b = vm->stack[vm->stackTop - 1];  // 编译序 lhs=probe → rhs=container（21 §3）
         MsValue a = vm->stack[vm->stackTop - 2];
         bool hit = false;
@@ -1189,6 +1189,18 @@ void msVmRunFrames(MsVM* vm) {
             RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&a));
           }
           hit = mop == MS_MAP_OK;
+        } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__contains__
+          MsValue r = msValueNil();
+          MsDuStatus du =
+              msDunderInvoke(vm, (const MsObjInstance*)b.as.obj, "__contains__", 12, &a, 1, &r);
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_OK) {
+            hit = msValueIsTruthy(&r);
+          } else {
+            RUNTIME_ERROR("TypeError: 'in' not supported for '%s'", msValueTypeName(&b));
+          }
         } else {
           RUNTIME_ERROR("TypeError: 'in' not supported for '%s'", msValueTypeName(&b));
         }
@@ -1283,6 +1295,37 @@ void msVmRunFrames(MsVM* vm) {
           msVmPush(vm, *item);
           NEXT();
         }
+        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__getitem__
+          MsObjInstance* inst = (MsObjInstance*)obj.as.obj;
+          MsValue arg = idx;
+          if (idx.kind == MS_VAL_SLICE) {  // slice → (start, stop, step)（06 §5：省略位 nil、step 缺省 1）
+            MsObjTuple* t = msObjTupleNew(vm, 3);  // obj/idx 在栈 root
+            if (t == NULL) {
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            if (!msVmPush(vm, msValueObj(&t->head))) {
+              goto dispatchExit;  // StackOverflow 槽已置
+            }
+            t->items[0] = (idx.as.slice.mask & 1) != 0 ? msValueInt(idx.as.slice.start) : msValueNil();
+            t->items[1] = (idx.as.slice.mask & 2) != 0 ? msValueInt(idx.as.slice.end) : msValueNil();
+            t->items[2] = (idx.as.slice.mask & 4) != 0 ? msValueInt(idx.as.slice.step) : msValueInt(1);
+            arg = vm->stack[vm->stackTop - 1];
+          }
+          MsValue r = msValueNil();
+          MsDuStatus du = msDunderInvoke(vm, inst, "__getitem__", 11, &arg, 1, &r);
+          if (idx.kind == MS_VAL_SLICE) {
+            vm->stackTop--;  // 弹 tuple root 槽（r 已物化）
+          }
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_OK) {
+            vm->stackTop -= 2;
+            msVmPush(vm, r);
+            NEXT();
+          }
+          RUNTIME_ERROR("TypeError: 'instance' is not indexable");
+        }
         // set 不支持索引：落入下方 not indexable 兜底（02 §5.4）
         RUNTIME_ERROR("TypeError: '%s' is not indexable", msValueTypeName(&obj));
       }
@@ -1304,6 +1347,39 @@ void msVmRunFrames(MsVM* vm) {
           }
           vm->stackTop -= 3;
           NEXT();
+        }
+        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__setitem__
+          MsObjInstance* inst = (MsObjInstance*)obj.as.obj;
+          MsValue arg = idx;
+          if (idx.kind == MS_VAL_SLICE) {  // slice → (start, stop, step)（同 OP_GET_INDEX）
+            MsObjTuple* t = msObjTupleNew(vm, 3);  // obj/idx/val 在栈 root
+            if (t == NULL) {
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            if (!msVmPush(vm, msValueObj(&t->head))) {
+              goto dispatchExit;  // StackOverflow 槽已置
+            }
+            t->items[0] = (idx.as.slice.mask & 1) != 0 ? msValueInt(idx.as.slice.start) : msValueNil();
+            t->items[1] = (idx.as.slice.mask & 2) != 0 ? msValueInt(idx.as.slice.end) : msValueNil();
+            t->items[2] = (idx.as.slice.mask & 4) != 0 ? msValueInt(idx.as.slice.step) : msValueInt(1);
+            arg = vm->stack[vm->stackTop - 1];
+          }
+          MsValue dargs[2];
+          dargs[0] = arg;
+          dargs[1] = val;
+          MsValue r = msValueNil();
+          MsDuStatus du = msDunderInvoke(vm, inst, "__setitem__", 11, dargs, 2, &r);
+          if (idx.kind == MS_VAL_SLICE) {
+            vm->stackTop--;  // 弹 tuple root 槽
+          }
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_OK) {
+            vm->stackTop -= 3;
+            NEXT();
+          }
+          RUNTIME_ERROR("TypeError: 'instance' does not support item assignment");
         }
         vm->stackTop -= 3;  // 以下纯路径：弹入局部（原纪律——无用户代码窗口）
         if (msIsString(&obj)) {

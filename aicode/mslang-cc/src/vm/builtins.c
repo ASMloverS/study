@@ -102,6 +102,19 @@ static MsValue nativeLen(MsVM* vm, int32_t argc, const MsValue* args) {
   if (msIsSet(&args[0])) {
     return msValueInt((ms_i64)msObjSetCount((const MsObjSet*)args[0].as.obj));
   }
+  if (msIsInstance(&args[0])) {  // T021：__len__（10 §1）
+    MsValue r = msValueNil();
+    MsDuStatus du = msDunderInvoke(vm, (const MsObjInstance*)args[0].as.obj, "__len__", 7, NULL, 0, &r);
+    if (du == MS_DU_ERR) {
+      return msValueNil();  // 槽已置
+    }
+    if (du == MS_DU_OK && r.kind == MS_VAL_I64) {
+      return r;
+    }
+    bErr(vm, du == MS_DU_OK ? "TypeError: __len__ must return an int"
+                            : "TypeError: len expects an object with __len__");
+    return msValueNil();
+  }
   bErr(vm, "TypeError: len expects a string, list, tuple, map or set");
   return msValueNil();
 }
