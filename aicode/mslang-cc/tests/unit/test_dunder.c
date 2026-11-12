@@ -832,6 +832,80 @@ TEST(containerMissTypeErrors) {  // 无对应 dunder 的实例协议 MISS → Ty
   free(d.out);
 }
 
+TEST(iterForLoop) {  // Countdown for + 推导式（任务表 8 行 / DoD 4）
+  RunResult r = runSrc(
+      "class Countdown {\n"
+      "    func __init__(n) { this.n = n }\n"
+      "    func __iter__() -> this\n"
+      "    func __next__() {\n"
+      "        if this.n <= 0 { return nil }\n"
+      "        this.n = this.n - 1\n"
+      "        return this.n + 1\n"
+      "    }\n"
+      "}\n"
+      "for x in Countdown(3) { print(x) }\n"
+      "print([x * x for x in Countdown(3)])\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "3\n2\n1\n[9, 4, 1]\n", r.out);
+  free(r.out);
+}
+
+TEST(iterNextBuiltins) {  // iter()/next()：nil 表耗尽（06 §5）
+  RunResult r = runSrc(
+      "class C {\n"
+      "    func __iter__() -> this\n"
+      "    func __next__() -> nil\n"
+      "}\n"
+      "var i = iter(C())\n"
+      "print(next(i))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "nil\n", r.out);
+  free(r.out);
+}
+
+TEST(iterNotIterable) {  // 无 __iter__ → TypeError
+  RunResult r = runSrc(
+      "class C {\n"
+      "    func __init() -> nil\n"
+      "}\n"
+      "for x in C() { print(x) }\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(iterAdaptersOverCustom) {  // enumerate/zip/sum/set 适配器源为自定义可迭代（设计 §2.4）
+  RunResult r = runSrc(
+      "class Countdown {\n"
+      "    func __init__(n) { this.n = n }\n"
+      "    func __iter__() -> this\n"
+      "    func __next__() {\n"
+      "        if this.n <= 0 { return nil }\n"
+      "        this.n = this.n - 1\n"
+      "        return this.n + 1\n"
+      "    }\n"
+      "}\n"
+      "for p in enumerate(Countdown(3)) { print(p) }\n"
+      "var s = sum(Countdown(4))\n"
+      "print(s)\n"
+      "print(set(Countdown(2)))\n"
+      "for q in zip(Countdown(2), [10, 20, 30]) { print(q) }\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "(0, 3)\n(1, 2)\n(2, 1)\n10\n{2, 1}\n(2, 10)\n(1, 20)\n", r.out);
+  free(r.out);
+}
+
+TEST(iterAdapterNextMissing) {  // 适配器推进无 __next__ 实例 → TypeError（非 RuntimeError 误报）
+  RunResult r = runSrc(
+      "class OnlyIter {\n"
+      "    func __iter__() -> this\n"
+      "}\n"
+      "var s = sum(OnlyIter())\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -876,6 +950,11 @@ int main(void) {
   containerGetitemSliceTuple(&ctx);
   lenMustReturnInt(&ctx);
   containerMissTypeErrors(&ctx);
+  iterForLoop(&ctx);
+  iterNextBuiltins(&ctx);
+  iterNotIterable(&ctx);
+  iterAdaptersOverCustom(&ctx);
+  iterAdapterNextMissing(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;

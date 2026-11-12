@@ -40,11 +40,11 @@ MsObjIter* msObjIterFilterNew(MsVM* vm, MsValue srcIter, MsValue fn);
 MsObjIter* msObjIterTakeNew(MsVM* vm, MsValue srcIter, ms_i64 n);
 MsObjIter* msObjIterDropNew(MsVM* vm, MsValue srcIter, ms_i64 n);
 
-// 统一推进（it 必为 MS_OBJ_ITERATOR 壳，含 str/list）：true = *out 产出下一值；
-// false = 耗尽（无错误）或错误（vm->hasError 已置）。调用方须保证 it 自身在其调用窗口内为 GC root
+// 统一推进（it 必为 MS_OBJ_ITERATOR 壳，含 str/list；生成器协程/实例 __next__ 协议分派，T019/T021）：
+// true = *out 产出下一值；false = 耗尽（无错误）或错误（vm->hasError 已置）。调用方须保证 it 自身在其调用窗口内为 GC root
 bool msIterNext(MsVM* vm, MsValue it, MsValue* out);
 
-// 值 → 迭代器：迭代器原样直通；string/list/map/set/tuple → 新壳；其余 TypeError（errMsg 已置，不置 hasError）
+// 值 → 迭代器：迭代器原样直通；string/list/map/set/tuple → 新壳；实例经 __iter__（06 §5）；其余 TypeError（errMsg 已置，不置 hasError）
 // false = 不可迭代 / OOM（errMsg 已置）
 bool msIterFromValue(MsVM* vm, MsValue v, MsValue* out);
 

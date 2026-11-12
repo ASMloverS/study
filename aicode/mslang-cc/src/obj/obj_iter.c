@@ -14,6 +14,7 @@
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
 #include "vm/call.h"
+#include "vm/dunder.h"
 #include "vm/generator.h"
 
 // 统一零态分配：MsValue 字段先置 nil（markFn 纪律，同 msObjBoundNew）
@@ -229,6 +230,19 @@ bool msIterFromValue(MsVM* vm, MsValue v, MsValue* out) {
       *out = msValueObj(&it->head);
       return true;
     }
+    case MS_OBJ_INSTANCE: {  // T021：__iter__（06 §5）
+      MsValue r = msValueNil();
+      MsDuStatus du = msDunderInvoke(vm, (const MsObjInstance*)v.as.obj, "__iter__", 8, NULL, 0, &r);
+      if (du == MS_DU_ERR) {
+        return false;  // 槽已置；errMsg 由调用方翻译
+      }
+      if (du == MS_DU_OK) {
+        *out = r;  // 返回值原样为迭代器（通常 return this + __next__）
+        return true;
+      }
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "TypeError: 'instance' is not iterable");
+      return false;  // MISS：errMsg 已置不置 hasError（同 default 契约）
+    }
     default:
       snprintf(vm->errMsg, sizeof(vm->errMsg), "TypeError: '%s' is not iterable", msValueTypeName(&v));
       return false;
@@ -327,6 +341,22 @@ static bool advZip(MsVM* vm, MsObjIter* p, MsValue* out) {
 bool msIterNext(MsVM* vm, MsValue it, MsValue* out) {
   if (it.kind == MS_VAL_OBJ && it.as.obj->type == MS_OBJ_COROUTINE) {  // T019：生成器恢复推进
     return msVmResumeGenerator(vm, (MsObjCoroutine*)it.as.obj, out);
+  }
+  if (it.kind == MS_VAL_OBJ && it.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__next__ 协议（适配器源）
+    MsValue r = msValueNil();
+    MsDuStatus du = msDunderInvoke(vm, (const MsObjInstance*)it.as.obj, "__next__", 8, NULL, 0, &r);
+    if (du == MS_DU_ERR) {
+      return false;  // 槽已置（hasError 真：耗尽语义由此区分）
+    }
+    if (du == MS_DU_MISS) {
+      iterErr(vm, "TypeError: iterator has no __next__");
+      return false;
+    }
+    if (r.kind == MS_VAL_NIL) {
+      return false;  // nil 哨兵表耗尽（无错误）
+    }
+    *out = r;
+    return true;
   }
   MsObjIterShell* shell = (MsObjIterShell*)it.as.obj;
   switch (shell->kind) {

@@ -2179,6 +2179,26 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_FOR_ITER) {  // <t exit>：有值压值；耗尽弹迭代器并跳出（协议语义等价 nil 哨兵）
         READ_OPERAND(t);
         MsValue it = vm->stack[vm->stackTop - 1];
+        if (it.kind == MS_VAL_OBJ && it.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__next__ 协议
+          MsValue r = msValueNil();
+          MsDuStatus du =
+              msDunderInvoke(vm, (const MsObjInstance*)it.as.obj, "__next__", 8, NULL, 0, &r);
+          if (du == MS_DU_ERR) {
+            RUNTIME_ERROR("%s", vm->errMsg);
+          }
+          if (du == MS_DU_MISS) {
+            RUNTIME_ERROR("TypeError: FOR_ITER over non-iterator '%s'", msValueTypeName(&it));
+          }
+          if (r.kind == MS_VAL_NIL) {  // nil 哨兵表耗尽（06 §5）
+            (void)pop(vm);
+            ip = t;
+            frame = &vm->frames[vm->frameCount - 1];
+            NEXT();
+          }
+          msVmPush(vm, r);
+          frame = &vm->frames[vm->frameCount - 1];
+          NEXT();
+        }
         if (!msIsIterator(&it)) {
           RUNTIME_ERROR("TypeError: FOR_ITER over non-iterator '%s'", msValueTypeName(&it));
         }

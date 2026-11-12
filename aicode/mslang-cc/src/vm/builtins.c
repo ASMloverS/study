@@ -913,6 +913,18 @@ static MsValue nativeNext(MsVM* vm, int32_t argc, const MsValue* args) {
     bErr(vm, "ArgumentError: next expects 1 argument");
     return msValueNil();
   }
+  if (msIsInstance(&args[0])) {  // T021：实例 __next__（nil 即耗尽 → nil）
+    MsValue r = msValueNil();
+    MsDuStatus du = msDunderInvoke(vm, (const MsObjInstance*)args[0].as.obj, "__next__", 8, NULL, 0, &r);
+    if (du == MS_DU_ERR) {
+      return msValueNil();  // 槽已置
+    }
+    if (du == MS_DU_MISS) {
+      bErr(vm, "TypeError: next() expects an iterator");
+      return msValueNil();
+    }
+    return r;  // 耗尽 nil 语义与 nativeNext 一致
+  }
   if (!msIsIterator(&args[0])) {
     bErr(vm, "TypeError: next() expects an iterator");
     return msValueNil();
