@@ -1004,14 +1004,24 @@ static MsValue nativeInstanceof(MsVM* vm, int32_t argc, const MsValue* args) {
   return msValueBool(msClassMroContains(k, (const MsObjClass*)args[1].as.obj));
 }
 
-// callable(x)：原生/脚本函数值或 bound 方法对象（10 §1；__call__ 实例归 T021）
-// 类可调用性归 T021（10 §1 function/class/__call__）
+// callable(x)：函数/原生/bound/类/__call__ 实例（10 §1；T021 激活类与 __call__ 桩）
 static MsValue nativeCallable(MsVM* vm, int32_t argc, const MsValue* args) {
   if (argc != 1) {
     bErr(vm, "ArgumentError: callable expects 1 argument");
     return msValueNil();
   }
   const MsValue* v = &args[0];
+  if (msIsClass(v)) {
+    return msValueBool(true);  // 类可调用（实例化）
+  }
+  if (msIsInstance(v)) {  // __call__ 实例（06 §5）
+    MsValue fn;
+    bool has = msDunderFind(vm, (const MsObjInstance*)v->as.obj, "__call__", 8, &fn);
+    if (!has && vm->hasError) {
+      return msValueNil();  // OOM 槽已置
+    }
+    return msValueBool(has);
+  }
   return msValueBool(v->kind == MS_VAL_NATIVE || v->kind == MS_VAL_FUNCTION || msIsCallableObj(v) ||
                     (v->kind == MS_VAL_OBJ && v->as.obj->type == MS_OBJ_BOUND_METHOD));
 }

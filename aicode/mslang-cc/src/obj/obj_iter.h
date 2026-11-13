@@ -45,7 +45,7 @@ MsObjIter* msObjIterDropNew(MsVM* vm, MsValue srcIter, ms_i64 n);
 bool msIterNext(MsVM* vm, MsValue it, MsValue* out);
 
 // 值 → 迭代器：迭代器原样直通；string/list/map/set/tuple → 新壳；实例经 __iter__（06 §5）；其余 TypeError（errMsg 已置，不置 hasError）
-// false = 不可迭代 / OOM（errMsg 已置）
+// false = 不可迭代 / OOM（errMsg 已置）；实例经 __iter__（dunder 用户错误已置槽）
 bool msIterFromValue(MsVM* vm, MsValue v, MsValue* out);
 
 // 排空 it → 新 list（元素逐个压 VM 栈 root 后汇总；错误路径不恢复 stackTop）

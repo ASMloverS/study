@@ -1671,6 +1671,46 @@ void msVmRunFrames(MsVM* vm) {
           ip = frame->ip;
           NEXT();
         }
+        if (callee.kind == MS_VAL_OBJ && callee.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__call__
+          MsObjInstance* inst = (MsObjInstance*)callee.as.obj;
+          MsValue fn;
+          if (msDunderFind(vm, inst, "__call__", 8, &fn) && !vm->hasError) {
+            // 栈形 [callee, a1..an] → [fn, inst, a1..an]（inst 作帧 slot 0 = this；同 __init__ 装配）
+            if (!msVmPush(vm, msValueNil())) {  // 上移占位（扩容安全；溢出槽已置）
+              goto dispatchExit;
+            }
+            MsValue* slot0 = &vm->stack[vm->stackTop - argc - 2];
+            memmove(slot0 + 1, slot0, sizeof(MsValue) * (size_t)(argc + 1));
+            *slot0 = fn;  // fn 落栈 root（setupCall rest 分配 GC 安全）
+            slot0[1] = msValueObj(&inst->head);
+            frame->ip = ip;
+            if (!msVmSetupCall(vm, argc + 1)) {
+              vm->errLine = chunkLineAt(chunk, instrOff);
+              goto dispatchExit;
+            }
+            if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
+              msVmGeneratorSuspendEntry(vm);  // 生成器 __call__ → 入口挂起（协程即结果，同 bound）
+              if (vm->hasError) {
+                goto dispatchExit;
+              }
+              frame = &vm->frames[vm->frameCount - 1];  // 回调用方帧续执行
+              chunk = frame->chunk;
+              code = chunk->code;
+              consts = chunk->consts;
+              ip = frame->ip;
+              NEXT();
+            }
+            frame = &vm->frames[vm->frameCount - 1];
+            chunk = frame->chunk;
+            code = chunk->code;
+            consts = chunk->consts;
+            ip = frame->ip;
+            NEXT();
+          }
+          if (vm->hasError) {
+            goto dispatchExit;  // find OOM 槽已置
+          }
+        }
         RUNTIME_ERROR("TypeError: '%s' is not callable", msValueTypeName(&callee));
       }
 

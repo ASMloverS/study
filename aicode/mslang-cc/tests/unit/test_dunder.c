@@ -906,6 +906,59 @@ TEST(iterAdapterNextMissing) {  // 适配器推进无 __next__ 实例 → TypeEr
   free(r.out);
 }
 
+TEST(callDunder) {  // instance(...) 触发 __call__（任务表 9 行）
+  RunResult r = runSrc(
+      "class Adder {\n"
+      "    func __init__(k) { this.k = k }\n"
+      "    func __call__(x) -> x + this.k\n"
+      "}\n"
+      "var f = Adder(10)\n"
+      "print(f(5))\nprint(f(32))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "15\n42\n", r.out);
+  free(r.out);
+}
+
+TEST(callableBuiltin) {  // callable()：__call__ 实例 true / 普通实例 false / 类 true（10 §1）
+  RunResult r = runSrc(
+      "class F {\n"
+      "    func __call__() -> 1\n"
+      "}\n"
+      "class P {\n"
+      "    func __init_() -> nil\n"
+      "}\n"
+      "print(callable(F()))\n"
+      "print(callable(P()))\n"
+      "print(callable(F))\n"
+      "print(callable(print))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\nfalse\ntrue\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(callNotCallable) {  // 无 __call__ 实例被调 → TypeError
+  RunResult r = runSrc(
+      "class P {\n"
+      "    func hi() -> 1\n"
+      "}\n"
+      "var p = P()\n"
+      "p()\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
+TEST(nextOnInstanceWithoutNext) {  // T7 遗留：nativeNext 实例 MISS 分支
+  RunResult r = runSrc(
+      "class OnlyIter {\n"
+      "    func __iter__() -> this\n"
+      "}\n"
+      "var x = next(OnlyIter())\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "TypeError") == r.err);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -955,6 +1008,10 @@ int main(void) {
   iterNotIterable(&ctx);
   iterAdaptersOverCustom(&ctx);
   iterAdapterNextMissing(&ctx);
+  callDunder(&ctx);
+  callableBuiltin(&ctx);
+  callNotCallable(&ctx);
+  nextOnInstanceWithoutNext(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;
