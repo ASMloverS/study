@@ -86,6 +86,7 @@ Counter.total += 1
 - `__str__` 未定义回落 `__repr__`；都未定义输出 `<ClassName instance at 0x...>`。
 - `__iter__` 返回迭代器（通常 `return this` 且实现 `__next__`）；`__next__` 无值时 `return nil` 表耗尽。
 - `__getitem__` 支持 int 负索引与 slice 参数（slice 以 `(start, stop, step)` tuple 传入，步进默认 1）。
+- `__delitem__`：v1 无语法触发点（删除仅 `map.remove`/`xs.remove` 方法形态，10 §3/§4）；预留给 C API 与容器子类（T033+）。
 
 ## 6. 属性访问内联缓存（实现注记）
 

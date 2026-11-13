@@ -3,7 +3,7 @@
 - 阶段: P5 函数/类（roadmap 期 5）
 - 依赖: T020
 - 规模: L
-- 状态: 未开始
+- 状态: ✅
 - 设计文档: `docs/language/06-classes.md` §5 §7、`03-expressions.md` §6、`02-types.md` §6 §7 §8
 
 ## 1. 目标与范围
@@ -32,12 +32,12 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] 06 §5 表逐行 dunder 用例通过
-- [ ] 03 §6 映射表全运算符（含位/一元/`in`）重载正确；无反射 TypeError 用例通过
-- [ ] Vector（__add__ + __eq__ + __repr__）标准样例通过
-- [ ] 自定义可迭代类（__iter__/__next__）接入 for 与推导式
-- [ ] `__getitem__` 切片 tuple 传参正确；负索引自处理
-- [ ] hash/eq 规则：只 eq 报 TypeError；齐备可作键
+- [x] 06 §5 表逐行 dunder 用例通过
+- [x] 03 §6 映射表全运算符（含位/一元/`in`）重载正确；无反射 TypeError 用例通过
+- [x] Vector（__add__ + __eq__ + __repr__）标准样例通过
+- [x] 自定义可迭代类（__iter__/__next__）接入 for 与推导式
+- [x] `__getitem__` 切片 tuple 传参正确；负索引自处理
+- [x] hash/eq 规则：只 eq 报 TypeError；齐备可作键
 
 ## 5. 测试计划
 

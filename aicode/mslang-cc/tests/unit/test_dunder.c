@@ -207,6 +207,23 @@ TEST(binaryAddSub) {  // Vector 标准样例（任务表 1 行）；03 §6 映�
   free(r.out);
 }
 
+TEST(binaryDivModPow) {  // / % ** 慢路径（03 §6 全运算符 DoD 补缺）
+  RunResult r = runSrc(
+      "class Rat {\n"
+      "    func __init__(a, b) { this.a = a; this.b = b }\n"
+      "    func __truediv__(o) -> Rat(this.a * o.b, this.b * o.a)\n"
+      "    func __mod__(o) -> Rat(this.a % o.a, this.b)\n"
+      "    func __pow__(o) -> Rat(this.a ** o, this.b ** o)\n"
+      "    func __repr__() -> \"Rat(${this.a}, ${this.b})\"\n"
+      "}\n"
+      "print(Rat(1, 2) / Rat(3, 4))\n"
+      "print(Rat(7, 9) % Rat(3, 9))\n"
+      "print(Rat(2, 3) ** 2)\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "Rat(4, 6)\nRat(1, 9)\nRat(4, 9)\n", r.out);
+  free(r.out);
+}
+
 TEST(noReflectNumericLeft) {  // 1 + v：数值侧永不调实例 dunder → TypeError（03 §6）
   RunResult r = runSrc(
       "class V {\n"
@@ -948,6 +965,22 @@ TEST(callNotCallable) {  // 无 __call__ 实例被调 → TypeError
   free(r.out);
 }
 
+TEST(callInheritedFromBase) {  // __call__ 沿 MRO 查找（T8 review 补缺）
+  RunResult r = runSrc(
+      "class Base {\n"
+      "    func __call__(x) -> x + 100\n"
+      "}\n"
+      "class Sub : Base {\n"
+      "    func marker() -> \"m\"\n"
+      "}\n"
+      "var s = Sub()\n"
+      "print(s(1))\n"
+      "print(callable(s))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "101\ntrue\n", r.out);
+  free(r.out);
+}
+
 TEST(nextOnInstanceWithoutNext) {  // T7 遗留：nativeNext 实例 MISS 分支
   RunResult r = runSrc(
       "class OnlyIter {\n"
@@ -973,6 +1006,7 @@ int main(void) {
   instanceNoDunder(&ctx);
   unaryNegInvert(&ctx);
   bitwiseDunders(&ctx);
+  binaryDivModPow(&ctx);
   binarySlowPathGcStress(&ctx);
   eqDunderOverride(&ctx);
   eqDefaultRefCompare(&ctx);
@@ -1011,6 +1045,7 @@ int main(void) {
   callDunder(&ctx);
   callableBuiltin(&ctx);
   callNotCallable(&ctx);
+  callInheritedFromBase(&ctx);
   nextOnInstanceWithoutNext(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
