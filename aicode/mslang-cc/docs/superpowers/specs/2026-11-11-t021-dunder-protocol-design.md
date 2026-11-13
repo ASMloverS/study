@@ -72,6 +72,7 @@ MsBinOp/MsCmpOp 为 vm.c 现有 BinArith 与比较种类的提格枚举（dunder
 
 - `str/repr`：实例路径（经 value.c 形态函数自动获得）；`hash`：实例走 `msDunderHash`（齐备规则）；`len`：实例 → `__len__`（返回须 I64）；`iter`：实例 → `__iter__` 调用；`next`：实例 → `__next__`（nil 即耗尽）；`callable`：实例 MRO 含 `__call__` 真；class → 真（T017 注释遗留一并补）。
 - `msIterFromValue`：实例有 `__iter__` → 调用，返回值原样为迭代器（通常 return this）；`FOR_ITER`：实例迭代器 → 调 `__next__`。for/推导式/iter()/enumerate 等 全部经此两点。
+  - Errata（Task 7 评审确认）：最终实现为三点接入——适配器/消费者（enumerate/zip/sum/set/sorted 等）经 `msIterNext`（obj_iter.c）第三分派点推进实例源 `__next__`，否则其源实例会被误投为迭代器壳。
 
 ## 3. 再入与 GC 纪律
 
