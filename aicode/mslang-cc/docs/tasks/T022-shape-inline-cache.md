@@ -3,7 +3,7 @@
 - 阶段: P5 函数/类（roadmap 期 5）
 - 依赖: T021
 - 规模: M
-- 状态: 未开始
+- 状态: 🚧
 - 设计文档: `docs/language/22-object-model.md` §6 §9、`21-bytecode.md` §5
 
 ## 1. 目标与范围
