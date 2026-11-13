@@ -95,6 +95,7 @@ void msVmInit(MsVM* vm) {
   gcSetMarkFn(MS_OBJ_BOUND_METHOD, boundMark);  // D5：bound 持 receiver + 方法值（T020 泛化）
   gcSetMarkFn(MS_OBJ_CLASS, msObjClassMarkChildren);  // T020：类 name/bases/mro/方法与静态表/字段默认
   gcSetMarkFn(MS_OBJ_INSTANCE, msObjInstanceMarkChildren);  // T020：实例 klass + 字段表
+  gcSetMarkFn(MS_OBJ_SHAPE, msShapeMarkChildren);  // T022：Shape parent/字段表/迁移表
   gcSetMarkFn(MS_OBJ_ITERATOR, iterMark);  // D8/T014：迭代器持 str/list（kind 分派，T017 泛化）
   gcSetMarkFn(MS_OBJ_FUNCTION, msObjFunctionMarkChildren);  // T018：默认参值
   gcSetMarkFn(MS_OBJ_CLOSURE, msObjClosureMarkChildren);  // T018：fn + upvalue 数组

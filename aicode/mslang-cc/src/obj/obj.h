@@ -17,6 +17,7 @@ typedef enum MsObjType {
   MS_OBJ_UPVALUE,
   MS_OBJ_CLASS,
   MS_OBJ_INSTANCE,
+  MS_OBJ_SHAPE,     // T022：Shape 隐藏类（转移链节点，22 §6）
   MS_OBJ_BOUND_METHOD,
   MS_OBJ_LIST,
   MS_OBJ_MAP,

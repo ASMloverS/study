@@ -1,0 +1,217 @@
+// T022：Shape 转移链 + 内联缓存单测——Task 1 起步：Shape 共享/分叉/溢出/GC 压力
+#if !defined(_MSC_VER)
+#define _POSIX_C_SOURCE 200809L  // setenv/unsetenv（MS_GC_HEAP_MAX 注入；严格 c11 下需显式暴露）
+#endif
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "binder/binder.h"
+#include "compiler/chunk.h"
+#include "compiler/compiler.h"
+#include "gc/gc.h"
+#include "obj/obj_class.h"
+#include "obj/obj_string.h"
+#include "obj/shape.h"
+#include "parser/parser.h"
+#include "scanner/scanner.h"
+#include "test_harness.h"
+#include "vm/vm.h"
+
+// ---------- 执行驱动：scan → parse → bind → compile → run（stdout 捕获 tmpfile） ----------
+
+typedef struct RunResult {
+  char* out;  // stdout 捕获（malloc）
+  bool compileOk;
+  bool hasError;
+  char err[240];
+  int32_t errLine;
+} RunResult;
+
+static char* slurpTmp(FILE* f) {
+  fflush(f);
+  long len = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  char* buf = malloc((size_t)len + 1);
+  size_t got = fread(buf, 1, (size_t)len, f);
+  buf[got] = '\0';
+  fclose(f);
+  return buf;
+}
+
+static RunResult runSrcCommon(const char* src, const char* heapCap) {
+  RunResult r = {NULL, false, false, "", -1};
+  MsDiagSink diags = {0};
+  AstArena arena;
+  astArenaInit(&arena);
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "t.ms", &arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  if (mod != NULL) {
+    Binder b;
+    binderInit(&b, &arena, "t.ms", &diags);
+    binderBind(&b, mod);
+    binderDestroy(&b);
+    Chunk c;
+    if (compilerCompile(mod, &c, "t.ms", &diags)) {
+      r.compileOk = true;
+      if (heapCap != NULL) {
+        char env[64];
+        snprintf(env, sizeof(env), "MS_GC_HEAP_MAX=%s", heapCap);
+#if defined(_MSC_VER)
+        _putenv(env);
+#else
+        setenv("MS_GC_HEAP_MAX", heapCap, 1);
+#endif
+      }
+      MsVM vm;
+      msVmInit(&vm);  // gcHeapInit 在此读取 MS_GC_HEAP_MAX（逐 VM 生效）
+      if (heapCap != NULL) {
+#if defined(_MSC_VER)
+        _putenv("MS_GC_HEAP_MAX=");
+#else
+        unsetenv("MS_GC_HEAP_MAX");
+#endif
+      }
+      FILE* f = tmpfile();
+      vm.out = f;
+      msVmRun(&vm, &c);
+      r.hasError = vm.hasError;
+      snprintf(r.err, sizeof(r.err), "%s", vm.errMsg);
+      r.errLine = vm.errLine;
+      r.out = slurpTmp(f);
+      msVmFree(&vm);
+      chunkFree(&c);
+    }
+  }
+  astArenaDestroy(&arena);
+  if (r.out == NULL) {
+    r.out = calloc(1, 1);
+  }
+  return r;
+}
+
+static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
+
+// 供 IC 计数断言复用的执行入口（Task 3+ 扩展）：本任务先立结构体
+typedef struct VmRun {
+  MsVM vm;
+  Chunk c;
+  bool ok;  // compile+run 就绪
+} VmRun;
+
+TEST(shapeShareSameOrder) {  // 同类同序同名字段 → Shape 指针相同（转移链共享；klass==NULL 为私有种子不共享）
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjString* cn = msInternBytes(&vm, "C", 1);
+  MsObjClass* klass = msObjClassNew(&vm, cn);
+  EXPECT(ctx, klass != NULL);
+  MsObjInstance* a = msObjInstanceNew(&vm, klass);
+  MsObjInstance* b = msObjInstanceNew(&vm, klass);
+  EXPECT(ctx, a != NULL && b != NULL);
+  msVmPush(&vm, msValueObj(&a->head));
+  msVmPush(&vm, msValueObj(&b->head));
+  MsObjString* k = msInternBytes(&vm, "x", 1);
+  MsValue v = msValueInt(1);
+  EXPECT(ctx, msShapeFieldSet(&vm, a, k, &v));
+  EXPECT(ctx, msShapeFieldSet(&vm, b, k, &v));
+  EXPECT(ctx, a->shape == b->shape);
+  vm.stackTop -= 2;
+  msVmFree(&vm);
+}
+
+TEST(shapeForkDifferentNames) {  // 同类同序不同名字段 → 两个子 Shape（类种子分叉）
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjString* cn = msInternBytes(&vm, "C", 1);
+  MsObjClass* klass = msObjClassNew(&vm, cn);
+  EXPECT(ctx, klass != NULL);
+  MsObjInstance* a = msObjInstanceNew(&vm, klass);
+  MsObjInstance* b = msObjInstanceNew(&vm, klass);
+  EXPECT(ctx, a != NULL && b != NULL);
+  msVmPush(&vm, msValueObj(&a->head));
+  msVmPush(&vm, msValueObj(&b->head));
+  MsValue v = msValueInt(2);
+  MsObjString* ka = msInternBytes(&vm, "a", 1);
+  MsObjString* kb = msInternBytes(&vm, "b", 1);
+  EXPECT(ctx, msShapeFieldSet(&vm, a, ka, &v));
+  EXPECT(ctx, msShapeFieldSet(&vm, b, kb, &v));
+  EXPECT(ctx, a->shape != b->shape);
+  EXPECT(ctx, a->shape->parent == b->shape->parent);  // 同一类种子分叉
+  vm.stackTop -= 2;
+  msVmFree(&vm);
+}
+
+TEST(shapeOverflow12) {  // 12 字段：8 内联 + 4 溢出，读写全验证
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjInstance* inst = msObjInstanceNew(&vm, NULL);
+  EXPECT(ctx, inst != NULL);
+  msVmPush(&vm, msValueObj(&inst->head));
+  char nm[4] = "f00";
+  for (int i = 0; i < 12; i++) {
+    snprintf(nm, sizeof(nm), "f%d", i);
+    MsObjString* k = msInternBytes(&vm, nm, (int32_t)strlen(nm));
+    MsValue v = msValueInt(100 + i);
+    EXPECT(ctx, msShapeFieldSet(&vm, inst, k, &v));
+  }
+  EXPECT_EQ(ctx, 12, inst->shape->count);
+  for (int i = 0; i < 12; i++) {
+    snprintf(nm, sizeof(nm), "f%d", i);
+    MsObjString* k = msInternBytes(&vm, nm, (int32_t)strlen(nm));
+    MsValue got;
+    EXPECT(ctx, msShapeFieldGet(inst, k, &got));
+    EXPECT_EQ(ctx, 100 + i, got.as.i);
+  }
+  EXPECT(ctx, inst->overflow != NULL);
+  EXPECT_EQ(ctx, 4, inst->overflow->count);
+  vm.stackTop--;
+  msVmFree(&vm);
+}
+
+TEST(shapeGcStress) {  // 阈值 1B：转移链构造期反复整堆回收，值仍正确（root 纪律）
+  MsVM vm;
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=1");
+#else
+  setenv("MS_GC_HEAP_MAX", "1", 1);
+#endif
+  msVmInit(&vm);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=");
+#else
+  unsetenv("MS_GC_HEAP_MAX");
+#endif
+  MsObjInstance* inst = msObjInstanceNew(&vm, NULL);
+  EXPECT(ctx, inst != NULL);
+  msVmPush(&vm, msValueObj(&inst->head));
+  for (int i = 0; i < 5; i++) {
+    char nm[4];
+    snprintf(nm, sizeof(nm), "g%d", i);
+    MsObjString* k = msInternBytes(&vm, nm, (int32_t)strlen(nm));
+    MsValue v = msValueInt(i);
+    EXPECT(ctx, msShapeFieldSet(&vm, inst, k, &v));
+  }
+  MsValue got;
+  MsObjString* k2 = msInternBytes(&vm, "g4", 2);
+  EXPECT(ctx, msShapeFieldGet(inst, k2, &got));
+  EXPECT_EQ(ctx, 4, got.as.i);
+  vm.stackTop--;
+  msVmFree(&vm);
+}
+
+int main(void) {
+  TestCtx ctx = {0};
+  shapeShareSameOrder(&ctx);
+  shapeForkDifferentNames(&ctx);
+  shapeOverflow12(&ctx);
+  shapeGcStress(&ctx);
+  if (ctx.failures > 0) {
+    fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
+    return 1;
+  }
+  printf("shape_ic: all tests passed\n");
+  return 0;
+}
