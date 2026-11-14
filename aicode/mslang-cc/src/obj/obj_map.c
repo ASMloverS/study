@@ -117,6 +117,25 @@ static ms_i64 mapProbe(const MsObjMap* m, ms_u64 hash, const MsValue* key, ms_i6
   return -1;
 }
 
+// T022：Get/GetSlot/Remove 共享前奏（hash → 空表 → 探测）：三函数探测等价由结构保证
+static MsMapOp mapFind(const MsObjMap* m, const MsValue* key, ms_i64* outHit) {
+  ms_u64 hash = 0;
+  if (msValueHash(key, &hash) != MS_HASH_OK) {
+    return MS_MAP_UNHASHABLE;
+  }
+  if (m->cap == 0) {
+    return MS_MAP_NOENT;
+  }
+  ms_i64 insert = 0;
+  bool found = false;
+  ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
+  if (!found) {
+    return MS_MAP_NOENT;
+  }
+  *outHit = hit;
+  return MS_MAP_OK;
+}
+
 // 再哈希：沿旧 seq 链序重探入新表并重建链（插入序保持；墓碑丢弃）
 // T021 导出（msMapRehash）：dunder.c vm-ful 面复用（再哈希不涉 __eq__，导出防复制漂移）
 bool msMapRehash(MsObjMap* m, int32_t newCap) {
@@ -216,18 +235,10 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
 }
 
 MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue) {
-  ms_u64 hash = 0;
-  if (msValueHash(key, &hash) != MS_HASH_OK) {
-    return MS_MAP_UNHASHABLE;
-  }
-  if (m->cap == 0) {
-    return MS_MAP_NOENT;
-  }
-  ms_i64 insert = 0;
-  bool found = false;
-  ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
-  if (!found) {
-    return MS_MAP_NOENT;
+  ms_i64 hit = 0;
+  MsMapOp op = mapFind(m, key, &hit);
+  if (op != MS_MAP_OK) {
+    return op;
   }
   if (outValue != NULL) {
     *outValue = m->slots[hit].value;
@@ -235,38 +246,22 @@ MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue) {
   return MS_MAP_OK;
 }
 
-// T022：同 msObjMapGet 探测，命中返回槽指针（IC globals 缓存；见 obj_map.h 契约）
+// T022：同 msObjMapGet 探测（mapFind 结构共享），命中返回槽指针（IC globals 缓存；见 obj_map.h 契约）
 MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSlot) {
-  ms_u64 hash = 0;
-  if (msValueHash(key, &hash) != MS_HASH_OK) {
-    return MS_MAP_UNHASHABLE;
-  }
-  if (m->cap == 0) {
-    return MS_MAP_NOENT;
-  }
-  ms_i64 insert = 0;
-  bool found = false;
-  ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
-  if (!found) {
-    return MS_MAP_NOENT;
+  ms_i64 hit = 0;
+  MsMapOp op = mapFind(m, key, &hit);
+  if (op != MS_MAP_OK) {
+    return op;
   }
   *outSlot = &m->slots[hit];
   return MS_MAP_OK;
 }
 
 MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld) {
-  ms_u64 hash = 0;
-  if (msValueHash(key, &hash) != MS_HASH_OK) {
-    return MS_MAP_UNHASHABLE;
-  }
-  if (m->cap == 0) {
-    return MS_MAP_NOENT;
-  }
-  ms_i64 insert = 0;
-  bool found = false;
-  ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
-  if (!found) {
-    return MS_MAP_NOENT;
+  ms_i64 hit = 0;
+  MsMapOp op = mapFind(m, key, &hit);
+  if (op != MS_MAP_OK) {
+    return op;
   }
   MsMapSlot* s = &m->slots[hit];
   if (outOld != NULL) {

@@ -813,7 +813,7 @@ void msVmRunFrames(MsVM* vm) {
         NEXT();
       }
 
-      OPCODE(OP_LOAD_GLOBAL) {
+      OPCODE(OP_LOAD_GLOBAL) {  // T022：LOAD_GLOBAL_IC 哨兵慢路径逐字对齐本块（改动须两侧同步）
         READ_OPERAND(k);
         const ConstEntry* name = &consts[k];
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
@@ -879,7 +879,7 @@ void msVmRunFrames(MsVM* vm) {
           }
           RUNTIME_ERROR("RuntimeError: undefined name '%.*s'", (int)name->as.text.len, name->as.text.start);
         }
-        // 哨兵/无块路径：与 OP_LOAD_GLOBAL 同源慢路径（逐字对齐，含 builtin 回查与措辞）
+        // 哨兵/无块路径：逐字对齐 OP_LOAD_GLOBAL（含 builtin 回查与措辞）；改动须两侧同步
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
         if (key == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
@@ -2114,7 +2114,7 @@ void msVmRunFrames(MsVM* vm) {
 
       OPCODE(OP_GET_ATTR) {  // <const name> <u8 ic>：string/实例方法物化 bound / 实例·类属性读（T020）
         READ_OPERAND(k);
-        (void)code[ip++];  // icSlot（T022）
+        ms_u8 ics = code[ip++];  // T022：IC 槽（哨兵/无块 → is=NULL 恒慢路径）
         MsValue recv = vm->stack[vm->stackTop - 1];  // peek：物化分配期间接收者在栈
         if (msIsCallableObj(&recv)) {  // 函数内省属性（值语义非方法，05 §6；T018 Task 5）
           MsValue attr;
@@ -2128,12 +2128,38 @@ void msVmRunFrames(MsVM* vm) {
         }
         if (recv.kind == MS_VAL_OBJ && recv.as.obj->type == MS_OBJ_INSTANCE) {  // T020：实例属性读（06 §4）
           MsObjInstance* inst = (MsObjInstance*)recv.as.obj;
+          MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
+          if (is != NULL && !is->mega) {  // T022：Shape 键 PIC（shape 同一 ⇒ 布局同构）
+            const MsIcEntry* ie = msIcProbe(vm, is, (MsObj*)inst->shape);
+            if (ie != NULL) {
+              if (ie->kind == MS_IC_FIELD) {  // 字段直读：内联/溢出槽现取（不缓存值）
+                vm->stack[vm->stackTop - 1] = msShapeSlotRead(inst, ie->idx);
+                NEXT();
+              }
+              if (ie->kind == MS_IC_METHOD) {  // 方法物化 bound（ie->val 随注册表 root）
+                msVmPush(vm, ie->val);
+                if (vm->hasError) {  // push 溢出：后续 -2 槽操作会越界，须立即 unwind
+                  goto dispatchExit;
+                }
+                MsObjBoundMethod* bound = msObjBoundNew(vm, recv, ie->val);
+                if (bound == NULL) {
+                  RUNTIME_ERROR("RuntimeError: out of memory");
+                }
+                vm->stack[vm->stackTop - 2] = msValueObj(&bound->head);
+                vm->stackTop--;
+                NEXT();
+              }
+              vm->stack[vm->stackTop - 1] = ie->val;  // VALUE：不可变值现取（方法函数；静态可变不入 IC）
+              NEXT();
+            }
+          }
           MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
           if (name == NULL) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           MsValue attr;
           bool isMethod;
+          int32_t slot;  // T022：FIELD 填充用槽位（msShapeSlotOf）
           if (msInstanceFindAttr(inst, name, &attr, &isMethod)) {  // 字段 → MRO methods → MRO statics
             if (isMethod && msIsCallableObj(&attr)) {  // 方法物化 bound（06 §3：绑定原实例）
               msVmPush(vm, attr);  // 方法值先落栈 root（接收者槽未动）
@@ -2146,9 +2172,16 @@ void msVmRunFrames(MsVM* vm) {
               }
               vm->stack[vm->stackTop - 2] = msValueObj(&bound->head);  // bound 覆盖接收者槽
               vm->stackTop--;  // 弹方法值
+              if (is != NULL && !is->mega) {  // T022：填充 METHOD（val=方法值，随注册表 root）
+                msIcFill(vm, is, (MsObj*)inst->shape, MS_IC_METHOD, 0, attr);
+              }
               NEXT();
             }
             vm->stack[vm->stackTop - 1] = attr;  // 字段/静态值覆盖接收者槽（intern 窗口 recv 在栈 root）
+            if (is != NULL && !is->mega && msShapeSlotOf(inst, name, &slot)) {
+              // T022：仅字段缓存槽位（命中现读）；MRO 静态可变（类外可写）——值不缓存恒走慢路径
+              msIcFill(vm, is, (MsObj*)inst->shape, MS_IC_FIELD, (uint16_t)slot, msValueNil());
+            }
             NEXT();
           }
           int iklen = 1;  // 类名（AttributeError 措辞；C 直构防御 '?'）
@@ -2163,6 +2196,14 @@ void msVmRunFrames(MsVM* vm) {
         if (recv.kind == MS_VAL_OBJ && recv.as.obj->type == MS_OBJ_CLASS) {  // T020：类属性读
           // MRO 查（各级 methods → statics，06 §4）；方法值按 06 §3 显式形式原样返回
           // （Class.method(this, args)）
+          MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
+          if (is != NULL && !is->mega) {  // T022：Class 键（方法值按 06 §3 原样返回）
+            const MsIcEntry* ie = msIcProbe(vm, is, recv.as.obj);
+            if (ie != NULL) {
+              vm->stack[vm->stackTop - 1] = ie->val;
+              NEXT();
+            }
+          }
           MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
           if (name == NULL) {
             RUNTIME_ERROR("RuntimeError: out of memory");
@@ -2171,6 +2212,10 @@ void msVmRunFrames(MsVM* vm) {
           bool isMethod;  // 已按 06 §3 原样返回
           if (msClassFindAttr((MsObjClass*)recv.as.obj, name, &attr, &isMethod)) {
             vm->stack[vm->stackTop - 1] = attr;  // 接收者槽改写（intern 窗口 recv 在栈 root）
+            if (is != NULL && !is->mega && isMethod) {
+              // T022：仅方法值缓存（函数体恒定）；静态可变（类外可写）——不缓存恒走慢路径
+              msIcFill(vm, is, recv.as.obj, MS_IC_VALUE, 0, attr);
+            }
             NEXT();
           }
           MsObjClass* klass = (MsObjClass*)recv.as.obj;  // 类名（C 直构防御 '?'）

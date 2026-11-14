@@ -999,7 +999,7 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
       compileExpr(fs, obj);
       int32_t k = nameConst(fs, n->as.memberExpr.name, n->as.memberExpr.nameLen);
       emitConstOp(fs, OP_GET_ATTR, k, n->line);
-      emitByte(fs, 0);  // icSlot（T022）
+      emitByte(fs, chunkAddIcSlot(fs->chunk));  // T022：IC 槽
       break;
     }
     case AST_SLICE: {  // 切片对象不独立暴露：BUILD_SLICE 后立即 GET_INDEX（03 §3）
@@ -1220,7 +1220,7 @@ static void compileAssign(FuncState* fs, AstNode* n) {
     if (n->as.assign.op != AST_OP_NONE) {
       emitOp(fs, OP_DUP, n->line);  // obj 双占：GET_ATTR 消费副本，SET_ATTR 消费原件
       emitConstOp(fs, OP_GET_ATTR, k, n->line);
-      emitByte(fs, 0);  // icSlot（T022）
+      emitByte(fs, chunkAddIcSlot(fs->chunk));  // T022：IC 槽
       compileExpr(fs, n->as.assign.value);
       emitOp(fs, binaryOpCode(n->as.assign.op), n->line);
     } else {

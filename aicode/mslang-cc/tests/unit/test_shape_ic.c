@@ -426,6 +426,9 @@ TEST(icGlobalRehashInvalidates) {  // 缓存后 globals 再哈希：版本失效
   char* out = slurpTmp(r.vm.out);  // 同上：slurp 后手工释放
   EXPECT_STREQ(ctx, "200\n", out);
   free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icMiss >= 2);  // 版本失效后重填（fill 前 miss + 重填后不再 miss）
+#endif
   msVmFree(&r.vm);
   chunkFree(&r.c);
 }
@@ -452,6 +455,155 @@ TEST(icGlobalUndefinedErrUnchanged) {  // 未定义名错误措辞/行为与慢�
   free(r.out);
 }
 
+// ---------- Task 5：GET_ATTR 内联缓存——Shape 键（实例）/Class 键（类）----------
+
+TEST(icGetAttrFieldHit) {  // 同型实例循环字段读：命中计数增长 + 值正确（热循环仅局部/参——IC 命中独占归因 GET_ATTR）
+  VmRun r = runSrcKeep(
+      "class P {\n"
+      "    var x, y\n"
+      "    func __init__(a, b) {\n"
+      "        this.x = a\n"
+      "        this.y = b\n"
+      "    }\n"
+      "}\n"
+      "func main(p, n) {\n"
+      "    var acc = 0\n"
+      "    for i in range(n) {\n"
+      "        acc = acc + p.x + p.y\n"
+      "    }\n"
+      "    print(acc)\n"
+      "}\n"
+      "main(P(3, 4), 30)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "210\n", out);
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icHit >= 50);  // p.x/p.y 各 30 次执行：29 命中×2（首执行 miss 填充；背景 ≤3）
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGetAttrTransitionRefill) {  // Shape 迁移后：旧条目不再误命中，新形态重填后值正确（DoD 核心）
+  VmRun r = runSrcKeep(
+      "class P {\n"
+      "    var x\n"
+      "    func __init__(a) {\n"
+      "        this.x = a\n"
+      "    }\n"
+      "}\n"
+      "func rd(p) -> p.x\n"
+      "var p = P(1)\n"
+      "var v1 = rd(p)\n"  // 填充 {shape(x), FIELD 0}
+      "p.y = 100\n"       // Shape 迁移（新增字段；shape(x,y)）
+      "p.x = 2\n"
+      "var v2 = rd(p)\n"  // 新 shape miss → 重填 → x 仍在槽 0
+      "var v3 = p.y\n"    // 新站点新 shape 填充
+      "print(v1 + v2 + v3)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "103\n", out);
+  free(out);
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGetAttrMethodAndStatic) {  // 方法 GET_ATTR 物化 bound（命中）+ 类静态读（Class 键）
+  VmRun r = runSrcKeep(
+      "class C {\n"
+      "    static var SV = 5\n"
+      "    func m() -> 7\n"
+      "}\n"
+      "func main(c, cls, n, k) {\n"
+      "    var acc = 0\n"
+      "    for i in range(n) {\n"
+      "        var bm = c.m\n"  // GET_ATTR c.m → bound（成员调用特型走 CALL_METHOD 不经此，须中转）
+      "        acc = acc + bm()\n"
+      "    }\n"
+      "    for i in range(k) {\n"
+      "        acc = acc + cls.SV\n"
+      "    }\n"
+      "    print(acc)\n"
+      "}\n"
+      "main(C(), C, 20, 10)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "190\n", out);
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icHit >= 15);  // 方法站点 19（首执行 miss 填充）；类静态可变不缓存（见 icGetAttrStaticFresh）
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGetAttrErrNotCached) {  // AttributeError 负结果不缓存：错误措辞不变
+  RunResult r = runSrc(
+      "class C {\n"
+      "    func m() -> 1\n"
+      "}\n"
+      "var c = C()\n"
+      "func boom() {\n"
+      "    return c.nope\n"
+      "}\n"
+      "boom()");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "AttributeError: 'C' has no attribute 'nope'", r.err);
+  free(r.out);
+}
+
+TEST(icGetAttrStaticFresh) {  // 可变静态（类键/实例 MRO 键）不缓存：热站点跨写恒读新值
+  VmRun r = runSrcKeep(
+      "class B {\n"
+      "    static var n = 0\n"
+      "    func bump() { B.n = B.n + 1 }\n"  // 站内 GET_ATTR B.n 执行两次：须恒现读
+      "}\n"
+      "func rd(cls) {\n"
+      "    var acc = 0\n"
+      "    for i in range(3) {\n"
+      "        acc = acc + cls.n\n"  // 类键热站点 ×3
+      "    }\n"
+      "    return acc\n"
+      "}\n"
+      "func rdi(c) {\n"
+      "    var acc = 0\n"
+      "    for i in range(3) {\n"
+      "        acc = acc + c.n\n"  // 实例经 MRO 读静态热站点 ×3（无同名字段）
+      "    }\n"
+      "    return acc\n"
+      "}\n"
+      "var b = B()\n"
+      "b.bump()\n"
+      "print(rd(B))\n"  // n=1 → 3（误缓存旧值则 0）
+      "b.bump()\n"
+      "print(rd(B))\n"  // n=2 → 6
+      "print(rdi(b))\n");  // n=2 → 6
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "3\n6\n6\n", out);
+  free(out);
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -468,6 +620,11 @@ int main(void) {
   icGlobalRehashInvalidates(&ctx);
   icGlobalBuiltinFallback(&ctx);
   icGlobalUndefinedErrUnchanged(&ctx);
+  icGetAttrFieldHit(&ctx);
+  icGetAttrTransitionRefill(&ctx);
+  icGetAttrMethodAndStatic(&ctx);
+  icGetAttrErrNotCached(&ctx);
+  icGetAttrStaticFresh(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;
