@@ -107,7 +107,7 @@ TEST(bigintToStringBase) {  // §5.1：255 → 2/8/16 + 显式 base 解析回读
   for (int i = 0; i < 3; i++) {
     MsObjString* s = msObjBigintToString(&vm, b, bases[i]);
     EXPECT(ctx, s != NULL);
-    EXPECT(ctx, s->byteLen == (int32_t)strlen(want[i]) && memcmp(s->bytes, want[i], s->byteLen) == 0);
+    EXPECT(ctx, s->byteLen == (ms_u32)strlen(want[i]) && memcmp(s->bytes, want[i], s->byteLen) == 0);
     msVmPush(&vm, msValueObj(&s->head));  // root：回读解析的分配窗口
     MsObjBigInt* back = NULL;
     EXPECT(ctx, msObjBigintParse(&vm, s->bytes, (int32_t)s->byteLen, bases[i], &back) == MS_BIG_OK);

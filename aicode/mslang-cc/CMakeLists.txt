@@ -40,6 +40,9 @@ if(MS_SANITIZERS AND NOT MSVC)
     # Windows 上 GNU 前端 clang + MSVC ABI：默认动态 CRT 时链接缺 ucrtd 导入库，且 ucrtbased.dll 与静态 ASan 运行时的 malloc/free 导出冲突；
     # 静态 CRT 下驱动自动补齐 libcmt/libucrt 系且与 ASan 兼容（探测验证），故门禁固定静态 CRT
     set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded$<$<CONFIG:Debug>:Debug>)
+    # ASan 红区放大解释器帧（-O0 下 msVmRunFrames 单帧约 78KB），32 层 C 重入守卫（MS_VM_MAX_CALL_DEPTH）
+    # 约需 2.7MB 栈，超出 PE 默认 1MB 保留；仅门禁抬高栈保留至 8MB（非 ASan 构建不受影响）
+    add_link_options(-Wl,/STACK:0x800000)
   endif()
 endif()
 

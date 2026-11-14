@@ -799,8 +799,11 @@ TEST(slabPoolBoundRecycled) {  // 低堆压下 bound 物化/回收：池命中�
   EXPECT_STREQ(ctx, "300\n", out);
   free(out);
   EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_BOUND] > 0);   // 首批新块
-  EXPECT(ctx, r.vm.heap->slabRecycle[MS_SLAB_BOUND] > 0);  // 回收入池
-  EXPECT(ctx, r.vm.heap->slabHit[MS_SLAB_BOUND] > 0);      // 复用命中
+  const char* slabEnv = getenv("MS_SLAB_OFF");  // ASan 对照跑（池关）时回收/命中计数结构性为零，断言空转
+  if (slabEnv == NULL || slabEnv[0] == '\0') {
+    EXPECT(ctx, r.vm.heap->slabRecycle[MS_SLAB_BOUND] > 0);  // 回收入池
+    EXPECT(ctx, r.vm.heap->slabHit[MS_SLAB_BOUND] > 0);      // 复用命中
+  }
   msVmFree(&r.vm);
   chunkFree(&r.c);
 }
