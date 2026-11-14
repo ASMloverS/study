@@ -47,6 +47,7 @@ MsIcSlot* msIcBlockFor(struct MsVM* vm, const Chunk* chunk) {
 }
 
 const MsIcEntry* msIcProbe(struct MsVM* vm, MsIcSlot* slot, MsObj* key) {
+  (void)vm;  // MS_VM_STATS 关闭时形参未用
   for (int i = 0; i < 4; i++) {
     if (slot->e[i].kind != MS_IC_EMPTY && slot->e[i].key == key) {
 #ifdef MS_VM_STATS
@@ -62,6 +63,7 @@ const MsIcEntry* msIcProbe(struct MsVM* vm, MsIcSlot* slot, MsObj* key) {
 }
 
 void msIcFill(struct MsVM* vm, MsIcSlot* slot, MsObj* key, MsIcKind kind, uint16_t idx, MsValue val) {
+  (void)vm;
   if (slot->mega) {
     return;  // megamorphic：不再污染（21 §5）
   }

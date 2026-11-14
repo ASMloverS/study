@@ -30,7 +30,7 @@ typedef struct MsIcEntry {
 
 typedef struct MsIcSlot {
   MsIcEntry e[4];  // 4 路 PIC
-  ms_u8 used, next;  // 已用路数 / 环形替换游标
+  ms_u8 used, next;  // 已用路数 / 预留（v1 第 5 键即 mega，未启用环形替换）
   bool mega;        // 满 4 路后第 5 键置位：恒慢路径不再污染
 } MsIcSlot;
 
@@ -41,10 +41,12 @@ MsIcSlot* msIcBlockFor(struct MsVM* vm, const Chunk* chunk);
 // 探测：命中返回条目指针；miss/mega 返回 NULL（mega 以 slot->mega 区分；计数入 stats）
 const MsIcEntry* msIcProbe(struct MsVM* vm, MsIcSlot* slot, MsObj* key);
 // 慢路径解析后填充：mega 槽忽略；满 4 路且异键 → 置 mega 清条目
+// GLOBAL 条目由 LOAD_GLOBAL_IC 手工直写（Task 4），禁入 fill
 void msIcFill(struct MsVM* vm, MsIcSlot* slot, MsObj* key, MsIcKind kind, uint16_t idx, MsValue val);
 
 // GC/生命周期（vm.c 接线）
 void msIcMarkRoots(struct MsVM* vm);   // markRoots 增量：遍历注册表标记全部条目 key+val
+                                       // 契约：chunk 释放后不得再触发 GC（块扫描解引用 chunk->nIcSlots）
 void msIcRegistryFree(struct MsVM* vm);  // msVmFree 调用：释放全部块与注册表
 
 #endif  // INCLUDE_MS_VM_IC_H_

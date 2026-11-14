@@ -13,6 +13,7 @@
 #include "compiler/compiler.h"
 #include "gc/gc.h"
 #include "obj/obj_class.h"
+#include "obj/obj_list.h"
 #include "obj/obj_string.h"
 #include "obj/shape.h"
 #include "parser/parser.h"
@@ -353,6 +354,34 @@ TEST(icProbeFillMega) {  // probe/fill 环形 + 第 5 键 megamorphic（键用 i
   msVmFree(&vm);
 }
 
+TEST(icEntriesAreGcRoots) {  // 注册表条目持堆对象强制回收后仍存活（markRoots 契约）
+  MsVM vm;
+  msVmInit(&vm);
+  Chunk c;
+  chunkInit(&c, "t", 1);
+  (void)chunkAddIcSlot(&c);
+  MsIcSlot* block = msIcBlockFor(&vm, &c);
+  EXPECT(ctx, block != NULL);
+  // val 用可回收 list 对象（intern 串属永久代（intern.c s->head.flags |= PERMANENT），令测试空转）
+  // key 沿用 intern 串冒充 Shape/Class：条目完整性 + val 存活为本测焦点
+  MsObjString* keyStr = msInternBytes(&vm, "kk", 2);
+  MsObjList* val1 = msObjListNew(&vm);
+  EXPECT(ctx, keyStr != NULL && val1 != NULL);
+  msIcFill(&vm, &block[0], (MsObj*)keyStr, MS_IC_VALUE, 0, msValueObj((MsObj*)val1));
+  // 同键原位覆盖分支（probe-then-fill 纪律防御路径）：重填后旧 val 无 root 可被回收
+  MsObjList* val2 = msObjListNew(&vm);
+  EXPECT(ctx, val2 != NULL);
+  msIcFill(&vm, &block[0], (MsObj*)keyStr, MS_IC_VALUE, 0, msValueObj((MsObj*)val2));
+  gcCollectAll(&vm);  // 注册表外无 root：条目本身须保 key/val 活
+  gcCollectAll(&vm);
+  const MsIcEntry* e = msIcProbe(&vm, &block[0], (MsObj*)keyStr);
+  EXPECT(ctx, e != NULL && e->kind == MS_IC_VALUE);
+  EXPECT(ctx, e->val.as.obj == (MsObj*)val2);  // 覆盖后的新值
+  EXPECT(ctx, ((MsObjList*)e->val.as.obj)->count == 0);  // 解引用安全 = 回收期未被收割
+  chunkFree(&c);
+  msVmFree(&vm);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -364,6 +393,7 @@ int main(void) {
   chunkIcSlotAlloc(&ctx);
   icRegistryBlockFor(&ctx);
   icProbeFillMega(&ctx);
+  icEntriesAreGcRoots(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

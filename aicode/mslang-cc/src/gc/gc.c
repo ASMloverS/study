@@ -99,7 +99,8 @@ static void markRoots(MsVM* vm) {
   for (MsObj* o = (MsObj*)vm->openUpvalues; o != NULL; o = (MsObj*)((MsObjUpvalue*)o)->next) {  // T018：开放链 root
     gcMarkValue(vm, msValueObj(o));
   }
-  msIcMarkRoots(vm);  // T022：IC 缓存值（Shape/Class/方法值）
+  msIcMarkRoots(vm);  // T022：IC 缓存值（Shape/Class/方法值）；ms_gc→ms_vm 符号依赖系有意——
+  // 静态库符号在最终链接统一解析（上方 msValueObj 同款跨库调用），无需库间接线
 }
 
 void gcCollectAll(MsVM* vm) {
