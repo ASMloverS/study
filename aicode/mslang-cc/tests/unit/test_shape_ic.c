@@ -202,12 +202,42 @@ TEST(shapeGcStress) {  // 阈值 1B：转移链构造期反复整堆回收，值
   msVmFree(&vm);
 }
 
+TEST(shapeOrderForkConverge) {  // 同字段不同顺序 → 中途分叉；同序段仍共享（hidden class 经典坑）
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjString* cn = msInternBytes(&vm, "C", 1);
+  MsObjClass* klass = msObjClassNew(&vm, cn);
+  EXPECT(ctx, klass != NULL);
+  MsObjInstance* a = msObjInstanceNew(&vm, klass);
+  MsObjInstance* b = msObjInstanceNew(&vm, klass);
+  EXPECT(ctx, a != NULL && b != NULL);
+  msVmPush(&vm, msValueObj(&a->head));
+  msVmPush(&vm, msValueObj(&b->head));
+  MsValue v = msValueInt(3);
+  MsObjString* kx = msInternBytes(&vm, "x", 1);
+  MsObjString* ky = msInternBytes(&vm, "y", 1);
+  EXPECT(ctx, msShapeFieldSet(&vm, a, kx, &v));  // a: x
+  EXPECT(ctx, msShapeFieldSet(&vm, b, ky, &v));  // b: y（同位不同名 → 分叉）
+  EXPECT(ctx, a->shape != b->shape);
+  EXPECT(ctx, msShapeFieldSet(&vm, a, ky, &v));  // a: x,y
+  EXPECT(ctx, msShapeFieldSet(&vm, b, kx, &v));  // b: y,x（顺序异 → 仍两链不合并）
+  EXPECT(ctx, a->shape != b->shape);
+  MsObjInstance* c = msObjInstanceNew(&vm, klass);
+  EXPECT(ctx, c != NULL);
+  msVmPush(&vm, msValueObj(&c->head));
+  EXPECT(ctx, msShapeFieldSet(&vm, c, kx, &v));  // c: x（与 a 首步同序同名 → 共享）
+  EXPECT(ctx, c->shape == a->shape->parent);
+  vm.stackTop -= 3;
+  msVmFree(&vm);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
   shapeForkDifferentNames(&ctx);
   shapeOverflow12(&ctx);
   shapeGcStress(&ctx);
+  shapeOrderForkConverge(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

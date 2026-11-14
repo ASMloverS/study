@@ -90,8 +90,13 @@ bool msShapeFieldSet(MsVM* vm, MsObjInstance* inst, const MsObjString* name, con
     if (child == NULL) {
       return false;
     }
+    if (!msVmPush(vm, msValueObj(&child->head))) {  // 挂链前临时 root：put 再哈希路径不依赖 no-GC 契约
+      return false;  // StackOverflow 槽已置；孤儿 child 交 GC 回收
+    }
     MsValue cv = msValueObj(&child->head);
-    if (msObjMapPut(vm, inst->shape->transitions, &key, &cv) != MS_MAP_OK) {
+    bool ok = msObjMapPut(vm, inst->shape->transitions, &key, &cv) == MS_MAP_OK;
+    vm->stackTop--;  // 弹临时 root（child 已挂入父 transitions 或随错误废弃）
+    if (!ok) {
       return false;
     }
     inst->shape = child;
