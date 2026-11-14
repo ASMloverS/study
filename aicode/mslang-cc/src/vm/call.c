@@ -8,6 +8,7 @@
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "vm/generator.h"
+#include "vm/ic.h"
 
 static void callErr(MsVM* vm, const char* fmt, ...) {
   va_list ap;
@@ -74,7 +75,7 @@ bool msVmSetupCall(MsVM* vm, int32_t argc) {
     }
   }
   MsObjClosure* closure = callee.as.obj->type == MS_OBJ_CLOSURE ? (MsObjClosure*)callee.as.obj : NULL;
-  MsFrame frame = {proto, 0, base, closure};
+  MsFrame frame = {proto, 0, base, closure, msIcBlockFor(vm, proto)};
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
   return true;
 }

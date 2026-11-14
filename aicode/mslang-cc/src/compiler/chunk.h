@@ -122,6 +122,9 @@ int32_t chunkInstrSize(const Chunk* c, int32_t off);
 // peephole 占位（T010 §2）：NOP 压实 + JMP→JMP 链折叠，就地重映射 fixups 与行号偏移
 void chunkPeephole(Chunk* c, ChunkJump* jumps, int32_t jumpCount);
 
+// IC 槽分配（T022，21 §5）：0..254 递增；耗尽返回 0xFF 哨兵（恒慢路径，不消耗计数）
+ms_u8 chunkAddIcSlot(Chunk* c);
+
 // 指令元数据（定义于 chunk.c）：EXTENDED_ARG 布局为 OPL_U8，由解码器作前缀处理
 extern const char* const msOpNames[OP__COUNT];
 extern const MsOpndLayout msOpLayouts[OP__COUNT];

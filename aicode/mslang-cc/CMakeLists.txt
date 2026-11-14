@@ -114,6 +114,8 @@ target_sources(ms_vm PRIVATE src/vm/generator.c)
 target_sources(ms_vm PRIVATE src/vm/class_ops.c)
 # T021：dunder 协议分派面（慢路径 + hash/eq/形态/迭代/调用协议）
 target_sources(ms_vm PRIVATE src/vm/dunder.c)
+# T022：内联缓存（注册表 + PIC）
+target_sources(ms_vm PRIVATE src/vm/ic.c)
 target_sources(ms_vm PRIVATE src/vm/list_methods.c)
 target_sources(ms_vm PRIVATE src/vm/iter_methods.c)  # T017：iterator 实例方法表（10 §4）
 # T015：map/set/tuple 实例方法表（10 §4）

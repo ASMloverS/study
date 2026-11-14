@@ -369,6 +369,13 @@ int32_t chunkEmitOp(Chunk* c, ms_u8 op, int32_t line) {
 
 void chunkEmitByte(Chunk* c, ms_u8 b) { MS_ARRAY_PUSH(c->code, c->codeLen, c->codeCap, b); }
 
+ms_u8 chunkAddIcSlot(Chunk* c) {
+  if (c->nIcSlots >= 0xFF) {
+    return 0xFF;  // 哨兵：调用方发射慢路径槽位
+  }
+  return (ms_u8)c->nIcSlots++;
+}
+
 int32_t chunkLineAt(const Chunk* c, int32_t offset) {
   int32_t lo = 0;
   int32_t hi = c->linesLen - 1;

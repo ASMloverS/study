@@ -9,6 +9,7 @@
 #include "obj/obj_coroutine.h"
 #include "obj/obj_func.h"
 #include "vm/call.h"
+#include "vm/ic.h"
 
 void msVmGeneratorSuspendEntry(MsVM* vm) {
   MsFrame* gen = &vm->frames[vm->frameCount - 1];
@@ -82,7 +83,7 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
     }
   }
   relinkUpvalues(vm, co, base);
-  MsFrame frame = {co->chunk, co->ip, base, co->closure};
+  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk)};
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
   co->state = MS_CORO_RUNNING;
   vm->callDepth++;

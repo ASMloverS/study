@@ -18,6 +18,7 @@
 #include "parser/parser.h"
 #include "scanner/scanner.h"
 #include "test_harness.h"
+#include "vm/ic.h"
 #include "vm/vm.h"
 
 // ---------- 执行驱动：scan → parse → bind → compile → run（stdout 捕获 tmpfile） ----------
@@ -272,11 +273,84 @@ static void vmRunFree(VmRun* r) {
 TEST(statsInstrsCounted) {  // 指令计数 > 0（MS_VM_STATS 默认 ON 编译；range(50) 实测 ~360 条）
   VmRun r = runSrcKeep("var i = 0\nfor i in range(50) { i = i + 1 }\nprint(i)");
   EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;  // 编译失败：VM 未初始化，后续断言无意义（fail-fast）
+  }
   EXPECT(ctx, !r.vm.hasError);
 #ifdef MS_VM_STATS
   EXPECT(ctx, r.vm.stats.instrs > 100);
 #endif
   vmRunFree(&r);
+}
+
+TEST(chunkIcSlotAlloc) {  // chunkAddIcSlot 递增与 0xFF 哨兵
+  Chunk c;
+  chunkInit(&c, "t", 1);
+  EXPECT_EQ(ctx, 0, chunkAddIcSlot(&c));
+  EXPECT_EQ(ctx, 1, chunkAddIcSlot(&c));
+  EXPECT_EQ(ctx, 2, (int)c.nIcSlots);
+  for (int i = 2; i < 255; i++) {
+    EXPECT_EQ(ctx, i, chunkAddIcSlot(&c));
+  }
+  EXPECT_EQ(ctx, 255, (int)c.nIcSlots);  // 0..254 已发
+  EXPECT_EQ(ctx, 0xFF, chunkAddIcSlot(&c));  // 耗尽：哨兵，不再增长
+  EXPECT_EQ(ctx, 0xFF, chunkAddIcSlot(&c));
+  EXPECT_EQ(ctx, 255, (int)c.nIcSlots);
+  chunkFree(&c);
+}
+
+TEST(icRegistryBlockFor) {  // 同 chunk 复用块；不同 chunk 各得块；块零初始化
+  MsVM vm;
+  msVmInit(&vm);
+  Chunk a, b;
+  chunkInit(&a, "a", 1);
+  chunkInit(&b, "b", 1);
+  (void)chunkAddIcSlot(&a);
+  (void)chunkAddIcSlot(&a);
+  (void)chunkAddIcSlot(&b);
+  MsIcSlot* ba = msIcBlockFor(&vm, &a);
+  MsIcSlot* ba2 = msIcBlockFor(&vm, &a);
+  MsIcSlot* bb = msIcBlockFor(&vm, &b);
+  EXPECT(ctx, ba != NULL && ba2 == ba);
+  EXPECT(ctx, bb != NULL && bb != ba);
+  EXPECT(ctx, ba[0].e[0].kind == MS_IC_EMPTY && ba[1].used == 0 && !ba[0].mega);
+  EXPECT(ctx, bb[0].e[3].kind == MS_IC_EMPTY);
+  chunkFree(&a);
+  chunkFree(&b);
+  msVmFree(&vm);  // 注册表随 VM 释放（chunk 先于 VM free：注册表仅存键，无 chunk 反向解引用）
+}
+
+TEST(icProbeFillMega) {  // probe/fill 环形 + 第 5 键 megamorphic（键用 intern 串对象冒充）
+  MsVM vm;
+  msVmInit(&vm);
+  MsIcSlot s;
+  memset(&s, 0, sizeof(s));
+  MsObj* keys[5];
+  for (int i = 0; i < 5; i++) {
+    char nm[3] = {0};
+    snprintf(nm, sizeof(nm), "k%d", i);
+    keys[i] = (MsObj*)msInternBytes(&vm, nm, 2);
+    EXPECT(ctx, keys[i] != NULL);
+  }
+  EXPECT(ctx, msIcProbe(&vm, &s, keys[0]) == NULL);  // 空 miss
+  msIcFill(&vm, &s, keys[0], MS_IC_VALUE, 0, msValueInt(10));
+  const MsIcEntry* e = msIcProbe(&vm, &s, keys[0]);
+  EXPECT(ctx, e != NULL && e->kind == MS_IC_VALUE && e->val.as.i == 10);
+  EXPECT(ctx, msIcProbe(&vm, &s, keys[1]) == NULL);  // 异键 miss
+  msIcFill(&vm, &s, keys[1], MS_IC_VALUE, 0, msValueInt(11));
+  msIcFill(&vm, &s, keys[2], MS_IC_VALUE, 0, msValueInt(12));
+  msIcFill(&vm, &s, keys[3], MS_IC_VALUE, 0, msValueInt(13));
+  EXPECT(ctx, msIcProbe(&vm, &s, keys[2]) != NULL);  // 4 路全命中
+  msIcFill(&vm, &s, keys[4], MS_IC_VALUE, 0, msValueInt(14));  // 第 5 键 → mega
+  EXPECT(ctx, s.mega);
+  EXPECT(ctx, s.used == 0);  // 条目已清（标记面归零）
+  EXPECT(ctx, msIcProbe(&vm, &s, keys[0]) == NULL);  // mega 后恒 miss
+  msIcFill(&vm, &s, keys[0], MS_IC_VALUE, 0, msValueInt(1));  // 不再填充
+  EXPECT(ctx, s.used == 0 && s.mega);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, vm.stats.icHit == 2 && vm.stats.icMiss == 3 && vm.stats.icMega == 1);
+#endif
+  msVmFree(&vm);
 }
 
 int main(void) {
@@ -287,6 +361,9 @@ int main(void) {
   shapeGcStress(&ctx);
   shapeOrderForkConverge(&ctx);
   statsInstrsCounted(&ctx);
+  chunkIcSlotAlloc(&ctx);
+  icRegistryBlockFor(&ctx);
+  icProbeFillMega(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

@@ -25,6 +25,7 @@
 #include "vm/class_ops.h"
 #include "vm/dunder.h"
 #include "vm/generator.h"
+#include "vm/ic.h"
 
 #define MS_STACK_MAX (64 * 1024)  // 值栈条目上限（溢出报错；帧深上限见 call.h MS_VM_MAX_FRAMES；可增长栈归 T028）
 #define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 回边预算（NOP 递减；抢占 T029）
@@ -84,6 +85,7 @@ void msVmInit(MsVM* vm) {
   vm->frameCount = vm->frameCap = 0;
   vm->callDepth = 0;
   vm->globals = NULL;  // 全局表 msVmRun 首入分配（T015 map 承载；保持 init 后零堆基线）
+  vm->icReg = NULL;  // T022：IC 注册表首块惰性分配（ic.c）
   vm->heap = malloc(sizeof(GcHeap));
   MS_ASSERT(vm->heap != NULL);
   gcHeapInit(vm->heap);
@@ -132,6 +134,7 @@ void msVmFree(MsVM* vm) {
             (unsigned long long)vm->stats.icMega);
   }
 #endif
+  msIcRegistryFree(vm);  // T022：IC 块与注册表（先于堆释放：不再有标记面）
   if (vm->heap != NULL) {
     gcHeapFree(vm->heap);
     free(vm->heap);
@@ -557,7 +560,7 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
       return;
     }
   }
-  MsFrame initFrame = {chunk, 0, 0, NULL};  // 模块帧
+  MsFrame initFrame = {chunk, 0, 0, NULL, msIcBlockFor(vm, chunk)};  // 模块帧
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
   for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区（推导式临时槽/参数区）：入帧即 GC root
     if (!msVmPush(vm, msValueNil())) {
