@@ -5,6 +5,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gc/gc.h"
@@ -112,9 +113,25 @@ void msVmInit(MsVM* vm) {
   vm->errMsg[0] = '\0';
   vm->errLine = -1;
   vm->safepointBudget = MS_SAFEPOINT_BUDGET;
+#ifdef MS_VM_STATS
+  vm->stats.instrs = 0;
+  vm->stats.icHit = 0;
+  vm->stats.icMiss = 0;
+  vm->stats.icMega = 0;
+  const char* statsEnv = getenv("MS_VM_STATS");
+  vm->statsEnabled = statsEnv != NULL && statsEnv[0] != '\0';
+#endif
 }
 
 void msVmFree(MsVM* vm) {
+#ifdef MS_VM_STATS
+  if (vm->statsEnabled) {  // 20 §6 先行：指令计数 + IC 命中率（GC/调度器指标归后续任务）
+    fprintf(stderr, "vm: instrs=%llu\n", (unsigned long long)vm->stats.instrs);
+    fprintf(stderr, "ic: hits=%llu misses=%llu mega=%llu\n",
+            (unsigned long long)vm->stats.icHit, (unsigned long long)vm->stats.icMiss,
+            (unsigned long long)vm->stats.icMega);
+  }
+#endif
   if (vm->heap != NULL) {
     gcHeapFree(vm->heap);
     free(vm->heap);
@@ -576,6 +593,12 @@ void msVmRunFrames(MsVM* vm) {
   int32_t k = (int32_t)(((ms_u32)extAcc << 8) | (ms_u32)code[ip++]); \
   extAcc = 0
 
+#ifdef MS_VM_STATS
+#define MS_STATS_INSTR(vm) ((vm)->stats.instrs++)
+#else
+#define MS_STATS_INSTR(vm) ((void)0)
+#endif
+
 #define PRE_DISPATCH()                                          \
   do {                                                          \
     if (vm->hasError) {                                         \
@@ -583,6 +606,7 @@ void msVmRunFrames(MsVM* vm) {
     }                                                           \
     instrOff = ip;                                              \
     op = code[ip++];                                            \
+    MS_STATS_INSTR(vm);                                         \
     if (vm->trace != NULL) {                                    \
       fprintf(vm->trace, "%04d %s\n", instrOff, msOpNames[op]); \
     }                                                           \

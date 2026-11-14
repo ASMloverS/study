@@ -231,6 +231,54 @@ TEST(shapeOrderForkConverge) {  // 同字段不同顺序 → 中途分叉；同�
   msVmFree(&vm);
 }
 
+// 编译 + 执行 + 保留 VM 供计数断言（stats 字段 MS_VM_STATS 门控）
+static VmRun runSrcKeep(const char* src) {
+  VmRun r;
+  r.ok = false;
+  MsDiagSink diags = {0};
+  AstArena arena;
+  astArenaInit(&arena);
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "t.ms", &arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  if (mod == NULL) {
+    astArenaDestroy(&arena);
+    return r;
+  }
+  Binder b;
+  binderInit(&b, &arena, "t.ms", &diags);
+  binderBind(&b, mod);
+  binderDestroy(&b);
+  if (!compilerCompile(mod, &r.c, "t.ms", &diags)) {
+    astArenaDestroy(&arena);
+    return r;
+  }
+  r.ok = true;
+  msVmInit(&r.vm);
+  FILE* f = tmpfile();
+  r.vm.out = f;
+  msVmRun(&r.vm, &r.c);
+  astArenaDestroy(&arena);
+  return r;
+}
+
+static void vmRunFree(VmRun* r) {
+  char* o = slurpTmp(r->vm.out);
+  free(o);
+  msVmFree(&r->vm);
+  chunkFree(&r->c);
+}
+
+TEST(statsInstrsCounted) {  // 指令计数 > 0（MS_VM_STATS 默认 ON 编译；range(50) 实测 ~360 条）
+  VmRun r = runSrcKeep("var i = 0\nfor i in range(50) { i = i + 1 }\nprint(i)");
+  EXPECT(ctx, r.ok);
+  EXPECT(ctx, !r.vm.hasError);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.instrs > 100);
+#endif
+  vmRunFree(&r);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -238,6 +286,7 @@ int main(void) {
   shapeOverflow12(&ctx);
   shapeGcStress(&ctx);
   shapeOrderForkConverge(&ctx);
+  statsInstrsCounted(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

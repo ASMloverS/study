@@ -43,6 +43,11 @@ if(MS_SANITIZERS AND NOT MSVC)
   endif()
 endif()
 
+option(MS_VM_STATS "Compile VM statistics counters (instr/IC/slab) and env-gated stderr report" ON)
+if(MS_VM_STATS)
+  add_compile_definitions(MS_VM_STATS=1)
+endif()
+
 add_library(ms_common STATIC src/common/common.c)
 target_include_directories(ms_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 

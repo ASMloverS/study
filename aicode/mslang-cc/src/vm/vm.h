@@ -81,6 +81,13 @@ struct MsVM {
   char errMsg[240];
   int32_t errLine;
   int32_t safepointBudget;  // CHECK_SAFEPOINT 预算递减（抢占归 T029）
+#ifdef MS_VM_STATS
+  struct {
+    ms_u64 instrs;  // dispatch 指令计数
+    ms_u64 icHit, icMiss, icMega;  // IC 探测（Task 3+ 接线）
+  } stats;
+  bool statsEnabled;  // env MS_VM_STATS=1：msVmFree 报表（编译期开关内的运行时打印门控）
+#endif
 };
 
 void msVmInit(MsVM* vm);
