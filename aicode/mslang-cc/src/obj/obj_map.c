@@ -83,6 +83,7 @@ MsObjMap* msObjMapNew(MsVM* vm) {
   m->usedCount = 0;
   m->seqHead = -1;
   m->seqTail = -1;
+  m->version = 0;
   return m;
 }
 
@@ -147,6 +148,7 @@ bool msMapRehash(MsObjMap* m, int32_t newCap) {
     m->usedCount++;
   }
   free(old);
+  m->version++;  // T022：槽全体搬家——缓存槽指针失效（LOAD_GLOBAL_IC 版本判据）
   return true;
 }
 
@@ -233,6 +235,25 @@ MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue) {
   return MS_MAP_OK;
 }
 
+// T022：同 msObjMapGet 探测，命中返回槽指针（IC globals 缓存；见 obj_map.h 契约）
+MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSlot) {
+  ms_u64 hash = 0;
+  if (msValueHash(key, &hash) != MS_HASH_OK) {
+    return MS_MAP_UNHASHABLE;
+  }
+  if (m->cap == 0) {
+    return MS_MAP_NOENT;
+  }
+  ms_i64 insert = 0;
+  bool found = false;
+  ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
+  if (!found) {
+    return MS_MAP_NOENT;
+  }
+  *outSlot = &m->slots[hit];
+  return MS_MAP_OK;
+}
+
 MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld) {
   ms_u64 hash = 0;
   if (msValueHash(key, &hash) != MS_HASH_OK) {
@@ -274,6 +295,7 @@ void msObjMapClear(MsObjMap* m) {
   m->usedCount = 0;
   m->seqHead = -1;
   m->seqTail = -1;
+  m->version++;  // T022：清空即失效（防御；globals v1 无清空路径）
 }
 
 ms_i64 msObjMapFirst(const MsObjMap* m) {

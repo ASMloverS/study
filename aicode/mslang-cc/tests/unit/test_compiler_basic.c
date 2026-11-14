@@ -176,8 +176,8 @@ TEST(binaryOnGlobals) {
   ms_u8 ops[8];
   int32_t operands[8];
   EXPECT_EQ(ctx, 7, decodeAll(&c, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[0]);  // x
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[1]);  // y
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[0]);  // x（T022：全局名 IC 变体）
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[1]);  // y
   EXPECT_EQ(ctx, OP_BINARY_ADD, ops[2]);
   EXPECT_EQ(ctx, OP_DEF_GLOBAL, ops[3]);
   EXPECT_EQ(ctx, OP_STORE_GLOBAL, ops[4]);
@@ -200,7 +200,7 @@ TEST(globalReadWrite) {
   EXPECT_EQ(ctx, OP_DEF_GLOBAL, ops[1]);
   EXPECT_EQ(ctx, 1, operands[1]);  // "x"
   EXPECT_EQ(ctx, OP_STORE_GLOBAL, ops[2]);
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[3]);
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[3]);  // T022：读侧 IC 化（写侧不变）
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[4]);  // 1 去重复用
   EXPECT_EQ(ctx, 0, operands[4]);
   EXPECT_EQ(ctx, OP_BINARY_ADD, ops[5]);
@@ -219,7 +219,7 @@ TEST(compoundAssignExpands) {
   ms_u8 ops[12];
   int32_t operands[12];
   EXPECT_EQ(ctx, 9, decodeAll(&c, ops, operands, 12));
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[3]);
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[3]);  // T022：复合赋值展开的读全局
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[4]);
   EXPECT_EQ(ctx, 2, operands[4]);
   EXPECT_EQ(ctx, OP_BINARY_ADD, ops[5]);
@@ -347,7 +347,7 @@ TEST(interpStringCompilesToFormatString) {  // Task 11：占位报错移除；CO
   ms_u8 ops[8];
   int32_t operands[8];
   EXPECT_EQ(ctx, 6, decodeAll(&c, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[0]);  // 表达式值先行压栈
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[0]);  // 表达式值先行压栈（T022：全局名 IC 变体）
   EXPECT_EQ(ctx, OP_FORMAT_STRING, ops[1]);
   EXPECT_EQ(ctx, 0, operands[1]);  // 指向 interp 常量
   EXPECT_EQ(ctx, OP_DEF_GLOBAL, ops[2]);
@@ -490,7 +490,7 @@ TEST(callStubPrint) {
   ms_u8 ops[8];
   int32_t operands[8];
   EXPECT_EQ(ctx, 6, decodeAll(&c, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[0]);  // "print"
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[0]);  // "print"（T022：全局名 IC 变体）
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[1]);   // 1
   EXPECT_EQ(ctx, OP_CALL, ops[2]);
   EXPECT_EQ(ctx, 1, operands[2]);
@@ -514,9 +514,9 @@ TEST(callStubNested) {
   EXPECT_EQ(ctx, OP_MAKE_FUNCTION, ops[1]);
   EXPECT_EQ(ctx, OP_DEF_GLOBAL, ops[2]);
   EXPECT_EQ(ctx, OP_STORE_GLOBAL, ops[3]);
-  // print(add(1, 2))：LOAD_GLOBAL print / LOAD_GLOBAL add / 1 / 2 / CALL 2 / CALL 1 / POP
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[4]);
-  EXPECT_EQ(ctx, OP_LOAD_GLOBAL, ops[5]);
+  // print(add(1, 2))：LOAD_GLOBAL_IC print / LOAD_GLOBAL_IC add / 1 / 2 / CALL 2 / CALL 1 / POP（T022）
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[4]);
+  EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[5]);
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[6]);
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[7]);
   EXPECT_EQ(ctx, OP_CALL, ops[8]);
@@ -757,11 +757,11 @@ TEST(disasmBasicFormat) {
   EXPECT(ctx, containsLine(text, "1 string \"x\""));
   EXPECT(ctx, containsLine(text, "code "));
   EXPECT(ctx, hasInstrLine(text, "LOAD_CONST", " 0 ; 1"));
-  EXPECT(ctx, hasInstrLine(text, "LOAD_GLOBAL", " 1 ; \"x\""));
+  EXPECT(ctx, hasInstrLine(text, "LOAD_GLOBAL_IC", " 1 0 ; \"x\""));  // T022：IC 槽位第二操作数
   EXPECT(ctx, containsLine(text, "BINARY_ADD"));
   EXPECT(ctx, hasInstrLine(text, "DEF_GLOBAL", " 2 ; \"a\""));
   EXPECT(ctx, containsLine(text, "upvalues 0"));
-  EXPECT(ctx, containsLine(text, "icslots 0"));
+  EXPECT(ctx, containsLine(text, "icslots 1"));  // T022：单一全局读站点
   EXPECT(ctx, containsLine(text, "lines "));
   free(text);
   chunkFree(&c);
@@ -789,8 +789,8 @@ TEST(disasmJumpAnnotation) {
   EXPECT(ctx, compileSrc("var r = a ? b : c", &c, &diags));
   char* text = disasmToBuffer(&c);
   EXPECT(ctx, text != NULL);
-  EXPECT(ctx, hasInstrLine(text, "JMP_IF_FALSE", " 8 ; -> 0008"));
-  EXPECT(ctx, hasInstrLine(text, "JMP", " 10 ; -> 0010"));
+  EXPECT(ctx, hasInstrLine(text, "JMP_IF_FALSE", " 10 ; -> 0010"));  // T022：读站点 IC 化后目标 +2
+  EXPECT(ctx, hasInstrLine(text, "JMP", " 13 ; -> 0013"));
   free(text);
   chunkFree(&c);
 }

@@ -540,7 +540,8 @@ static void loadIdent(FuncState* fs, const AstNode* n) {
   }
   if (n->bindKind == AST_BIND_GLOBAL) {
     int32_t k = nameConst(fs, n->as.ident.name, n->as.ident.nameLen);
-    emitConstOp(fs, OP_LOAD_GLOBAL, k, n->line);
+    emitConstOp(fs, OP_LOAD_GLOBAL_IC, k, n->line);  // T022：全局名 IC 变体（21 §5）
+    emitByte(fs, chunkAddIcSlot(fs->chunk));
     return;
   }
   if (fs->comprDepth > 0 && n->bindUpvalDepth <= fs->comprDepth) {  // 推导式捕获：同帧消解

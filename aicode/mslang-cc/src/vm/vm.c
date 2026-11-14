@@ -598,8 +598,12 @@ void msVmRunFrames(MsVM* vm) {
 
 #ifdef MS_VM_STATS
 #define MS_STATS_INSTR(vm) ((vm)->stats.instrs++)
+#define MS_STATS_IC_HIT(vm) ((vm)->stats.icHit++)
+#define MS_STATS_IC_MISS(vm) ((vm)->stats.icMiss++)
 #else
 #define MS_STATS_INSTR(vm) ((void)0)
+#define MS_STATS_IC_HIT(vm) ((void)0)
+#define MS_STATS_IC_MISS(vm) ((void)0)
 #endif
 
 #define PRE_DISPATCH()                                          \
@@ -637,6 +641,7 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_LOAD_UPVAL);
   SET_HANDLER(OP_STORE_UPVAL);
   SET_HANDLER(OP_LOAD_GLOBAL);
+  SET_HANDLER(OP_LOAD_GLOBAL_IC);  // T022：全局名内联缓存（21 §5）
   SET_HANDLER(OP_STORE_GLOBAL);
   SET_HANDLER(OP_DEF_GLOBAL);
   SET_HANDLER(OP_BINARY_ADD);
@@ -811,6 +816,70 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_LOAD_GLOBAL) {
         READ_OPERAND(k);
         const ConstEntry* name = &consts[k];
+        MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
+        if (key == NULL) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
+        }
+        MsValue kv = msValueObj(&key->head);
+        MsValue v;
+        if (msObjMapGet(vm->globals, &kv, &v) == MS_MAP_OK) {
+          msVmPush(vm, v);
+          NEXT();
+        }
+        MsValue builtin = msValueNil();
+        if (msBuiltinLookup(vm, name->as.text.start, name->as.text.len, &builtin)) {
+          msVmPush(vm, builtin);
+          NEXT();
+        }
+        RUNTIME_ERROR("RuntimeError: undefined name '%.*s'", (int)name->as.text.len, name->as.text.start);
+      }
+
+      OPCODE(OP_LOAD_GLOBAL_IC) {  // <const name> <u8 icSlot>：全局名缓存（21 §5；键同一性 + 版本双重校验）
+        READ_OPERAND(k);
+        ms_u8 ics = code[ip++];
+        const ConstEntry* name = &consts[k];
+        MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
+        if (is != NULL && !is->mega) {
+          MsIcEntry* e = &is->e[0];  // GLOBAL 单态：站点名唯一（非 PIC；失败仅重填）
+          if (e->kind == MS_IC_GLOBAL && e->gver == vm->globals->version) {
+            const MsMapSlot* gslot = (const MsMapSlot*)e->gslot;
+            if (gslot->state == MS_MSS_ACTIVE && gslot->key.as.obj == e->key) {
+              MS_STATS_IC_HIT(vm);  // 命中：槽值现读（不缓存值）
+              if (!msVmPush(vm, gslot->value)) {
+                goto dispatchExit;  // StackOverflow 槽已置
+              }
+              NEXT();
+            }
+          }
+          MS_STATS_IC_MISS(vm);
+          MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
+          if (key == NULL) {
+            RUNTIME_ERROR("RuntimeError: out of memory");
+          }
+          MsValue kv = msValueObj(&key->head);
+          MsMapSlot* slot = NULL;
+          if (msObjMapGetSlot(vm->globals, &kv, &slot) == MS_MAP_OK) {
+            e->key = &key->head;  // 填充/重填：intern 名 + 槽指针 + 当前版本
+            e->kind = (ms_u8)MS_IC_GLOBAL;
+            e->idx = 0;
+            e->val = msValueNil();
+            e->gslot = slot;
+            e->gver = vm->globals->version;
+            if (!msVmPush(vm, slot->value)) {
+              goto dispatchExit;
+            }
+            NEXT();
+          }
+          MsValue builtin = msValueNil();  // 未命中：builtin 回查（不缓存；表查本已廉价）
+          if (msBuiltinLookup(vm, name->as.text.start, name->as.text.len, &builtin)) {
+            if (!msVmPush(vm, builtin)) {
+              goto dispatchExit;
+            }
+            NEXT();
+          }
+          RUNTIME_ERROR("RuntimeError: undefined name '%.*s'", (int)name->as.text.len, name->as.text.start);
+        }
+        // 哨兵/无块路径：与 OP_LOAD_GLOBAL 同源慢路径（逐字对齐，含 builtin 回查与措辞）
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
         if (key == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");

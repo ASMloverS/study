@@ -29,6 +29,7 @@ typedef struct MsObjMap {
   int32_t liveCount;  // active 数
   int32_t usedCount;  // active + tombstone（扩容依据）
   ms_i64 seqHead, seqTail;  // 插入序链端点（slot 下标；-1 空）
+  ms_u64 version;  // T022：再哈希/清空递增（LOAD_GLOBAL_IC 槽缓存失效判据）
 } MsObjMap;
 
 typedef enum MsMapOp {
@@ -48,6 +49,8 @@ MsHashStatus msValueHash(const MsValue* v, ms_u64* out);
 
 MsObjMap* msObjMapNew(MsVM* vm);
 MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue);  // outValue 可 NULL
+// T022：键命中返回 ACTIVE 槽指针（IC globals 缓存；槽可随后续 put/再哈希移动，调用方按 version 失效）
+MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSlot);
 MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value);
 MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld);  // outOld 可 NULL
 // T021：dunder.c vm-ful 面复用（探测自带；再哈希/扩容不涉 __eq__，导出防复制漂移）

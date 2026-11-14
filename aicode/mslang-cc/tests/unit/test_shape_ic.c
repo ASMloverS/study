@@ -382,6 +382,76 @@ TEST(icEntriesAreGcRoots) {  // 注册表条目持堆对象强制回收后仍存
   msVmFree(&vm);
 }
 
+// ---------- Task 4：LOAD_GLOBAL_IC——map 版本号、槽直查与编译器切换 ----------
+
+TEST(icGlobalHit) {  // 循环读全局：ic 命中计数增长 + STORE_GLOBAL 覆盖可见（值不缓存）
+  VmRun r = runSrcKeep(
+      "var g = 1\n"
+      "func rd() -> g\n"
+      "var acc = 0\n"
+      "for i in range(50) {\n"
+      "    acc = acc + rd()\n"
+      "}\n"
+      "g = 2\n"
+      "acc = acc + rd()\n"
+      "print(acc)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);  // slurp 内 fclose：以下手工释放（vmRunFree 会二次 slurp 同一 FILE*）
+  EXPECT_STREQ(ctx, "52\n", out);
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icHit >= 50);  // rd 内 LOAD_GLOBAL_IC 站点：50 轮 + 1 次
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGlobalRehashInvalidates) {  // 缓存后 globals 再哈希：版本失效 → 重填后值正确
+  char src[2048];
+  int pos = snprintf(src, sizeof(src), "var a0 = 100\nfunc rd() -> a0\nvar v1 = rd()\n");
+  for (int i = 0; i < 40; i++) {
+    pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "var g%d = %d\n", i, i);
+  }
+  snprintf(src + pos, sizeof(src) - (size_t)pos, "var v2 = rd()\nprint(v1 + v2)");
+  VmRun r = runSrcKeep(src);
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);  // 同上：slurp 后手工释放
+  EXPECT_STREQ(ctx, "200\n", out);
+  free(out);
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGlobalBuiltinFallback) {  // 内置名（print 等）不经 globals：语义不变、恒可取
+  VmRun r = runSrcKeep("var p = print\np(7)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);  // 同上：slurp 后手工释放
+  EXPECT_STREQ(ctx, "7\n", out);
+  free(out);
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icGlobalUndefinedErrUnchanged) {  // 未定义名错误措辞/行为与慢路径一致（负结果不缓存）
+  RunResult r = runSrc("func f() -> nosuch\nf()");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "RuntimeError: undefined name 'nosuch'", r.err);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -394,6 +464,10 @@ int main(void) {
   icRegistryBlockFor(&ctx);
   icProbeFillMega(&ctx);
   icEntriesAreGcRoots(&ctx);
+  icGlobalHit(&ctx);
+  icGlobalRehashInvalidates(&ctx);
+  icGlobalBuiltinFallback(&ctx);
+  icGlobalUndefinedErrUnchanged(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

@@ -5,22 +5,22 @@ consts 5
   2 string "print"
   3 int 1
   4 int 2
-code 25
+code 27
 0000 LOAD_CONST       0 ; <func add>
 0002 MAKE_FUNCTION    0
 0004 DEF_GLOBAL       1 ; "add"
 0006 STORE_GLOBAL     1 ; "add"
-0008 LOAD_GLOBAL      2 ; "print"
-0010 LOAD_GLOBAL      1 ; "add"
-0012 LOAD_CONST       3 ; 1
-0014 LOAD_CONST       4 ; 2
-0016 CALL             2
-0019 CALL             1
-0022 POP
-0023 LOAD_NIL
-0024 RETURN
+0008 LOAD_GLOBAL_IC   2 0 ; "print"
+0011 LOAD_GLOBAL_IC   1 1 ; "add"
+0014 LOAD_CONST       3 ; 1
+0016 LOAD_CONST       4 ; 2
+0018 CALL             2
+0021 CALL             1
+0024 POP
+0025 LOAD_NIL
+0026 RETURN
 upvalues 0
-icslots 0
+icslots 2
 lines 2
   0000 1
   0008 2

@@ -12,33 +12,33 @@ consts 12
   9 int 5
   10 int 6
   11 string "s"
-code 46
-0000 LOAD_GLOBAL      0 ; "a"
-0002 JMP_IF_FALSE     16 ; -> 0016
-0004 LOAD_GLOBAL      1 ; "b"
-0006 JMP_IF_FALSE     12 ; -> 0012
-0008 LOAD_CONST       2 ; 1
-0010 JMP              18 ; -> 0018
-0012 LOAD_CONST       3 ; 2
-0014 JMP              18 ; -> 0018
-0016 LOAD_CONST       4 ; 3
-0018 DEF_GLOBAL       5 ; "r"
-0020 STORE_GLOBAL     5 ; "r"
-0022 LOAD_GLOBAL      6 ; "c"
-0024 JMP_IF_FALSE     38 ; -> 0038
-0026 LOAD_GLOBAL      7 ; "d"
-0028 JMP_IF_FALSE     34 ; -> 0034
-0030 LOAD_CONST       8 ; 4
-0032 JMP              40 ; -> 0040
-0034 LOAD_CONST       9 ; 5
-0036 JMP              40 ; -> 0040
-0038 LOAD_CONST       10 ; 6
-0040 DEF_GLOBAL       11 ; "s"
-0042 STORE_GLOBAL     11 ; "s"
-0044 LOAD_NIL
-0045 RETURN
+code 50
+0000 LOAD_GLOBAL_IC   0 0 ; "a"
+0003 JMP_IF_FALSE     18 ; -> 0018
+0005 LOAD_GLOBAL_IC   1 1 ; "b"
+0008 JMP_IF_FALSE     14 ; -> 0014
+0010 LOAD_CONST       2 ; 1
+0012 JMP              20 ; -> 0020
+0014 LOAD_CONST       3 ; 2
+0016 JMP              20 ; -> 0020
+0018 LOAD_CONST       4 ; 3
+0020 DEF_GLOBAL       5 ; "r"
+0022 STORE_GLOBAL     5 ; "r"
+0024 LOAD_GLOBAL_IC   6 2 ; "c"
+0027 JMP_IF_FALSE     42 ; -> 0042
+0029 LOAD_GLOBAL_IC   7 3 ; "d"
+0032 JMP_IF_FALSE     38 ; -> 0038
+0034 LOAD_CONST       8 ; 4
+0036 JMP              44 ; -> 0044
+0038 LOAD_CONST       9 ; 5
+0040 JMP              44 ; -> 0044
+0042 LOAD_CONST       10 ; 6
+0044 DEF_GLOBAL       11 ; "s"
+0046 STORE_GLOBAL     11 ; "s"
+0048 LOAD_NIL
+0049 RETURN
 upvalues 0
-icslots 0
+icslots 4
 lines 2
   0000 1
-  0022 2
+  0024 2
