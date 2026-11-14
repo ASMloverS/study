@@ -657,7 +657,7 @@ static void compileComprBody(FuncState* fs, const AstNode* n, int32_t acc, int32
     const char* mname = n->as.compr.compKind == AST_COMP_SET ? "add" : "append";
     int32_t k = nameConst(fs, mname, (int32_t)strlen(mname));
     emitConstOp(fs, OP_CALL_METHOD, k, n->line);
-    emitByte(fs, 0);  // icSlot（T022 内联缓存）
+    emitByte(fs, chunkAddIcSlot(fs->chunk));  // T022：IC 槽（接收者非实例/类时 VM 自然跳过）
     emitByte(fs, 1);  // argc = 1（接收者之外仅元素）
     emitByte(fs, 0);  // flags：无展开（T018）
     emitOp(fs, OP_POP, n->line);  // append/add 返回 nil 弹净
@@ -968,7 +968,7 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
         }
         int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
         emitConstOp(fs, OP_CALL_METHOD, k, n->line);
-        emitByte(fs, 0);  // icSlot（T022 内联缓存）
+        emitByte(fs, chunkAddIcSlot(fs->chunk));  // T022：IC 槽（接收者非实例/类时 VM 自然跳过）
         emitByte(fs, (ms_u8)n->as.call.count);
         emitByte(fs, (ms_u8)(spreadLast ? 1 : 0));  // flags：末位展开位
         break;

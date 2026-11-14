@@ -1813,7 +1813,7 @@ void msVmRunFrames(MsVM* vm) {
 
       OPCODE(OP_CALL_METHOD) {  // <const name> <u8 ic> <u8 argc> <u8 flags>：零分配直调（args[0]=接收者）
         READ_OPERAND(k);
-        (void)code[ip++];  // icSlot（T022）
+        ms_u8 ics = code[ip++];  // T022：IC 槽（哨兵/无块 → is=NULL 恒慢路径）
         int32_t argc = code[ip++];
         ms_u8 callFlags = code[ip++];
         if ((callFlags & 1) != 0) {  // 先展平：接收者之上的实参区改变，args 指针须重算
@@ -1831,13 +1831,38 @@ void msVmRunFrames(MsVM* vm) {
             iklen = (int)inst->klass->name->byteLen;
             ikname = inst->klass->name->bytes;
           }
-          MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
-          if (name == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+          MsValue mval = msValueNil();  // W4 流分析：命中/慢路径合流下须定初值
+          bool isMethod = false;
+          bool have = false;
+          MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
+          if (is != NULL && !is->mega) {  // T022：Shape 键 PIC（shape 同一 ⇒ 布局同构）
+            const MsIcEntry* ie = msIcProbe(vm, is, (MsObj*)inst->shape);
+            if (ie != NULL) {
+              mval = ie->kind == MS_IC_FIELD ? msShapeSlotRead(inst, ie->idx) : ie->val;
+              isMethod = ie->kind == MS_IC_METHOD;
+              have = true;
+            }
           }
-          MsValue mval;
-          bool isMethod;
-          if (msInstanceFindAttr(inst, name, &mval, &isMethod)) {
+          if (!have) {
+            MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
+            if (name == NULL) {
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            if (msInstanceFindAttr(inst, name, &mval, &isMethod)) {
+              have = true;
+              if (is != NULL && !is->mega) {  // T022：解析结果填充（静态永不缓存，Errata 2026-11-15）
+                if (isMethod && msIsCallableObj(&mval)) {
+                  msIcFill(vm, is, (MsObj*)inst->shape, MS_IC_METHOD, 0, mval);
+                } else {
+                  int32_t slot;
+                  if (msShapeSlotOf(inst, name, &slot)) {
+                    msIcFill(vm, is, (MsObj*)inst->shape, MS_IC_FIELD, (uint16_t)slot, msValueNil());
+                  }
+                }
+              }
+            }
+          }
+          if (have) {
             if (isMethod && msIsCallableObj(&mval)) {
               // 脚本方法：栈形 [recv, a1..an] → [fn, recv, a1..an]（recv 作帧 slot 0 = this）
               if (!msVmPush(vm, msValueNil())) {  // 上移占位（扩容安全；溢出槽已置）
@@ -1922,13 +1947,31 @@ void msVmRunFrames(MsVM* vm) {
             klen = (int)klass->name->byteLen;
             kname = klass->name->bytes;
           }
-          MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
-          if (name == NULL) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+          MsValue mval = msValueNil();  // W4 流分析：命中/慢路径合流下须定初值
+          bool isMethod = false;  // 均按 06 §3 形态调用：static 无 this、普通方法显式传接收者
+          bool have = false;
+          MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
+          if (is != NULL && !is->mega) {  // T022：Class 键 PIC（命中仅方法值：按 06 §3 显式形态直调）
+            const MsIcEntry* ie = msIcProbe(vm, is, args[0].as.obj);
+            if (ie != NULL) {
+              mval = ie->val;
+              isMethod = false;
+              have = true;
+            }
           }
-          MsValue mval;
-          bool isMethod;  // 均按 06 §3 形态调用：static 无 this、普通方法显式传接收者
-          if (msClassFindAttr(klass, name, &mval, &isMethod)) {
+          if (!have) {
+            MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
+            if (name == NULL) {
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            if (msClassFindAttr(klass, name, &mval, &isMethod)) {
+              have = true;
+              if (is != NULL && !is->mega && isMethod) {  // T022 Errata：仅方法入缓存（statics 可变）
+                msIcFill(vm, is, args[0].as.obj, MS_IC_VALUE, 0, mval);
+              }
+            }
+          }
+          if (have) {
             if (msIsCallableObj(&mval)) {  // 脚本函数值：recv 槽 ← fn，实参原位（无 this 注入）
               vm->stack[vm->stackTop - argc - 1] = mval;
               frame->ip = ip;
@@ -2136,7 +2179,7 @@ void msVmRunFrames(MsVM* vm) {
                 vm->stack[vm->stackTop - 1] = msShapeSlotRead(inst, ie->idx);
                 NEXT();
               }
-              if (ie->kind == MS_IC_METHOD) {  // 方法物化 bound（ie->val 随注册表 root）
+              if (ie->kind == MS_IC_METHOD) {  // 方法物化 bound（ie->val 随注册表 root）；与慢路径物化改动须两侧同步
                 msVmPush(vm, ie->val);
                 if (vm->hasError) {  // push 溢出：后续 -2 槽操作会越界，须立即 unwind
                   goto dispatchExit;
@@ -2161,7 +2204,7 @@ void msVmRunFrames(MsVM* vm) {
           bool isMethod;
           int32_t slot;  // T022：FIELD 填充用槽位（msShapeSlotOf）
           if (msInstanceFindAttr(inst, name, &attr, &isMethod)) {  // 字段 → MRO methods → MRO statics
-            if (isMethod && msIsCallableObj(&attr)) {  // 方法物化 bound（06 §3：绑定原实例）
+            if (isMethod && msIsCallableObj(&attr)) {  // 方法物化 bound（06 §3：绑定原实例）；与 IC 命中物化改动须两侧同步
               msVmPush(vm, attr);  // 方法值先落栈 root（接收者槽未动）
               if (vm->hasError) {  // push 溢出：后续 -2 槽操作会越界，须立即 unwind
                 goto dispatchExit;

@@ -604,6 +604,164 @@ TEST(icGetAttrStaticFresh) {  // 可变静态（类键/实例 MRO 键）不缓�
   chunkFree(&r.c);
 }
 
+TEST(icGetAttrClassMethodHit) {  // 类接收者方法读：Class 键命中（Task 5 遗留覆盖缺口）
+  VmRun r = runSrcKeep(
+      "class C {\n"
+      "    func m(a) -> this.v + a\n"
+      "    var v\n"
+      "    func __init__() {\n"
+      "        this.v = 100\n"
+      "    }\n"
+      "}\n"
+      "var c = C()\n"
+      "func run(cls, o) {\n"  // 参数隔离：全局装载命中不入账
+      "    var acc = 0\n"
+      "    for i in range(10) {\n"
+      "        var bm = cls.m\n"  // GET_ATTR 类接收者（06 §3 显式 this 形态）
+      "        acc = acc + bm(o, i)\n"
+      "    }\n"
+      "    return acc\n"
+      "}\n"
+      "print(run(C, c))");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "1045\n", out);  // 10 × (100 + Σi=0..9) = 10×100 + 45
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icHit >= 9);  // cls.m 站点：10 轮 9 命中
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icCallMethodHit) {  // 同型循环方法直调：命中增长 + 输出正确（this 注入语义不变）
+  VmRun r = runSrcKeep(
+      "class C {\n"
+      "    var v\n"
+      "    func __init__(a) {\n"
+      "        this.v = a\n"
+      "    }\n"
+      "    func add(n) -> this.v + n\n"
+      "}\n"
+      "func run(c) -> c.add(1)\n"
+      "var c = C(10)\n"
+      "var acc = 0\n"
+      "for i in range(30) {\n"
+      "    acc = acc + run(c)\n"
+      "}\n"
+      "print(acc)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "330\n", out);
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icHit >= 130);  // c.add 站点 +29（共 5 热站点 ×29=145；背景装载 116 < 130 → IC 失效即红）
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(icCallMethodFieldCallableSwap) {  // 字段持函数 → IC 命中直调；字段换非可调用 → 同措辞 TypeError
+  RunResult r = runSrc(
+      "class C {\n"
+      "    var f\n"
+      "    func __init__(g) {\n"
+      "        this.f = g\n"
+      "    }\n"
+      "}\n"
+      "func twice(n) -> n * 2\n"
+      "var c = C(twice)\n"
+      "print(c.f(21))\n"
+      "c.f = 3\n"
+      "print(c.f(1))\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "42\n", r.out);
+  EXPECT(ctx, strstr(r.err, "TypeError") != NULL);
+  free(r.out);
+}
+
+TEST(icCallMethodEquivalence) {  // CALL_METHOD vs GET_ATTR+CALL 同源对照（任务表 6 行）
+  const char* a =  // CALL_METHOD 形态（obj.m(args)）
+      "class C {\n"
+      "    var v\n"
+      "    func __init__(a) {\n"
+      "        this.v = a\n"
+      "    }\n"
+      "    func scale(n) -> this.v * n\n"
+      "}\n"
+      "var c = C(6)\n"
+      "var acc = 0\n"
+      "for i in range(10) {\n"
+      "    acc = acc + c.scale(i)\n"
+      "}\n"
+      "print(acc)\n";
+  const char* b =  // GET_ATTR+CALL 形态（先取绑定再调用——this 经 bound 保持）
+      "class C {\n"
+      "    var v\n"
+      "    func __init__(a) {\n"
+      "        this.v = a\n"
+      "    }\n"
+      "    func scale(n) -> this.v * n\n"
+      "}\n"
+      "var c = C(6)\n"
+      "var acc = 0\n"
+      "for i in range(10) {\n"
+      "    var m = c.scale\n"
+      "    acc = acc + m(i)\n"
+      "}\n"
+      "print(acc)\n";
+  RunResult ra = runSrc(a);
+  RunResult rb = runSrc(b);
+  EXPECT(ctx, ra.compileOk && !ra.hasError);
+  EXPECT(ctx, rb.compileOk && !rb.hasError);
+  EXPECT_STREQ(ctx, ra.out, rb.out);
+  EXPECT_STREQ(ctx, "270\n", ra.out);
+  free(ra.out);
+  free(rb.out);
+}
+
+TEST(icPicMegamorphic) {  // 单站点 5 形态轮询：第 5 形态后 megamorphic（DoD）
+  char src[1024];
+  int pos = 0;
+  for (int i = 0; i < 5; i++) {
+    pos += snprintf(src + pos, sizeof(src) - (size_t)pos,
+                    "class K%d {\n    var v\n    func __init__(a) {\n        this.v = a\n    }\n"
+                    "    func get() -> this.v + %d\n}\n",
+                    i, i);
+  }
+  pos += snprintf(src + pos, sizeof(src) - (size_t)pos,
+                  "var xs = [K0(0), K1(0), K2(0), K3(0), K4(0)]\n"
+                  "func call(o) -> o.get()\n"
+                  "var acc = 0\n"
+                  "for i in range(25) {\n"
+                  "    acc = acc + call(xs[i %% 5])\n"
+                  "}\n"
+                  "print(acc)\n");
+  VmRun r = runSrcKeep(src);
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "50\n", out);  // 25 轮 × (0+1+2+3+4)/5 = 50
+  free(out);
+#ifdef MS_VM_STATS
+  EXPECT(ctx, r.vm.stats.icMega >= 1);  // o.get() 单站点：第 5 形态 → mega
+#endif
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -625,6 +783,11 @@ int main(void) {
   icGetAttrMethodAndStatic(&ctx);
   icGetAttrErrNotCached(&ctx);
   icGetAttrStaticFresh(&ctx);
+  icGetAttrClassMethodHit(&ctx);
+  icCallMethodHit(&ctx);
+  icCallMethodFieldCallableSwap(&ctx);
+  icCallMethodEquivalence(&ctx);
+  icPicMegamorphic(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;
