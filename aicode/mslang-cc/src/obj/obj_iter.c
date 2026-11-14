@@ -13,13 +13,14 @@
 #include "obj/obj_set.h"
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
+#include "obj/slab.h"
 #include "vm/call.h"
 #include "vm/dunder.h"
 #include "vm/generator.h"
 
 // 统一零态分配：MsValue 字段先置 nil（markFn 纪律，同 msObjBoundNew）
 static MsObjIter* iterAlloc(MsVM* vm, ms_u8 kind) {
-  MsObjIter* it = (MsObjIter*)msObjAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjIter));
+  MsObjIter* it = (MsObjIter*)msSlabAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjIter));  // T022 slab 池
   if (it == NULL) {
     return NULL;
   }

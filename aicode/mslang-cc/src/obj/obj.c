@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "gc/gc.h"
+#include "obj/slab.h"
 
 MsObj* msObjAlloc(MsVM* vm, MsObjType type, size_t size) {
   msVmAllocGuard(vm);
@@ -34,7 +35,7 @@ MsObjNative* msObjNativeNew(MsVM* vm, MsNativeFn fn, const char* name, int32_t n
 }
 
 MsObjBoundMethod* msObjBoundNew(MsVM* vm, MsValue receiver, MsValue method) {
-  MsObjBoundMethod* b = (MsObjBoundMethod*)msObjAlloc(vm, MS_OBJ_BOUND_METHOD, sizeof(MsObjBoundMethod));
+  MsObjBoundMethod* b = (MsObjBoundMethod*)msSlabAlloc(vm, MS_OBJ_BOUND_METHOD, sizeof(MsObjBoundMethod));  // T022 slab 池
   if (b == NULL) {
     return NULL;
   }

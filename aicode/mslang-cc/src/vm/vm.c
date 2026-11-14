@@ -132,6 +132,14 @@ void msVmFree(MsVM* vm) {
     fprintf(stderr, "ic: hits=%llu misses=%llu mega=%llu\n",
             (unsigned long long)vm->stats.icHit, (unsigned long long)vm->stats.icMiss,
             (unsigned long long)vm->stats.icMega);
+    if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
+      static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter"};
+      for (int p = 0; p < MS_SLAB_COUNT; p++) {
+        fprintf(stderr, "slab: %s hit=%llu malloc=%llu recycle=%llu\n", kSlabNames[p],
+                (unsigned long long)vm->heap->slabHit[p], (unsigned long long)vm->heap->slabMalloc[p],
+                (unsigned long long)vm->heap->slabRecycle[p]);
+      }
+    }
   }
 #endif
   msIcRegistryFree(vm);  // T022：IC 块与注册表（先于堆释放：不再有标记面）

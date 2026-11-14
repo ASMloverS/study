@@ -9,6 +9,7 @@
 
 #include "gc/gc.h"
 #include "obj/obj_string.h"
+#include "obj/slab.h"
 
 MsObjList* msObjListNew(MsVM* vm) {
   MsObjList* list = (MsObjList*)msObjAlloc(vm, MS_OBJ_LIST, sizeof(MsObjList));
@@ -298,7 +299,7 @@ MsListSortResult msObjListSort(MsObjList* list) {
 // ---- list 迭代器（22 §4：游标 + 结构版本快照） ----
 
 MsObjListIter* msObjListIterNew(MsVM* vm, MsObjList* list) {
-  MsObjListIter* it = (MsObjListIter*)msObjAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjListIter));
+  MsObjListIter* it = (MsObjListIter*)msSlabAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjListIter));  // T022 slab 池
   if (it == NULL) {
     return NULL;
   }

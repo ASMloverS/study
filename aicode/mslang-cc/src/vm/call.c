@@ -7,6 +7,7 @@
 
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
+#include "obj/slab.h"
 #include "vm/generator.h"
 #include "vm/ic.h"
 
@@ -107,7 +108,7 @@ MsObjUpvalue* msVmCaptureUpvalue(MsVM* vm, MsValue* slot) {  // 开放链按地�
   if (u != NULL && u->location == slot) {
     return u;  // 已有开放捕获复用
   }
-  MsObjUpvalue* n = (MsObjUpvalue*)msObjAlloc(vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  MsObjUpvalue* n = (MsObjUpvalue*)msSlabAlloc(vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));  // T022 slab 池
   if (n == NULL) {
     return NULL;
   }

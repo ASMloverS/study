@@ -9,6 +9,17 @@
 #include "obj/obj.h"
 #include "vm/vm.h"
 
+// T022 slab 池（22 §9）：固定尺寸池类 free-list；空闲块首字复用作 next
+// 池对象存活期入全堆链表（分配/回收双向记账）；仅 sweep 白对象入池
+typedef enum {
+  MS_SLAB_UPVALUE,    // sizeof(MsObjUpvalue)
+  MS_SLAB_BOUND,      // sizeof(MsObjBoundMethod)
+  MS_SLAB_ITER,       // sizeof(MsObjIter)
+  MS_SLAB_STR_ITER,   // sizeof(MsObjStrIter)
+  MS_SLAB_LIST_ITER,  // sizeof(MsObjListIter)
+  MS_SLAB_COUNT,
+} MsSlabPool;
+
 typedef struct GcHeap {
   MsObj* objects;    // 全堆链表头（头插）
   size_t bytes;      // 在堆字节数（分配量 - 回收量）
@@ -17,6 +28,10 @@ typedef struct GcHeap {
   MsObj** gray;      // 标记 worklist（容量跨次复用；23-gc §4 灰队列方向）
   int32_t grayCount, grayCap;
   bool collecting;   // gcCollectAll 进行中：嵌套重入守卫
+  void* slabFree[MS_SLAB_COUNT];  // 池头（块首字 = next 指针）
+  ms_u64 slabHit[MS_SLAB_COUNT];      // 池弹出复用
+  ms_u64 slabMalloc[MS_SLAB_COUNT];   // 池空新块
+  ms_u64 slabRecycle[MS_SLAB_COUNT];  // sweep 入池
 } GcHeap;
 
 typedef void (*MarkChildrenFn)(MsVM* vm, MsObj* obj);

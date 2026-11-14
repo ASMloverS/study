@@ -762,6 +762,81 @@ TEST(icPicMegamorphic) {  // 单站点 5 形态轮询：第 5 形态后 megamorp
   chunkFree(&r.c);
 }
 
+// ---------- Task 7：slab 对象池——bound 物化/回收 + upvalue/迭代器计数 ----------
+
+TEST(slabPoolBoundRecycled) {  // 低堆压下 bound 物化/回收：池命中与回收计数增长（22 §9）
+  char src[512];
+  snprintf(src, sizeof(src),
+           "class C {\n"
+           "    func m() -> 1\n"
+           "}\n"
+           "var c = C()\n"
+           "var acc = 0\n"
+           "var i = 0\n"
+           "while i < 300 {\n"
+           "    var b = c.m\n"  // GET_ATTR 物化 bound（短命；跨轮回收）
+           "    acc = acc + b()\n"
+           "    i = i + 1\n"
+           "}\n"
+           "print(acc)");
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=8192");
+#else
+  setenv("MS_GC_HEAP_MAX", "8192", 1);
+#endif
+  VmRun r = runSrcKeep(src);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=");
+#else
+  unsetenv("MS_GC_HEAP_MAX");
+#endif
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "300\n", out);
+  free(out);
+  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_BOUND] > 0);   // 首批新块
+  EXPECT(ctx, r.vm.heap->slabRecycle[MS_SLAB_BOUND] > 0);  // 回收入池
+  EXPECT(ctx, r.vm.heap->slabHit[MS_SLAB_BOUND] > 0);      // 复用命中
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
+TEST(slabPoolUpvalueAndIter) {  // 闭包捕获 + 循环迭代器：对应池计数非零
+  VmRun r = runSrcKeep(
+      "func run() {\n"  // j 须为帧局部（模块层 var 是全局，无 upvalue 捕获）
+      "    var total = 0\n"
+      "    var i = 0\n"
+      "    while i < 100 {\n"
+      "        var j = i\n"
+      "        var f = func() -> j\n"  // 每轮闭包捕获（upvalue 短命）
+      "        total = total + f()\n"
+      "        i = i + 1\n"
+      "    }\n"
+      "    return total\n"
+      "}\n"
+      "var t = run()\n"
+      "for k in range(50) {\n"
+      "    t = t + k\n"
+      "}\n"
+      "print(t)");
+  EXPECT(ctx, r.ok);
+  if (!r.ok) {
+    return;
+  }
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "6175\n", out);  // Σ0..99 = 4950 + Σ0..49 = 1225
+  free(out);
+  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_UPVALUE] > 0);
+  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_ITER] > 0);
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -788,6 +863,8 @@ int main(void) {
   icCallMethodFieldCallableSwap(&ctx);
   icCallMethodEquivalence(&ctx);
   icPicMegamorphic(&ctx);
+  slabPoolBoundRecycled(&ctx);
+  slabPoolUpvalueAndIter(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

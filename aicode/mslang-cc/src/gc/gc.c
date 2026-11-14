@@ -5,10 +5,12 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "common/common.h"
 #include "obj/obj_func.h"
 #include "obj/obj_map.h"
+#include "obj/slab.h"
 #include "vm/ic.h"
 
 #define MS_GC_HEAP_MAX_DEFAULT (8u * 1024u * 1024u)  // 任务书 T012 §2：默认 8MB
@@ -43,6 +45,12 @@ void gcHeapInit(GcHeap* heap) {
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // T022：slab 池头/计数清零（22 §9）
+    heap->slabFree[p] = NULL;
+    heap->slabHit[p] = 0;
+    heap->slabMalloc[p] = 0;
+    heap->slabRecycle[p] = 0;
+  }
 }
 
 void gcHeapFree(GcHeap* heap) {
@@ -57,6 +65,16 @@ void gcHeapFree(GcHeap* heap) {
     obj = next;
   }
   free(heap->gray);
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // T022：池内空闲块一并释放（块仅居池/堆链之一，无双重释放）
+    void* blk = heap->slabFree[p];
+    while (blk != NULL) {
+      void* next;
+      memcpy(&next, blk, sizeof(next));
+      free(blk);
+      blk = next;
+    }
+    heap->slabFree[p] = NULL;
+  }
   heap->objects = NULL;
   heap->bytes = 0;
   heap->count = 0;
@@ -130,7 +148,9 @@ void gcCollectAll(MsVM* vm) {
     if (freeFn != NULL) {
       freeFn(obj);  // 白对象释放前先释放对象内独立数据（如 list items）
     }
-    free(obj);
+    if (!msSlabRecycle(heap, obj)) {  // T022：池类入池（22 §9；池类均无 freeFn）
+      free(obj);
+    }
   }
   heap->collecting = false;
 }

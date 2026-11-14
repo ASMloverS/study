@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "obj/slab.h"
+
 // runeIndex 保留区起始的 4 字节对齐填充（obj_string.h bytes[] 注释）；
 // newString 分配与 msObjStringRuneIndex 惰性构建两处必须一致，抽公共函数防漂移
 static size_t runeIndexPad(ms_u32 byteLen) {
@@ -282,7 +284,7 @@ MsObjString* msObjStringSlice(MsVM* vm, MsObjString* s, bool hasA, ms_i64 a, boo
 // ---- string 迭代器（Task 12，D8：MS_OBJ_ITERATOR tag，T017 泛化壳） ----
 
 MsObjStrIter* msObjStrIterNew(MsVM* vm, MsObjString* s, bool byteMode) {
-  MsObjStrIter* it = (MsObjStrIter*)msObjAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjStrIter));
+  MsObjStrIter* it = (MsObjStrIter*)msSlabAlloc(vm, MS_OBJ_ITERATOR, sizeof(MsObjStrIter));  // T022 slab 池
   if (it == NULL) {
     return NULL;
   }

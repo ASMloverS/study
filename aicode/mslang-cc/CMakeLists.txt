@@ -104,6 +104,8 @@ target_sources(ms_obj PRIVATE src/obj/obj_func.c)
 target_sources(ms_obj PRIVATE src/obj/obj_coroutine.c)
 # T020：类对象族 + 实例字段表（Shape 基础版）
 target_sources(ms_obj PRIVATE src/obj/obj_class.c src/obj/shape.c)
+# T022：slab 对象池（free-list；gc sweep 回收）
+target_sources(ms_obj PRIVATE src/obj/slab.c)
 # T013：string 实例方法表（Task 8；charLen/compareTo 首批，机制 D5 供容器复用）
 target_sources(ms_vm PRIVATE src/vm/str_methods.c)
 # T018：帧切换调用装配 + upvalue 开放链（Task 2）
