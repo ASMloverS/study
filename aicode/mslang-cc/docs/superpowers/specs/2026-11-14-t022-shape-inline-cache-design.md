@@ -91,6 +91,11 @@ typedef struct MsIcSlot { MsIcEntry e[4]; ms_u8 used, next; bool mega; } MsIcSlo
 | globals 唯一移动源 = 再哈希 | 无删除；put 覆盖原位换值不移动；版本号 + 槽键同一性双重校验兜底 |
 | klass==NULL C 直构实例跳过 IC | 无类归属 ⇒ 无键；走慢路径 |
 
+### Errata（2026-11-15，Task 1 评审确认）
+
+- §2.1"基类字段形状被子类实例复用（共享 S_B2 再延伸）"不准确：实现为**每类独立空种子**，子类实例沿自身转移链重建基类字段前缀（同构不同链）。对 IC 键控反而更干净（Shape 同一 ⇒ 类同一 严格成立）；代价是每子类重复 O(前缀长度) 个 Shape 节点。
+- 内存注记：每 Shape 全量拷贝父 fields map（O(1) 槽位查找的规格取舍），转移链整体保留 O(N²) 表项；常规类规模无虞，病态宽类（N=1000 字段）约 50 万表项随类存活——后续任务如遇宽类场景可考虑懒惰前缀共享（v1 不做）。
+
 ## 4. 测试策略
 
 - C 单测 tests/unit/test_shape_ic.c：任务表 6 行全覆盖（Shape 共享/分叉、12 字段溢出、IC 命中计数、5 形态 megamorphic、CALL_METHOD vs GET_ATTR+CALL 语义等价）+ globals 再哈希失效 + slab 计数 + 转移后旧 IC 槽不命中错误槽位。
