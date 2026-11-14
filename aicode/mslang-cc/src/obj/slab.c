@@ -20,6 +20,7 @@ static const struct {
     {MS_OBJ_ITERATOR, sizeof(MsObjStrIter), MS_SLAB_STR_ITER},
     {MS_OBJ_ITERATOR, sizeof(MsObjListIter), MS_SLAB_LIST_ITER},
 };
+// x64 下 StrIter/ListIter 同尺寸（48B）合流至首匹配池：LIST_ITER 计数恒零属预期（按尺寸池化自适应）
 
 static bool slabPoolOf(MsObjType type, size_t size, MsSlabPool* out) {
   for (size_t i = 0; i < sizeof(kSlabRegistry) / sizeof(kSlabRegistry[0]); i++) {
@@ -58,7 +59,11 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   return obj;
 }
 
+// T027 预埋：weakref 清理须在本函数覆写对象头之前完成（sweep 内顺序依赖）
 bool msSlabRecycle(GcHeap* heap, MsObj* obj) {
+  if (heap->slabOff) {
+    return false;  // 调试开关：不入池，走真 free（ASan 可见）
+  }
   MsSlabPool pool;
   if (!slabPoolOf((MsObjType)obj->type, obj->size, &pool)) {
     return false;

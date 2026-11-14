@@ -837,6 +837,49 @@ TEST(slabPoolUpvalueAndIter) {  // 闭包捕获 + 循环迭代器：对应池计
   chunkFree(&r.c);
 }
 
+TEST(slabOffRestoresFree) {  // MS_SLAB_OFF：低堆压下回收计数为零 + 行为不变（ASan 语义恢复开关）
+  char src[512];
+  snprintf(src, sizeof(src),
+           "class C {\n"
+           "    func m() -> 1\n"
+           "}\n"
+           "var c = C()\n"
+           "var acc = 0\n"
+           "var i = 0\n"
+           "while i < 300 {\n"
+           "    var b = c.m\n"
+           "    acc = acc + b()\n"
+           "    i = i + 1\n"
+           "}\n"
+           "print(acc)");
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=8192");
+  _putenv("MS_SLAB_OFF=1");
+#else
+  setenv("MS_GC_HEAP_MAX", "8192", 1);
+  setenv("MS_SLAB_OFF", "1", 1);
+#endif
+  VmRun r = runSrcKeep(src);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_HEAP_MAX=");
+  _putenv("MS_SLAB_OFF=");
+#else
+  unsetenv("MS_GC_HEAP_MAX");
+  unsetenv("MS_SLAB_OFF");
+#endif
+  EXPECT(ctx, r.ok);
+  if (!r.ok) return;
+  EXPECT(ctx, !r.vm.hasError);
+  char* out = slurpTmp(r.vm.out);
+  EXPECT_STREQ(ctx, "300\n", out);
+  free(out);
+  EXPECT(ctx, r.vm.heap->slabRecycle[MS_SLAB_BOUND] == 0);  // 不入池
+  EXPECT(ctx, r.vm.heap->slabHit[MS_SLAB_BOUND] == 0);      // 无复用
+  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_BOUND] > 0);    // 全真分配
+  msVmFree(&r.vm);
+  chunkFree(&r.c);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   shapeShareSameOrder(&ctx);
@@ -865,6 +908,7 @@ int main(void) {
   icPicMegamorphic(&ctx);
   slabPoolBoundRecycled(&ctx);
   slabPoolUpvalueAndIter(&ctx);
+  slabOffRestoresFree(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "shape_ic: %d failure(s)\n", ctx.failures);
     return 1;

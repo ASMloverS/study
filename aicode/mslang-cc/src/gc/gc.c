@@ -42,6 +42,8 @@ void gcHeapInit(GcHeap* heap) {
       heap->threshold = (size_t)v;
     }
   }
+  const char* slabEnv = getenv("MS_SLAB_OFF");  // T022 调试开关：非空置位（缺省 false）
+  heap->slabOff = slabEnv != NULL && slabEnv[0] != '\0';
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;

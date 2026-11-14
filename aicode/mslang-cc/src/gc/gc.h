@@ -29,9 +29,11 @@ typedef struct GcHeap {
   int32_t grayCount, grayCap;
   bool collecting;   // gcCollectAll 进行中：嵌套重入守卫
   void* slabFree[MS_SLAB_COUNT];  // 池头（块首字 = next 指针）
+  // 口径注记：slab 三计数无条件累加（非 MS_VM_STATS 门控）——池操作本已廉价，门控徒增分支
   ms_u64 slabHit[MS_SLAB_COUNT];      // 池弹出复用
   ms_u64 slabMalloc[MS_SLAB_COUNT];   // 池空新块
   ms_u64 slabRecycle[MS_SLAB_COUNT];  // sweep 入池
+  bool slabOff;  // T022 调试开关：env MS_SLAB_OFF 非空置位——sweep 不入池（真 free 语义，ASan 跑批用）
 } GcHeap;
 
 typedef void (*MarkChildrenFn)(MsVM* vm, MsObj* obj);
