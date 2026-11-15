@@ -1,6 +1,6 @@
 // VM 核心（T011，21 §6 / 20 §7）：dispatch 双路径 + 基础指令执行
 // dispatch 采用 computed goto（GCC/Clang）/ switch（MSVC）双展开、单一指令处理体；
-// 运行时错误置错误槽后经 dispatchExit 统一 unwind（28 §6 goto 例外：主循环 unwind）
+// 运行时错误经 RUNTIME_ERROR 收口为真实异常（T023：raise + unwind-resume；uncaught 落 dispatchExit）
 #include "vm/vm.h"
 
 #include <math.h>
@@ -587,6 +587,14 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
   msVmRunFrames(vm);
 }
 
+// T023：raise + unwind 单点封装（RUNTIME_ERROR 宏体共用）：true = 已 resume（outIp/outStackTop 有效）
+static bool msVmRaiseUnwind(MsVM* vm, int32_t entry, int32_t errLine, int32_t* outIp, int32_t* outStackTop) {
+  msVmRaiseFromSlot(vm, errLine);
+  bool resumed = false;
+  msVmUnwind(vm, entry, &resumed, outIp, outStackTop);
+  return resumed;
+}
+
 // 可重入 dispatch 核心（T018，21 §6）：执行至当前入口帧 RETURN 弹出；OP_CALL 帧切换经 msVmSetupCall
 void msVmRunFrames(MsVM* vm) {
   const int32_t entry = vm->frameCount;  // 入口帧序：弹出即收口（嵌套执行 msVmCallValue 归 Task 5）
@@ -598,13 +606,43 @@ void msVmRunFrames(MsVM* vm) {
   int32_t extAcc = 0;    // EXTENDED_ARG 累积（21 §1）
   int32_t instrOff = 0;  // 当前指令起始偏移（trace / 行号）
   ms_u8 op = OP_NOP;
+  bool unwResumed_ = false;          // T023：unwind-resume 共享结果（宏展开面——函数级声明控栈帧体积）
+  int32_t unwIp_ = 0, unwTop_ = 0;   // T023：resume 点回带（同上）
 
-#define RUNTIME_ERROR(...)                                 \
-  do {                                                     \
-    snprintf(vm->errMsg, sizeof(vm->errMsg), __VA_ARGS__); \
-    vm->errLine = chunkLineAt(chunk, instrOff);            \
-    vm->hasError = true;                                   \
-    goto dispatchExit;                                     \
+// T023：错误槽已置位时的统一 unwind-resume（raise 后调用）：捕获命中 → 刷新帧缓存续跑；
+// 否则直落 dispatchExit 收口（resume 时 stackTop = catch 基线 + 异常值，窗口内脏值已弃）。
+// resume 点经函数级共享变量回带（逐点展开局部量会按调用点数撑大 msVmRunFrames 栈帧——
+// 1MB 默认栈 × 32 层 C 重入的预算约束，见 MS_VM_MAX_CALL_DEPTH 注）
+#define UNWIND_OR_EXIT()                                          \
+  do {                                                            \
+    unwResumed_ = false;                                          \
+    msVmUnwind(vm, entry, &unwResumed_, &unwIp_, &unwTop_);       \
+    if (!unwResumed_) {                                           \
+      goto dispatchExit;                                          \
+    }                                                             \
+    vm->stackTop = unwTop_;                                       \
+    frame = &vm->frames[vm->frameCount - 1];                      \
+    chunk = frame->chunk;                                         \
+    code = chunk->code;                                           \
+    consts = chunk->consts;                                       \
+    ip = unwIp_;                                                  \
+  } while (0)
+
+// T023：dispatch 层错误点唯一收口——errMsg 置文 + 真实异常实例化（前缀分类）+ unwind-resume。
+// 注意：宏尾 NEXT() 使控制流永不落穿——switch 形态 NEXT=break，禁止在 C 循环体内直用（须先出循环）
+#define RUNTIME_ERROR(...)                                             \
+  do {                                                                 \
+    snprintf(vm->errMsg, sizeof(vm->errMsg), __VA_ARGS__);             \
+    if (!msVmRaiseUnwind(vm, entry, chunkLineAt(chunk, instrOff), &unwIp_, &unwTop_)) { \
+      goto dispatchExit;                                               \
+    }                                                                  \
+    vm->stackTop = unwTop_;                                            \
+    frame = &vm->frames[vm->frameCount - 1];                           \
+    chunk = frame->chunk;                                              \
+    code = chunk->code;                                                \
+    consts = chunk->consts;                                            \
+    ip = unwIp_;                                                       \
+    NEXT();                                                            \
   } while (0)
 
 // READ_OPERAND(k)：EXT 链拼接操作数（const/jump），读后清零累积器
@@ -716,6 +754,10 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_UNPACK_STAR);
   SET_HANDLER(OP_FORMAT_STRING);
   SET_HANDLER(OP_CHECK_SAFEPOINT);
+  SET_HANDLER(OP_PUSH_TRY);  // T023：try 记录栈（发射方 Task 5）
+  SET_HANDLER(OP_POP_TRY);
+  SET_HANDLER(OP_THROW);  // 抛出/重抛 + unwind-resume
+  SET_HANDLER(OP_RERAISE);
 #define OPCODE(opname) LBL(opname):
 #define NEXT()               \
   do {                       \
@@ -1276,18 +1318,24 @@ void msVmRunFrames(MsVM* vm) {
           for (int32_t i = 0; !hit && i < l->count; i++) {
             bool eq = false;
             if (!msDunderEqual(vm, &l->items[i], &a, &eq)) {
-              RUNTIME_ERROR("%s", vm->errMsg);
+              break;  // RUNTIME_ERROR 尾含 NEXT()（switch=break）循环内禁直用——出循环收口
             }
             hit = eq;
+          }
+          if (vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);
           }
         } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_TUPLE) {
           const MsObjTuple* t = (const MsObjTuple*)b.as.obj;
           for (int32_t i = 0; !hit && i < t->count; i++) {
             bool eq = false;
             if (!msDunderEqual(vm, &t->items[i], &a, &eq)) {
-              RUNTIME_ERROR("%s", vm->errMsg);
+              break;  // 同上：出循环收口
             }
             hit = eq;
+          }
+          if (vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);
           }
         } else if (b.kind == MS_VAL_OBJ &&
                    (b.as.obj->type == MS_OBJ_MAP || b.as.obj->type == MS_OBJ_SET)) {
@@ -1565,18 +1613,27 @@ void msVmRunFrames(MsVM* vm) {
         if (!msVmPush(vm, msValueObj(&cl->head))) {
           goto dispatchExit;
         }
+        int capFail = 0;  // 0 = 无、1 = OOM、2 = 闭包外捕获（RUNTIME_ERROR 尾含 NEXT()：循环内禁直用）
         for (int32_t i = 0; i < proto->nUpvalues; i++) {  // 捕获装配（每项可为分配点：fn/cl/帧槽均 root）
           const MsUpvalDesc* d = &proto->upvalDescs[i];
           if (d->isLocal != 0) {  // 直接捕获定义帧（=当前执行帧）栈槽
             cl->upvalues[i] = msVmCaptureUpvalue(vm, &vm->stack[frame->base + d->index]);
             if (cl->upvalues[i] == NULL) {
-              RUNTIME_ERROR("RuntimeError: out of memory");
+              capFail = 1;
+              break;
             }
           } else if (frame->closure == NULL) {  // 间接透传：取宿主闭包对应项（防御：模块帧）
-            RUNTIME_ERROR("RuntimeError: closure capture outside enclosing closure");
+            capFail = 2;
+            break;
           } else {
             cl->upvalues[i] = frame->closure->upvalues[d->index];
           }
+        }
+        if (capFail == 1) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
+        }
+        if (capFail == 2) {
+          RUNTIME_ERROR("RuntimeError: closure capture outside enclosing closure");
         }
         vm->stack[vm->stackTop - 2] = vm->stack[vm->stackTop - 1];  // closure 覆盖 fn 槽
         vm->stackTop--;
@@ -1667,7 +1724,9 @@ void msVmRunFrames(MsVM* vm) {
               msVmRunFrames(vm);  // 嵌套执行至 __init__ RETURN（entry 收口；返回值在栈顶）
               vm->callDepth--;
               if (vm->hasError) {
-                goto dispatchExit;
+                // T023：嵌套执行错误（raise 已置 curExc）→ 外层捕获可续跑；resume 跳过结果槽回写
+                UNWIND_OR_EXIT();
+                NEXT();
               }
               // RETURN 将整窗折叠为返回值（实例槽已死）：实例回写结果槽（窗口内无分配，指针安全）
               vm->stack[vm->stackTop - 1] = msValueObj(&inst->head);
@@ -1767,7 +1826,9 @@ void msVmRunFrames(MsVM* vm) {
           // print/str/repr 内部分配触发回收，实参若先弹即成白对象（Task 11 D10）
           MsValue r = callee.as.native(vm, argc, args);
           if (vm->hasError) {
-            goto dispatchExit;
+            // T023：native 直写槽或内部 raise（可经 msVmCallValue 嵌套）→ 外层捕获可续跑
+            UNWIND_OR_EXIT();
+            NEXT();  // resume：native 结果压栈跳过（失败无结果）
           }
           vm->stackTop -= argc + 1;
           msVmPush(vm, r);
@@ -1935,7 +1996,8 @@ void msVmRunFrames(MsVM* vm) {
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值（实参原位 root）
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
-                goto dispatchExit;
+                UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
+                NEXT();
               }
               vm->stackTop -= argc + 1;
               msVmPush(vm, r);
@@ -2064,7 +2126,8 @@ void msVmRunFrames(MsVM* vm) {
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
-                goto dispatchExit;
+                UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
+                NEXT();
               }
               vm->stackTop -= argc + 1;
               msVmPush(vm, r);
@@ -2081,8 +2144,9 @@ void msVmRunFrames(MsVM* vm) {
         if (methodRefLookup(&args[0], consts[k].as.text.start, consts[k].as.text.len, &ref) == 0) {
           MsValue r = ref.fn(vm, argc + 1, args);
           vm->stackTop -= argc + 1;
-          if (vm->hasError) {  // 方法内置槽：统一 unwind
-            goto dispatchExit;
+          if (vm->hasError) {  // 方法内置槽：统一 unwind（T023：外层捕获可续跑）
+            UNWIND_OR_EXIT();
+            NEXT();  // resume：方法结果压栈跳过（失败无结果）
           }
           msVmPush(vm, r);
           frame = &vm->frames[vm->frameCount - 1];  // 高阶方法可嵌套扩 frames（T018）：重取缓存
@@ -2595,6 +2659,8 @@ void msVmRunFrames(MsVM* vm) {
         if (vm->hasError) {  // push 溢出：后续槽位腾挪（-1-2n 索引）会越界，须立即 unwind（同 OP_BUILD_LIST）
           goto dispatchExit;
         }
+        int putFail = 0;  // 0 = 无、1 = UNHASHABLE、2 = OOM（RUNTIME_ERROR 尾含 NEXT()：循环内禁直用）
+        MsValue badKey = msValueNil();
         for (int32_t i = 0; i < n; i++) {  // T021 vm-ful put：键 __hash__/__eq__ 可触发 GC/扩栈搬移——
           // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
           MsValue mk = vm->stack[vm->stackTop - 1 - 2 * n + 2 * i];  // C 局部拷贝（禁持栈内指针过窗口）
@@ -2605,11 +2671,20 @@ void msVmRunFrames(MsVM* vm) {
             goto dispatchExit;  // 键用户错误
           }
           if (mop == MS_MAP_UNHASHABLE) {
-            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&mk));
+            badKey = mk;
+            putFail = 1;
+            break;
           }
           if (mop == MS_MAP_OOM) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            putFail = 2;
+            break;
           }
+        }
+        if (putFail == 1) {
+          RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&badKey));
+        }
+        if (putFail == 2) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
         }
         vm->stack[vm->stackTop - 2 * n - 1] = vm->stack[vm->stackTop - 1];  // map 下移覆盖首源槽
         vm->stackTop -= 2 * n;  // 弹出 2n 个源值，map 留栈顶（n=0 时为自赋值无害）
@@ -2643,6 +2718,8 @@ void msVmRunFrames(MsVM* vm) {
         if (vm->hasError) {
           goto dispatchExit;
         }
+        int addFail = 0;  // 0 = 无、1 = UNHASHABLE、2 = OOM（RUNTIME_ERROR 尾含 NEXT()：循环内禁直用）
+        MsValue badElem = msValueNil();
         for (int32_t i = 0; i < n; i++) {  // T021 vm-ful add：元素 __hash__/__eq__ 可触发 GC/扩栈搬移——
           // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
           MsValue ev = vm->stack[vm->stackTop - 1 - n + i];  // C 局部拷贝（禁持栈内指针过窗口）
@@ -2652,11 +2729,20 @@ void msVmRunFrames(MsVM* vm) {
             goto dispatchExit;  // 元素用户错误
           }
           if (mop == MS_MAP_UNHASHABLE) {
-            RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&ev));
+            badElem = ev;
+            addFail = 1;
+            break;
           }
           if (mop == MS_MAP_OOM) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            addFail = 2;
+            break;
           }
+        }
+        if (addFail == 1) {
+          RUNTIME_ERROR("TypeError: unhashable type: '%s'", msValueTypeName(&badElem));
+        }
+        if (addFail == 2) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
         }
         vm->stack[vm->stackTop - n - 1] = vm->stack[vm->stackTop - 1];  // set 下移覆盖首源槽
         vm->stackTop -= n;  // 弹出 n 个源值，set 留栈顶（n=0 时为自赋值无害）
@@ -2684,11 +2770,16 @@ void msVmRunFrames(MsVM* vm) {
                           (int)s->charLen);
           }
           ms_u32 cps[255];  // n ≤ u8 上限（编译侧 UNPACK_SEQ 计数同限）
+          bool runeFail = false;  // RUNTIME_ERROR 尾含 NEXT()：循环内禁直用，出循环收口
           for (int32_t i = 0; i < n; i++) {
             // runeIndex 惰性建为分配点：源仍在栈 root（弹出前完成全部读取）
             if (!msObjStringRuneAt(vm, s, i, &cps[i])) {
-              RUNTIME_ERROR("IndexError: string index out of range");
+              runeFail = true;
+              break;
             }
+          }
+          if (runeFail) {
+            RUNTIME_ERROR("IndexError: string index out of range");
           }
           vm->stackTop--;  // 弹源：码点已拷出，后续纯压栈
           for (int32_t i = 0; i < n; i++) {
@@ -2786,6 +2877,7 @@ void msVmRunFrames(MsVM* vm) {
         }
         int32_t base = vm->stackTop - nExpr;  // 首表达式值槽（下标语义：push 扩容搬移后仍有效）
         int32_t j = 0;
+        bool formOom = false;  // RUNTIME_ERROR 尾含 NEXT()：循环内禁直用，出循环收口
         for (int32_t i = 0; i < count; i++) {  // 阶段一：逐表达式物化 form 落栈 root
           if (!segs[i].isExpr) {
             continue;
@@ -2794,13 +2886,17 @@ void msVmRunFrames(MsVM* vm) {
           j++;
           if (form == NULL) {
             if (!vm->hasError) {
-              RUNTIME_ERROR("RuntimeError: out of memory");
+              formOom = true;
+              break;
             }
             goto dispatchExit;  // StrForm 内 push 溢出：槽已置，栈由 dispatchExit 废弃
           }
           if (!msVmPush(vm, msValueObj(&form->head))) {
             goto dispatchExit;  // StackOverflow 槽已置
           }
+        }
+        if (formOom) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
         }
         ms_i64 total = 0;  // 阶段二：总长（字面段 + 栈上 form 段）
         for (int32_t i = 0, f = 0; i < count; i++) {
@@ -2837,6 +2933,35 @@ void msVmRunFrames(MsVM* vm) {
         }
         vm->stackTop = base;  // 弹表达式值与全部 form，压结果
         msVmPush(vm, msValueObj(&result->head));
+        NEXT();
+      }
+
+      // OP_RERAISE 与 OP_THROW 共体：裸 throw 由编译码 LOAD excTemp 预置值后同语义（trace 首抛已挂保留）
+      OPCODE(OP_RERAISE) OPCODE(OP_THROW) {  // T023：抛栈顶值（任意值，07 §1）+ unwind-resume
+        MsValue v = pop(vm);
+        frame->ip = ip;                       // 顶帧行号同步：trace 首帧行 = 抛出点
+        vm->errLine = chunkLineAt(chunk, instrOff);  // msVmRaise 不设行号——抛出点直置
+        if (!msExceptionsEnsure(vm)) {
+          goto dispatchExit;  // OOM 槽已置（failOom errMsg + hasError）
+        }
+        msVmRaise(vm, &v);  // curExc 置位即 GC root：v 的 C 局部引用安全
+        UNWIND_OR_EXIT();
+        NEXT();
+      }
+
+      OPCODE(OP_PUSH_TRY) {  // T023：<t catch> <t finally> <u8 stateSlot>（发射方 Task 5；防御接线）
+        READ_OPERAND(catchT);
+        READ_OPERAND(finT);
+        ms_u8 stateSlot = code[ip++];
+        MsTryRecord rec = {frame->base, catchT, finT, vm->stackTop, stateSlot, false};
+        MS_ARRAY_PUSH(vm->tryStack, vm->tryCount, vm->tryCap, rec);
+        NEXT();
+      }
+
+      OPCODE(OP_POP_TRY) {  // T023：弹本帧最近 try 记录（编译码体尾/越界出口发射）
+        if (vm->tryCount > 0) {
+          vm->tryCount--;
+        }
         NEXT();
       }
 

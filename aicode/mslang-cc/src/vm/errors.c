@@ -1,11 +1,16 @@
-// 异常系统实现（T023）：实例形态（07 §4）+ GC root 标记 + raise/unwind/defer 占位（Task 3/7 实装）
+// 异常系统实现（T023）：实例形态（07 §4）+ raise/unwind 核心（Task 3）+ defer 执行（Task 7）
 #include "vm/errors.h"
 
+#include <stdio.h>
+#include <string.h>
+
+#include "compiler/chunk.h"
 #include "gc/gc.h"
 #include "obj/obj_class.h"
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
 #include "obj/shape.h"
+#include "vm/call.h"
 
 // gc.c markRoots 尾接入：惰性构建中途亦安全（逐槽判空）；curExc 为 nil 时 gcMarkValue 自行跳过
 void msErrorsMarkRoots(MsVM* vm) {
@@ -65,37 +70,190 @@ MsObjString* msExcReprForm(MsVM* vm, const MsObjInstance* inst, int32_t depth) {
   return mid != NULL ? msObjStringConcat(vm, mid, ")", 1) : NULL;
 }
 
-// ---- 以下占位（Task 3/7 实装；本任务仅保链接） ----
+// ---- raise/unwind 核心（T023 Task 3） ----
 
-bool msExcHasTrace(const struct MsObjInstance* inst) {
-  (void)inst;
-  return false;
+// trace 字段存在性：intern "trace"（永久代：首挂后命中纯哈希零分配）
+bool msExcHasTrace(MsVM* vm, const MsObjInstance* inst) {
+  MsObjString* tn = msInternBytes(vm, "trace", 5);
+  MsValue v;
+  return tn != NULL && msShapeFieldGet(inst, tn, &v);
 }
 
-bool msExcAttachTrace(MsVM* vm, struct MsObjInstance* inst) {
-  (void)vm;
-  (void)inst;
-  return false;
+// trace 构建：frames 顶→底每帧 "file:line:fn"（模块帧 name=="main" → <module>）；inst/trace 全程栈 root
+bool msExcAttachTrace(MsVM* vm, MsObjInstance* inst) {
+  if (!msVmPush(vm, msValueObj(&inst->head))) {
+    return false;  // push 槽已置
+  }
+  MsObjList* trace = msObjListNew(vm);
+  bool ok = trace != NULL && msVmPush(vm, msValueObj(&trace->head));
+  if (ok) {
+    for (int32_t i = vm->frameCount - 1; i >= 0; i--) {
+      const MsFrame* f = &vm->frames[i];
+      const Chunk* c = f->chunk;
+      int32_t line = chunkLineAt(c, f->ip > 0 ? f->ip - 1 : 0);  // ip 后退一字节 = 挂起指令偏移
+      // 帧名：模块帧 name=="main" → <module>（chunk 名借用非 NUL 终止——%.*s 精长输出）
+      const char* fn = c->name;
+      int32_t fnLen = c->nameLen;
+      if (c->nameLen == 4 && memcmp(c->name, "main", 4) == 0) {
+        fn = "<module>";
+        fnLen = 8;
+      }
+      char buf[512];  // C 局部过分配窗口：inst/trace 已栈 root
+      int n = snprintf(buf, sizeof(buf), "%.*s:%d:%.*s",
+                       c->fileLen > 0 ? c->fileLen : 4, c->fileLen > 0 ? c->file : "t.ms",
+                       line > 0 ? line : 0, fnLen, fn);
+      MsObjString* s = msObjStringNew(vm, buf, n);
+      if (s == NULL || !msObjListPush(vm, trace, msValueObj(&s->head))) {  // push 非 GC 点（obj_list.c）
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (ok) {
+    MsObjString* tn = msInternBytes(vm, "trace", 5);
+    MsValue tv = trace != NULL ? msValueObj(&trace->head) : msValueNil();
+    ok = tn != NULL && msShapeFieldSet(vm, inst, tn, &tv);  // trace 仍在栈 root：fieldSet 是分配窗口
+  }
+  if (trace != NULL) {
+    vm->stackTop--;  // 弹 trace root（fieldSet 窗口之后——仅当当初压栈成功）
+  }
+  vm->stackTop--;  // 弹 inst root
+  return ok;
 }
 
+// raise：置 curExc（GC root 接管）+ 首抛挂 trace + errMsg 兼容同步（str 形态）+ hasError。
+// 重入安全：覆盖 curExc/errMsg 为最新值（defer 替换语义，Task 7）；不在此清 hasError
 void msVmRaise(MsVM* vm, const MsValue* excValue) {
-  (void)vm;
-  (void)excValue;
+  vm->curExc = *excValue;
+  if (msIsInstance(excValue)) {
+    MsObjInstance* inst = (MsObjInstance*)excValue->as.obj;
+    if (!msExcHasTrace(vm, inst)) {
+      (void)msExcAttachTrace(vm, inst);  // 失败容忍：trace 缺席不影响 unwind
+    }
+  }
+  MsObjString* s = msValueStrForm(vm, excValue);  // 兼容面：errMsg 同步 str 形态文本（fixtures .err 针）
+  if (s != NULL) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "%.*s", (int)s->byteLen, s->bytes);
+  }
+  vm->hasError = true;
 }
 
+// 错误槽收口：errMsg 按 "TypeName: msg" 前缀解析分类 → 实例化（msg 注入同构造特化）→ msVmRaise。
+// 幂等防御：hasError 已置（既有异常/直写槽）时仅同步行号不重复实例化——既有 curExc/errMsg 不被覆盖
 void msVmRaiseFromSlot(MsVM* vm, int32_t errLine) {
-  (void)vm;
-  (void)errLine;
+  vm->errLine = errLine;  // 站点行号先行（幂等/OOM 兜底路径同样同步——旧 RUNTIME_ERROR 宏行为保持）
+  if (vm->hasError) {
+    return;
+  }
+  if (!msExceptionsEnsure(vm)) {
+    vm->hasError = true;  // OOM 兜底（failOom 已置 errMsg）：旧路径直报
+    return;
+  }
+  const char* colon = strchr(vm->errMsg, ':');
+  MsExcKind kind = MS_EXC_ERROR;
+  bool matched = false;  // 仅首段确为内置类名才剥前缀（防 "Error: Custom: x" 双重前缀）
+  if (colon != NULL) {
+    MsObjClass* k = msExcClassByName(vm, vm->errMsg, (int32_t)(colon - vm->errMsg));
+    for (int i = 0; i < MS_EXC__COUNT; i++) {  // 名 → kind（excClasses 即名字表，树内小查）
+      if (k == vm->excClasses[i]) {
+        kind = (MsExcKind)i;
+        matched = true;
+        break;
+      }
+    }
+  }
+  MsObjInstance* inst = msObjInstanceNew(vm, vm->excClasses[kind]);  // klass 常驻 root
+  if (inst == NULL) {
+    vm->hasError = true;  // OOM：errMsg 保底旧路径
+    return;
+  }
+  if (!msVmPush(vm, msValueObj(&inst->head))) {
+    vm->hasError = true;  // push 槽已置
+    return;
+  }
+  bool ok = false;
+  MsObjString* mn = msInternBytes(vm, "msg", 3);
+  if (mn != NULL) {
+    const char* msgText = matched && colon[1] == ' ' ? colon + 2 : vm->errMsg;
+    MsObjString* m = msObjStringNew(vm, msgText, (int32_t)strlen(msgText));
+    if (m != NULL && msVmPush(vm, msValueObj(&m->head))) {
+      // m 落栈 root：fieldSet 形状迁移是分配窗口（C 局部引用过窗即失根）
+      MsValue mv = msValueObj(&m->head);
+      ok = msShapeFieldSet(vm, inst, mn, &mv);
+      vm->stackTop--;  // 弹 m root
+    }
+  }
+  vm->stackTop--;  // 弹 inst root
+  if (!ok) {
+    vm->hasError = true;  // OOM：errMsg 保底旧路径
+    return;
+  }
+  MsValue v = msValueObj(&inst->head);
+  msVmRaise(vm, &v);
 }
 
+// unwind 主循环：自顶帧向 entry 搜索 try 记录（catch 匹配不弹记录、置 inCatch 相位——防自捕获循环；
+// 记录弹出纪律：编译码 POP_TRY（try/catch 体尾）+ VM 于 inCatch 再抛与 finally 直入路径弹）。
+// 本帧无可用记录：defers（Task 7 实装，此处恒空表）→ 闭合 upvalue → 弹帧；弹穿 entry = uncaught
 void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t* outStackTop) {
-  (void)vm;
-  (void)entry;
-  (void)outIp;
-  (void)outStackTop;
   *resumed = false;
+  while (vm->frameCount >= entry) {
+    MsFrame* frame = &vm->frames[vm->frameCount - 1];
+    while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase == frame->base) {
+      MsTryRecord* rec = &vm->tryStack[vm->tryCount - 1];
+      if (!rec->inCatch && rec->catchEntry != 0) {
+        rec->inCatch = true;  // catch 相位：体内再抛不再自捕获（走下方 inCatch 分支）
+        vm->stackTop = rec->savedStackTop;
+        msVmPush(vm, vm->curExc);  // catch 入参：异常值预压（savedStackTop 基线之上）
+        *outIp = rec->catchEntry;
+        *outStackTop = vm->stackTop;
+        *resumed = true;
+        vm->hasError = false;
+        return;
+      }
+      if (rec->inCatch || rec->catchEntry == 0) {
+        if (rec->finallyEntry != 0) {  // 直入 finally（catchless 或 catch 相位再抛）
+          vm->tryCount--;
+          vm->stackTop = rec->savedStackTop;
+          msVmPush(vm, vm->curExc);  // fin 体重抛源（unwind 态）
+          vm->stack[frame->base + rec->stateSlot] = msValueInt(1);  // 状态槽 1 = unwind 态
+          *outIp = rec->finallyEntry;
+          *outStackTop = vm->stackTop;
+          *resumed = true;
+          vm->hasError = false;
+          return;
+        }
+        vm->tryCount--;  // catch 相位再抛且无 finally：弹出继续外搜
+        continue;
+      }
+      break;  // 防御（catchEntry/finallyEntry 至少其一非 0——PUSH_TRY 保证）
+    }
+    // 本帧无可用记录：defers（LIFO 尽力，失败值替换）→ 闭合 upvalue → 弹帧
+    MsValue lastErr = msValueNil();
+    if (frame->defers != NULL && frame->defers->count > 0) {
+      if (!msRunFrameDefers(vm, vm->frameCount - 1, &lastErr)) {
+        vm->curExc = lastErr;  // defer 异常替换进行中的退出
+        if (msIsNil(&lastErr)) {
+          msVmRaiseFromSlot(vm, vm->errLine);  // OOM 兜底复建（curExc 仍 nil）
+        } else {
+          MsObjString* s = msValueStrForm(vm, &lastErr);
+          if (s != NULL) {
+            snprintf(vm->errMsg, sizeof(vm->errMsg), "%.*s", (int)s->byteLen, s->bytes);
+          }
+        }
+        continue;  // 替换异常继续外搜（含本帧更外记录——同帧记录已在上循环耗尽）
+      }
+    }
+    msVmCloseUpvalues(vm, &vm->stack[frame->base]);
+    vm->frameCount--;
+    if (vm->frameCount < entry) {
+      break;
+    }
+  }
+  *resumed = false;  // uncaught：hasError 保持，curExc 交上层（tools/ms.c 后续任务用）
 }
 
+// 帧出口 defer 执行（Task 7 实装；本任务恒无 defers 表——保链接占位）
 bool msRunFrameDefers(MsVM* vm, int32_t frameIdx, MsValue* outLastErr) {
   (void)vm;
   (void)frameIdx;

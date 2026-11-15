@@ -54,6 +54,8 @@ typedef struct FuncState {
   int32_t upvalCount, upvalCap;
   SlotAlias* aliases;       // tri 循环 fresh 目标槽位重映射栈 V→W（嵌套捕获型循环分层，T018 04 §4）
   int32_t aliasCount, aliasCap;
+  int32_t* catchStack;  // T023：活动 catch 子句 excTemp 槽栈（bare throw 取栈顶重抛源；Task 5 压/弹）
+  int32_t catchSp, catchCap;
   bool isMethod;  // T020：本帧是否方法直层体（super 限定；嵌套函数/静态方法为 false）
 } FuncState;
 
@@ -180,6 +182,8 @@ static int32_t jumpWidthFor(int32_t target) {
 // EXTENDED_ARG 长度变化触发的重定位在 patch 阶段统一处理（任务书 §6）
 static void finishChunk(FuncState* fs) {
   Chunk* c = fs->chunk;
+  c->file = fs->file;  // T023：源文件名回填（fs->file 恒非空——compilerCompile 形参透传；借用 src 缓冲）
+  c->fileLen = (int32_t)strlen(fs->file);
   chunkPeephole(c, fs->jumps, fs->jumpCount);  // T010 计划 Task 6 接入真身
   if (fs->jumpCount == 0) {
     return;
@@ -1554,7 +1558,7 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
     base = scan + 1;
   }
   FuncState inner = {proto, NULL, 0, 0, NULL, 0, 0, fs->diags, fs->file, 0, base, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
-                     isMethod};
+                     NULL, 0, 0, isMethod};
   // T018：宿主捕获表（binder 附着清单 → 本函数 upvalue 表，先于体编译）：
   // isLocal = 直接捕获本帧槽（depth-1 ≤ 定义处推导式深度；伪帧槽经 comprResolveSlot 重映射，
   // tri fresh 目标经 alias 重映射到每轮新鲜槽 W）；间接条目按名取宿主表（binder 透传链保证存在）
@@ -1620,6 +1624,7 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
   free(inner.comprStack);
   free(inner.upvals);
   free(inner.aliases);
+  free(inner.catchStack);
   *protoOut = proto;
 }
 
@@ -2005,6 +2010,21 @@ static void compileStmt(FuncState* fs, AstNode* n) {
       }
       emitOp(fs, OP_YIELD, n->line);
       break;
+    case AST_THROW: {  // T023：throw expr | 裸 throw（catch 内重抛，07 §3）
+      if (n->as.exprStmt.expr != NULL) {
+        compileExpr(fs, n->as.exprStmt.expr);
+        emitOp(fs, OP_THROW, n->line);
+      } else {
+        if (fs->catchSp == 0) {  // catchStack 归 Task 5 压/弹——当前恒空，裸 throw 必拒
+          compErr(fs, n, 5, "bare 'throw' is only allowed inside a catch block");
+          emitOp(fs, OP_LOAD_NIL, n->line);  // 占位维持发射面（诊断已发，编译整体中止）
+          break;
+        }
+        localOp(fs, OP_LOAD_LOCAL, fs->catchStack[fs->catchSp - 1], n->line);
+        emitOp(fs, OP_RERAISE, n->line);  // 同 THROW；trace 首抛已挂即保留
+      }
+      break;
+    }
     default:
       compErr(fs, n, 1, "statement form is not supported yet");
       break;
@@ -2016,7 +2036,8 @@ bool compilerCompile(AstNode* module, Chunk* out, const char* file, MsDiagSink* 
   // 临时槽基线：模块层无自有 local，预扫描（含推导式目标/嵌套函数，安全超估）后从其上起步
   int32_t scan = -1;
   scanMaxLocalSlot(module, &scan);
-  FuncState fs = {out, NULL, 0, 0, NULL, 0, 0, diags, file, 0, scan + 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0, false};
+  FuncState fs = {out, NULL, 0, 0, NULL, 0, 0, diags, file, 0, scan + 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
+                  NULL, 0, 0, false};
   for (int32_t i = 0; i < module->as.list.count; i++) {
     compileStmt(&fs, module->as.list.items[i]);
   }
@@ -2029,6 +2050,7 @@ bool compilerCompile(AstNode* module, Chunk* out, const char* file, MsDiagSink* 
   free(fs.loops);
   free(fs.comprStack);
   free(fs.aliases);
+  free(fs.catchStack);
   for (int32_t i = 0; i < diags->count; i++) {
     if (diags->items[i].level == MS_DIAG_ERROR) {
       return false;

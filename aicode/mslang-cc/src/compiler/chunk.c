@@ -218,6 +218,8 @@ void chunkInit(Chunk* c, const char* name, int32_t nameLen) {
   c->upvalDescs = NULL;
   c->name = name;
   c->nameLen = nameLen;
+  c->file = NULL;   // T023：finishChunk 自 FuncState 回填（借用 src 缓冲）
+  c->fileLen = 0;
 }
 
 void chunkFree(Chunk* c) {

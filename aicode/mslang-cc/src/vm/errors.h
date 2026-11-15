@@ -59,8 +59,8 @@ MsObjString* msExcStrForm(MsVM* vm, const struct MsObjInstance* inst, int32_t de
 // 异常实例 repr 形态（07 §4）："TypeName(msgRepr)"（msg repr 形态；缺失/nil → nil）；契约同上
 MsObjString* msExcReprForm(MsVM* vm, const struct MsObjInstance* inst, int32_t depth);
 
-// 实例 trace 字段已存在则 true（首抛挂 trace、重抛保留）
-bool msExcHasTrace(const struct MsObjInstance* inst);
+// 实例 trace 字段已存在则 true（首抛挂 trace、重抛保留）；vm 取 intern 名（永久代命中零分配）
+bool msExcHasTrace(MsVM* vm, const struct MsObjInstance* inst);
 // THROW 点展开 frames 建 list[string] "file:line:fn" 挂实例 trace 字段；OOM false（Task 3 实装）
 bool msExcAttachTrace(MsVM* vm, struct MsObjInstance* inst);
 

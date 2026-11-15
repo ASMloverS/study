@@ -96,6 +96,8 @@ struct Chunk {
   MsUpvalDesc* upvalDescs;      // upvalue 捕获描述（Task 4 填充；chunk 拥有）
   const char* name;   // 函数名 / "main"（借用源文本，不保证 NUL 终止）
   int32_t nameLen;
+  const char* file;      // T023：源文件名（traceback "file:line:fn" 用；借用 src 缓冲，同 name 生命周期纪律）
+  int32_t fileLen;       // 0 = 未落（chunkInit 零态；finishChunk 自 FuncState 回填）
 };
 
 // 跳转回填记录：编译期最小宽占位（opcode + u8）期间的 patch 表（任务书 §6）

@@ -1,10 +1,13 @@
 // T023：异常系统单测（Task 1）：内置异常类树构建 + builtin/脚本名查找 + GC 压力常驻
 // Task 2：异常实例语义（构造 msg、str/repr 形态、.str()/.repr() 回退、优先序）
 // Task 2 review：msg 链深度限幅回归 + 形态优先序/实参校验钉测
+// Task 3：throw 编译 + raise/unwind + trace 挂载（uncaught 形态；catch 形态归 Task 5）
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
+#include "obj/obj_list.h"
 #include "obj/obj_string.h"
+#include "obj/shape.h"
 #include "test_harness.h"
 #include "vm/errors.h"
 #include "vm/vm.h"
@@ -148,6 +151,86 @@ TEST(excDeepMsgChain) {  // 5000 层嵌套 msg：截断标记，不爆 C 栈（r
   free(r.out);
 }
 
+TEST(throwUncaught) {  // throw 实例：未捕获 → errMsg 即 str 形态、行号即抛出点、后续不执行
+  RunResult r = runSrc("func f() {\n    throw ValueError(\"boom\")\n}\nf()\nprint(\"unreachable\")\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "", r.out);
+  EXPECT(ctx, strstr(r.err, "ValueError: boom") != NULL);
+  EXPECT_EQ(ctx, 2, r.errLine);
+  free(r.out);
+}
+
+TEST(throwArbitraryValueUncaught) {  // throw 任意值（07 §1）：非实例照常传播（errMsg = 值形态）
+  RunResult r = runSrc("throw 42\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "42") != NULL);
+  free(r.out);
+}
+
+TEST(throwSyntaxGuard) {  // 裸 throw 在 catch 外 → 编译错（catchStack 归 Task 5）
+  RunResult r = runSrc("throw\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(throwTraceLines) {  // 嵌套抛出：errMsg/errLine 取抛出点（catch + e.trace 完整版归 Task 5 解封）
+  RunResult r = runSrc("func inner() {\n    throw ValueError(\"x\")\n}\nfunc outer() { inner() }\nouter()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "ValueError: x") != NULL);
+  EXPECT_EQ(ctx, 2, r.errLine);  // 抛出点行（trace 首帧行）
+  free(r.out);
+}
+
+TEST(throwTraceAttached) {  // C 面：uncaught 后 curExc 实例带 trace（list[string]，顶→底 file:line:fn）
+  const char* src = "func inner() {\n    throw ValueError(\"x\")\n}\nfunc outer() { inner() }\nouter()\n";
+  MsDiagSink diags = {0};
+  AstArena arena;
+  astArenaInit(&arena);
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "t.ms", &arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  EXPECT(ctx, mod != NULL);
+  if (mod == NULL) {
+    astArenaDestroy(&arena);
+    return;
+  }
+  Binder b;
+  binderInit(&b, &arena, "t.ms", &diags);
+  binderBind(&b, mod);
+  binderDestroy(&b);
+  Chunk c;
+  EXPECT(ctx, compilerCompile(mod, &c, "t.ms", &diags));
+  MsVM vm;
+  msVmInit(&vm);
+  FILE* f = tmpfile();
+  vm.out = f;
+  msVmRun(&vm, &c);
+  EXPECT(ctx, vm.hasError);
+  EXPECT(ctx, msIsInstance(&vm.curExc));  // curExc 交上层（tools/ms.c 后续任务用）
+  if (msIsInstance(&vm.curExc)) {
+    MsObjInstance* inst = (MsObjInstance*)vm.curExc.as.obj;
+    MsObjString* tn = msInternBytes(&vm, "trace", 5);
+    MsValue tv;
+    EXPECT(ctx, tn != NULL && msShapeFieldGet(inst, tn, &tv));
+    EXPECT(ctx, msIsObj(&tv) && tv.as.obj->type == MS_OBJ_LIST);
+    MsObjList* trace = (MsObjList*)tv.as.obj;
+    EXPECT_EQ(ctx, 3, trace->count);  // inner + outer + 模块帧
+    if (trace->count == 3) {
+      MsObjString* first = (MsObjString*)trace->items[0].as.obj;
+      EXPECT(ctx, (int)first->byteLen == 12 && memcmp(first->bytes, "t.ms:2:inner", 12) == 0);
+      MsObjString* last = (MsObjString*)trace->items[2].as.obj;
+      EXPECT(ctx, (int)last->byteLen == 15 && memcmp(last->bytes, "t.ms:5:<module>", 15) == 0);
+    }
+  }
+  msVmFree(&vm);
+  chunkFree(&c);
+  fclose(f);
+  astArenaDestroy(&arena);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -167,6 +250,11 @@ int main(int argc, char** argv) {
       excMethodFallbackArity,
       excSelfMsgCycle,
       excDeepMsgChain,
+      throwUncaught,
+      throwArbitraryValueUncaught,
+      throwSyntaxGuard,
+      throwTraceLines,
+      throwTraceAttached,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
