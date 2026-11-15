@@ -1,4 +1,5 @@
 // T023：异常系统单测（Task 1）：内置异常类树构建 + builtin/脚本名查找 + GC 压力常驻
+// Task 2：异常实例语义（构造 msg、str/repr 形态、.str()/.repr() 回退、优先序）
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -50,6 +51,54 @@ TEST(excGlobalLookupRuns) {  // 端到端：LOAD_GLOBAL builtin 回查命中类�
   free(b.out);
 }
 
+TEST(excConstructAndMsg) {  // 构造特化：ValueError("boom") msg 直置；str()/str()/print 同形态
+  RunResult r = runSrc("var e = ValueError(\"boom\")\nprint(e.msg)\nprint(e.str())\nprint(str(e))\nprint(e)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "boom\nValueError: boom\nValueError: boom\nValueError: boom\n", r.out);
+  free(r.out);
+}
+
+TEST(excConstructDefaultAndReject) {  // 零参构造 msg=nil；多参构造 ArgumentError
+  RunResult r = runSrc("var e = KeyError()\nprint(e.msg)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "nil\n", r.out);
+  free(r.out);
+  RunResult r2 = runSrc("var e = KeyError(1, 2)\n");
+  EXPECT(ctx, r2.hasError);
+  EXPECT(ctx, strstr(r2.err, "ArgumentError") != NULL);
+  free(r2.out);
+}
+
+TEST(excReprForm) {  // repr 形态：TypeName(msgRepr)；msg nil → nil
+  RunResult r = runSrc("print(repr(ValueError(\"boom\")))\nprint(repr(KeyError()))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "ValueError(\"boom\")\nKeyError(nil)\n", r.out);
+  free(r.out);
+}
+
+TEST(excCustomSubclass) {  // 自定义 __init__ 走既有类调用路径；str 形态用类名 + msg
+  RunResult r = runSrc(
+      "class AppError : Error {\n"
+      "    func __init__(msg, code) { this.msg = msg; this.code = code }\n"
+      "}\n"
+      "var e = AppError(\"db down\", 42)\n"
+      "print(e.str())\nprint(e.code)\nprint(isinstance(e, Error))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "AppError: db down\n42\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(excSubclassStrPrecedence) {  // 自定义 __str__ 覆盖异常默认形态（06 §5 序：__str__ 优先）
+  RunResult r = runSrc(
+      "class W : Error { func __str__() { return \"W!\" } }\n"
+      "print(W(\"m\").str())\nprint(str(W(\"m\")))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "W!\nW!\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -58,6 +107,11 @@ int main(int argc, char** argv) {
       excClassTree,
       excBuiltinLookup,
       excGlobalLookupRuns,
+      excConstructAndMsg,
+      excConstructDefaultAndReject,
+      excReprForm,
+      excCustomSubclass,
+      excSubclassStrPrecedence,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

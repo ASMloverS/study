@@ -16,6 +16,7 @@
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
 #include "vm/dunder.h"
+#include "vm/errors.h"
 
 MsValue msValueNil(void) {
   MsValue v = {MS_VAL_NIL, {0}};
@@ -726,7 +727,8 @@ static MsObjString* instFormResult(MsVM* vm, const MsObjInstance* inst, const ch
   return (MsObjString*)r->as.obj;
 }
 
-// 实例形态（T021，06 §5）：str 侧 __str__ → __repr__ → 默认；repr 侧仅 __repr__ → 默认。
+// 实例形态（T021，06 §5；T023 异常态）：str 侧 __str__ → 异常形态 → __repr__ → 默认；
+// repr 侧 __repr__ → 异常形态 → 默认。异常形态（07 §4）压过 __repr__/默认，不敌用户 __str__/__repr__。
 // v 由调用方持有处 root（既有形态纪律）；__str__/__repr__ 调用经 msDunderInvoke 自 root
 static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool strSide) {
   MsValue r;
@@ -738,6 +740,9 @@ static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool st
     if (du == MS_DU_OK) {
       return instFormResult(vm, inst, "__str__", &r);
     }
+    if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于 __repr__/默认
+      return msExcStrForm(vm, inst);
+    }
   }
   MsDuStatus du = msDunderInvoke(vm, inst, "__repr__", 8, NULL, 0, &r);
   if (du == MS_DU_ERR) {
@@ -745,6 +750,9 @@ static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool st
   }
   if (du == MS_DU_OK) {
     return instFormResult(vm, inst, "__repr__", &r);
+  }
+  if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于默认
+    return msExcReprForm(vm, inst);
   }
   return instanceForm(vm, inst);
 }
@@ -936,7 +944,7 @@ static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
         return classForm(vm, c);
       }
     }
-    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021：__str__ → __repr__ → 默认形态
+    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：__str__ → 异常形态 → __repr__ → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
       if (inst->klass != NULL && inst->klass->name != NULL) {
         return instanceStrForm(vm, inst, true);
@@ -982,7 +990,7 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
         return classForm(vm, c);
       }
     }
-    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021：repr 侧不走 __str__（06 §5）
+    if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：repr 侧不走 __str__（06 §5）→ 异常形态 → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
       if (inst->klass != NULL && inst->klass->name != NULL) {
         return instanceStrForm(vm, inst, false);

@@ -24,6 +24,7 @@
 #include "vm/call.h"
 #include "vm/class_ops.h"
 #include "vm/dunder.h"
+#include "vm/errors.h"
 #include "vm/generator.h"
 #include "vm/ic.h"
 
@@ -1678,13 +1679,29 @@ void msVmRunFrames(MsVM* vm) {
             ip = frame->ip;
             NEXT();
           }
-          if (argc != 0) {  // 无 __init__ 但传参（类名 C 直构防御 '?'，同 1498 口径）
-            int klen = 1;
-            const char* kname = "?";
-            if (klass->name != NULL) {
-              klen = (int)klass->name->byteLen;
-              kname = klass->name->bytes;
+          int klen = 1;  // 类名（ArgumentError 措辞；C 直构防御 '?'，同 1498 口径）
+          const char* kname = "?";
+          if (klass->name != NULL) {
+            klen = (int)klass->name->byteLen;
+            kname = klass->name->bytes;
+          }
+          if (msExcIsExceptionClass(vm, klass)) {
+            // T023：异常类无 __init__ 构造特化（07 §4）——argc≤1 直置 msg 字段（0 → nil），>1 拒绝
+            if (argc > 1) {
+              RUNTIME_ERROR("ArgumentError: %.*s() expects at most 1 argument, got %d", klen, kname, argc);
             }
+            MsObjString* mn = msInternBytes(vm, "msg", 3);
+            if (mn == NULL) {
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            MsValue msg = argc == 1 ? vm->stack[vm->stackTop - 1] : msValueNil();  // args[0] 实时读
+            if (!msShapeFieldSet(vm, inst, mn, &msg)) {  // inst/args 均栈 root
+              RUNTIME_ERROR("RuntimeError: out of memory");
+            }
+            vm->stackTop -= argc;  // 弹 args（instance 即结果）
+            NEXT();
+          }
+          if (argc != 0) {  // 无 __init__ 但传参
             RUNTIME_ERROR("ArgumentError: %.*s() expects no arguments, got %d", klen, kname, argc);
           }
           vm->stackTop -= argc;  // 弹 args（instance 即结果）
@@ -1950,6 +1967,33 @@ void msVmRunFrames(MsVM* vm) {
             }
             RUNTIME_ERROR("TypeError: '%.*s' attribute '%.*s' is not callable", iklen, ikname,
                           (int)consts[k].as.text.len, consts[k].as.text.start);
+          }
+          if (!have && msExcIsExceptionClass(vm, inst->klass)) {
+            // T023：异常实例 .str()/.repr() 回退（07 §4）——属性名查未中才走（用户方法/字段优先）；
+            // 复用公共形态面：__str__/__repr__ → 异常形态 → 默认全优先链（nativeStr/nativeRepr 同源）
+            bool wantStr = consts[k].as.text.len == 3 && memcmp(consts[k].as.text.start, "str", 3) == 0;
+            bool wantRepr = consts[k].as.text.len == 4 && memcmp(consts[k].as.text.start, "repr", 4) == 0;
+            if (wantStr || wantRepr) {
+              if (argc != 0) {
+                RUNTIME_ERROR("ArgumentError: %.*s expects no arguments", (int)consts[k].as.text.len,
+                              consts[k].as.text.start);
+              }
+              MsObjString* f =
+                  wantStr ? msValueStrForm(vm, &args[0]) : msValueReprForm(vm, &args[0]);  // recv 栈 root
+              if (f == NULL) {
+                if (!vm->hasError) {
+                  RUNTIME_ERROR("RuntimeError: out of memory");
+                }
+                goto dispatchExit;  // 形态链错误槽已置
+              }
+              MsValue rv = msValueObj(&f->head);
+              vm->stackTop -= argc + 1;  // 弹 recv+args（f 在寄存器；push 无 GC 窗口——native 路径同款）
+              if (!msVmPush(vm, rv)) {
+                goto dispatchExit;  // StackOverflow 槽已置
+              }
+              frame = &vm->frames[vm->frameCount - 1];  // __str__/__repr__ 可嵌套扩 frames：重取缓存
+              NEXT();
+            }
           }
           RUNTIME_ERROR("AttributeError: '%.*s' has no attribute '%.*s'", iklen, ikname,
                         (int)consts[k].as.text.len, consts[k].as.text.start);

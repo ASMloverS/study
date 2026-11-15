@@ -52,6 +52,12 @@ MsObjClass* msExcClassByName(MsVM* vm, const char* name, int32_t len);
 // MRO 含内置 Error（异常类判定；klass/mro NULL 安全；未 ensure 恒 false）
 bool msExcIsExceptionClass(const MsVM* vm, const MsObjClass* klass);
 
+// 异常实例 str 形态（07 §4）："TypeName: msg"（msg 缺失/nil → "TypeName: nil"）
+// inst 由调用方 root（instanceStrForm 纪律）；OOM/栈溢出 NULL（错误槽收口契约）
+MsObjString* msExcStrForm(MsVM* vm, const struct MsObjInstance* inst);
+// 异常实例 repr 形态（07 §4）："TypeName(msgRepr)"（msg repr 形态；缺失/nil → nil）
+MsObjString* msExcReprForm(MsVM* vm, const struct MsObjInstance* inst);
+
 // 实例 trace 字段已存在则 true（首抛挂 trace、重抛保留）
 bool msExcHasTrace(const struct MsObjInstance* inst);
 // THROW 点展开 frames 建 list[string] "file:line:fn" 挂实例 trace 字段；OOM false（Task 3 实装）
