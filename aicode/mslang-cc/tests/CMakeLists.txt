@@ -22,3 +22,4 @@ ms_add_test(generator ms_vm ms_compiler ms_binder)  # T019：生成器
 ms_add_test(class ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T020 类与继承
 ms_add_test(dunder ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T021 dunder 协议
 ms_add_test(shape_ic ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T022：Shape 转移链 + IC
+ms_add_test(exceptions ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T023：异常与 defer

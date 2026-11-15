@@ -14,6 +14,8 @@ typedef struct MsObjString MsObjString;  // 字符串对象（obj/obj_string.h�
 typedef struct MsObjClosure MsObjClosure;  // 闭包对象（obj/obj_func.h，T018；帧持有按指针避免头环）
 typedef struct MsObjUpvalue MsObjUpvalue;  // upvalue 对象（obj/obj_func.h，T018；开放链按指针避免头环）
 typedef struct MsIcSlot MsIcSlot;     // IC 块槽（vm/ic.h，T022；帧缓存基址，按指针避免头环）
+typedef struct MsObjClass MsObjClass;  // 类对象（obj/obj_class.h，T020；excClasses 缓存，按指针避免头环）
+typedef struct MsTryRecord MsTryRecord;  // try 记录（vm/errors.h，T023；tryStack 元素，按指针避免头环）
 
 // 值类别（22 §1 五 tag + T011 过渡 kind；过渡项归宿：STRING→T013 已完成、FUNCTION/NATIVE→T018）
 typedef enum MsValueKind {
@@ -61,6 +63,7 @@ typedef struct MsFrame {
   int32_t base;  // 帧值栈基
   MsObjClosure* closure;  // 执行中闭包（LOAD/STORE_UPVAL 与 CLOSURE 间接捕获宿主；普通函数帧 NULL）
   MsIcSlot* ic;  // 帧 chunk 的 IC 块基址（创建时装配；NULL = 恒慢路径）
+  struct MsObjList* defers;  // T023：帧 defer 调度表（vm/errors.h 管理；NULL = 无）
 } MsFrame;
 
 struct GcHeap;  // gc/gc.h；msVmInit 创建、msVmFree 销毁
@@ -80,6 +83,10 @@ struct MsVM {
   MsInternTable* intern;  // intern 表（T013；obj/obj_string.h 完整类型，按指针避免头环）
   FILE* out;    // print 输出（默认 stdout；单测重定向 tmpfile）
   FILE* trace;  // --trace 逐步日志（NULL 关闭；20 §6）
+  MsObjClass* excClasses[19];  // T023：内置异常类缓存（= MS_EXC__COUNT，errors.h 静态断言互钉；惰性填充）
+  MsValue curExc;              // T023：unwind 进行中异常（GC root；nil = 无）
+  MsTryRecord* tryStack;       // T023：try 记录栈（纯整数无 GC 值；MS_ARRAY_PUSH 倍增）
+  int32_t tryCount, tryCap;    // T023：try 栈顶/容量
   bool hasError;  // 运行时错误槽（28 §6：不 longjmp，主循环统一 unwind）
   char errMsg[240];
   int32_t errLine;

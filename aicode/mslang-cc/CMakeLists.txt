@@ -129,6 +129,9 @@ target_sources(ms_vm PRIVATE src/vm/set_methods.c)
 target_sources(ms_vm PRIVATE src/vm/tuple_methods.c)
 # T016：int/bigint 实例方法表（10 §4）
 target_sources(ms_vm PRIVATE src/vm/num_methods.c)
+# T023：异常系统公共面 + 内置异常类树（07 §2）
+target_sources(ms_vm PRIVATE src/vm/errors.c)
+target_sources(ms_vm PRIVATE src/vm/exceptions_data.c)
 
 # T006：parser 逐 token 拉取，依赖 scanner
 target_link_libraries(ms_parser PUBLIC ms_scanner)

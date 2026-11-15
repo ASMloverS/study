@@ -21,6 +21,7 @@
 #include "obj/obj_tuple.h"
 #include "vm/call.h"
 #include "vm/dunder.h"
+#include "vm/errors.h"
 
 static void bErr(MsVM* vm, const char* fmt, ...) {  // 同 list_methods.c methodError 形态
   va_list ap;
@@ -1184,6 +1185,11 @@ bool msBuiltinLookup(MsVM* vm, const char* name, int32_t len, MsValue* out) {
       return false;
     }
     *out = msValueObj(&s->head);
+    return true;
+  }
+  MsObjClass* exc = msExcClassByName(vm, name, len);  // T023：内置异常类（惰性 ensure；未命中不置错误）
+  if (exc != NULL) {
+    *out = msValueObj(&exc->head);
     return true;
   }
   for (size_t i = 0; i < sizeof(kBuiltins) / sizeof(kBuiltins[0]); i++) {  // 函数表命中零分配

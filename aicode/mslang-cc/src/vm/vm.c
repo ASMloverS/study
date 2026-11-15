@@ -111,6 +111,12 @@ void msVmInit(MsVM* vm) {
   msInternInit(vm->intern);
   vm->out = stdout;
   vm->trace = NULL;
+  for (int i = 0; i < (int)(sizeof(vm->excClasses) / sizeof(vm->excClasses[0])); i++) {
+    vm->excClasses[i] = NULL;  // T023：异常类缓存惰性填充（exceptions_data.c msExceptionsEnsure）
+  }
+  vm->curExc = msValueNil();  // T023：无进行中异常
+  vm->tryStack = NULL;  // T023：try 记录栈（PUSH_TRY 首入分配）
+  vm->tryCount = vm->tryCap = 0;
   vm->hasError = false;
   vm->errMsg[0] = '\0';
   vm->errLine = -1;
@@ -155,6 +161,7 @@ void msVmFree(MsVM* vm) {
   }
   free(vm->stack);
   free(vm->frames);
+  free(vm->tryStack);  // T023：try 记录栈（纯整数无子对象）
   // globals map 归堆所有：随上方 gcHeapFree 释放（T015）
   memset(vm, 0, sizeof(*vm));  // 零态收尾：不重建堆（避免每周期泄漏一个 GcHeap）；复用需再 msVmInit
 }
@@ -568,7 +575,7 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
       return;
     }
   }
-  MsFrame initFrame = {chunk, 0, 0, NULL, msIcBlockFor(vm, chunk)};  // 模块帧
+  MsFrame initFrame = {chunk, 0, 0, NULL, msIcBlockFor(vm, chunk), NULL};  // 模块帧
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
   for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区（推导式临时槽/参数区）：入帧即 GC root
     if (!msVmPush(vm, msValueNil())) {

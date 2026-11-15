@@ -83,7 +83,7 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
     }
   }
   relinkUpvalues(vm, co, base);
-  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk)};
+  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk), NULL};
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
   co->state = MS_CORO_RUNNING;
   vm->callDepth++;
