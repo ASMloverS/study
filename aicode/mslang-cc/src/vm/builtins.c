@@ -23,12 +23,14 @@
 #include "vm/dunder.h"
 #include "vm/errors.h"
 
-static void bErr(MsVM* vm, const char* fmt, ...) {  // 同 list_methods.c methodError 形态
+// 同 list_methods.c methodError 形态；T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常
+//（幂等护栏：hasError 已置不重复 raise；errMsg 覆写语义保持旧形态）
+static void bErr(MsVM* vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);  // native 无行号语境：-1（调用方有指令偏移者自行覆写）
 }
 
 static bool needInt(MsVM* vm, const MsValue* v, ms_i64* out) {
@@ -41,11 +43,9 @@ static bool needInt(MsVM* vm, const MsValue* v, ms_i64* out) {
 }
 
 // msIterFromValue 失败统一翻译（obj_iter.c 错误契约）：不可迭代 TypeError 仅写 errMsg——
-// 调用方置 hasError；构造 OOM 已置 hasError 直接止步
+// T023 Task 4：raiseFromSlot 收口（幂等护栏＝旧 if 语义：OOM 已置 hasError 直通）
 static MsValue iterArgErr(MsVM* vm) {
-  if (!vm->hasError) {
-    vm->hasError = true;
-  }
+  msVmRaiseFromSlot(vm, -1);
   return msValueNil();
 }
 
@@ -633,7 +633,7 @@ static MsValue nativeSum(MsVM* vm, int32_t argc, const MsValue* args) {
     }
     MsValue r;
     if (!msValueAdd(vm, &vm->stack[base + 1], &vm->stack[vm->stackTop - 1], &r)) {
-      vm->hasError = true;  // arithBinary 仅写 errMsg 不置 hasError（OP_BINARY_* 包装层置位）——此处补置
+      msVmRaiseFromSlot(vm, -1);  // arithBinary 仅写 errMsg（OP_BINARY_* 包装层置位）——此处收口 raise
       return msValueNil();
     }
     vm->stack[base + 1] = r;
@@ -1063,7 +1063,7 @@ static MsValue nativeAssert(MsVM* vm, int32_t argc, const MsValue* args) {
     if (msIsString(&args[1])) {  // string 直取字节（args 在 OP_CALL 栈 root）
       const MsObjString* s = (const MsObjString*)args[1].as.obj;
       snprintf(vm->errMsg, sizeof(vm->errMsg), "AssertionError: %.*s", (int)s->byteLen, s->bytes);
-      vm->hasError = true;
+      msVmRaiseFromSlot(vm, -1);  // T023 Task 4：直写槽收口为真实异常
       return msValueNil();
     }
     MsObjString* form = msValueStrForm(vm, &args[1]);  // 非 string 走 str 形态（args root）
@@ -1074,7 +1074,7 @@ static MsValue nativeAssert(MsVM* vm, int32_t argc, const MsValue* args) {
       return msValueNil();
     }
     snprintf(vm->errMsg, sizeof(vm->errMsg), "AssertionError: %.*s", (int)form->byteLen, form->bytes);
-    vm->hasError = true;
+    msVmRaiseFromSlot(vm, -1);  // T023 Task 4：直写槽收口为真实异常
     return msValueNil();
   }
   bErr(vm, "AssertionError: assertion failed");

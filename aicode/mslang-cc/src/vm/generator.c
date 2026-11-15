@@ -9,6 +9,7 @@
 #include "obj/obj_coroutine.h"
 #include "obj/obj_func.h"
 #include "vm/call.h"
+#include "vm/errors.h"
 #include "vm/ic.h"
 
 void msVmGeneratorSuspendEntry(MsVM* vm) {
@@ -18,7 +19,7 @@ void msVmGeneratorSuspendEntry(MsVM* vm) {
   MsObjCoroutine* co = msObjCoroutineNew(vm, gen->chunk, gen->closure);
   if (co == NULL) {
     snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
-    vm->hasError = true;
+    msVmRaiseFromSlot(vm, -1);  // T023 Task 4：直写槽收口为真实异常
     return;
   }
   int32_t count = vm->stackTop - base;
@@ -62,15 +63,13 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
   }
   if (co->state == MS_CORO_RUNNING) {  // 重入恢复（next 自身）：精确报错替代深度递归后的 StackOverflow
     snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: generator already executing");
-    vm->errLine = -1;
-    vm->hasError = true;
+    msVmRaiseFromSlot(vm, -1);  // T023 Task 4：直写槽收口为真实异常（errLine=-1 语义保持）
     return false;
   }
   if (vm->callDepth >= MS_VM_MAX_CALL_DEPTH) {  // 复用 T018 C 层重入守卫
     snprintf(vm->errMsg, sizeof(vm->errMsg), "StackOverflowError: call nesting limit exceeded (%d)",
              MS_VM_MAX_CALL_DEPTH);
-    vm->errLine = -1;
-    vm->hasError = true;
+    msVmRaiseFromSlot(vm, -1);  // T023 Task 4：直写槽收口为真实异常（errLine=-1 语义保持）
     return false;
   }
   if (!msVmPush(vm, msValueObj(&co->head))) {  // 被调槽：协程自身（YIELD 结果写回处；亦是 GC root）

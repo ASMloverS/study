@@ -9,16 +9,18 @@
 #include "obj/obj_string.h"
 #include "obj/unicode_case.h"
 #include "scanner/unicode_table.h"
+#include "vm/errors.h"
 #include "vm/vm.h"
 
 // ---- 公共助手 ----
 
+// T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常（幂等护栏：hasError 已置不重复 raise）
 static void methodError(MsVM* vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);  // native 无行号语境：-1
 }
 
 // 接收者（CALL_METHOD/GET_ATTR 已保证 string，无需再验；惰性 runeIndex 需可写）

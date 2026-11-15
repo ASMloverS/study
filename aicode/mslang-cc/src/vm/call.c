@@ -8,15 +8,18 @@
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "obj/slab.h"
+#include "vm/errors.h"
 #include "vm/generator.h"
 #include "vm/ic.h"
 
+// T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常（幂等护栏：hasError 已置不重复 raise）；
+// 调用方持指令偏移者按站点覆写 errLine（本文件无行号语境，恒 -1）
 static void callErr(MsVM* vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);
 }
 
 bool msVmSetupCall(MsVM* vm, int32_t argc) {

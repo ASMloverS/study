@@ -11,14 +11,16 @@
 #include "obj/obj_map.h"
 #include "obj/obj_tuple.h"
 #include "vm/dunder.h"
+#include "vm/errors.h"
 #include "vm/vm.h"
 
+// T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常（幂等护栏：hasError 已置不重复 raise）
 static void methodError(MsVM* vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);  // native 无行号语境：-1
 }
 
 static MsObjMap* recvMap(const MsValue* args) {

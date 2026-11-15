@@ -2,6 +2,7 @@
 // Task 2：异常实例语义（构造 msg、str/repr 形态、.str()/.repr() 回退、优先序）
 // Task 2 review：msg 链深度限幅回归 + 形态优先序/实参校验钉测
 // Task 3：throw 编译 + raise/unwind + trace 挂载（uncaught 形态；catch 形态归 Task 5）
+// Task 4：native 层错误宏收口——直写槽起源（bErr 等）同产真实异常（C 面 curExc 钉测）
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -275,6 +276,104 @@ TEST(errorUnwindResumeCatch) {  // C1 回归：RUNTIME_ERROR → unwind-resume �
   chunkFree(&c);
 }
 
+// C 面直驱（Task 4）：scan→…→run 后不拆 VM——curExc 归调用方断言；false = 编译失败（资源已清）
+static bool runSrcKeepVm(const char* src, MsVM* vm, Chunk* c, AstArena* arena) {
+  astArenaInit(arena);
+  MsDiagSink diags = {0};
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "native_exc.ms", arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  if (mod == NULL) {
+    astArenaDestroy(arena);
+    return false;
+  }
+  Binder b;
+  binderInit(&b, arena, "native_exc.ms", &diags);
+  binderBind(&b, mod);
+  binderDestroy(&b);
+  if (!compilerCompile(mod, c, "native_exc.ms", &diags)) {
+    astArenaDestroy(arena);
+    return false;
+  }
+  msVmInit(vm);
+  FILE* f = tmpfile();
+  vm->out = f;
+  msVmRun(vm, c);
+  return true;
+}
+
+static void runSrcKeepVmClean(MsVM* vm, Chunk* c, AstArena* arena) {
+  fclose(vm->out);
+  msVmFree(vm);
+  chunkFree(c);
+  astArenaDestroy(arena);
+}
+
+TEST(nativeErrorRaisesRealException) {  // 旧形态回归（无 try 编译）：errMsg 针 + 抛点行号保持
+  RunResult r = runSrc("print(1 / 0)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "ArithmeticError: division by zero") != NULL);
+  EXPECT_EQ(ctx, 1, r.errLine);
+  free(r.out);
+}
+
+TEST(nativeErrorMissingKeyText) {  // 缺键 KeyError 文案保持（fixture key_err 同针）
+  RunResult r = runSrc("var m = {}\nprint(m[\"k\"])\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "KeyError") != NULL);
+  free(r.out);
+}
+
+TEST(nativeExcInstanceOpPath) {  // C 面：OP 路径（除零 RUNTIME_ERROR）→ curExc 真实例 + 类/msg 钉
+  MsVM vm;
+  Chunk c;
+  AstArena arena;
+  if (!runSrcKeepVm("print(1 / 0)\n", &vm, &c, &arena)) {
+    EXPECT(ctx, false);  // 编译失败钉红
+    return;
+  }
+  EXPECT(ctx, vm.hasError);
+  EXPECT(ctx, msIsInstance(&vm.curExc));
+  if (msIsInstance(&vm.curExc)) {
+    MsObjInstance* inst = (MsObjInstance*)vm.curExc.as.obj;
+    EXPECT(ctx, inst->klass == vm.excClasses[MS_EXC_ARITH]);  // 槽前缀 "ArithmeticError" 分类
+    MsObjString* mn = msInternBytes(&vm, "msg", 3);
+    MsValue mv;
+    EXPECT(ctx, mn != NULL && msShapeFieldGet(inst, mn, &mv));
+    EXPECT(ctx, msIsString(&mv) && ((const MsObjString*)mv.as.obj)->byteLen == 16 &&
+                     memcmp(((const MsObjString*)mv.as.obj)->bytes, "division by zero", 16) == 0);
+  }
+  EXPECT(ctx, strstr(vm.errMsg, "ArithmeticError: division by zero") != NULL);
+  EXPECT_EQ(ctx, 1, vm.errLine);
+  runSrcKeepVmClean(&vm, &c, &arena);
+}
+
+TEST(nativeBerrRaisesRealException) {  // C 面：bErr 直写槽起源（range 类型错）→ 同产真实异常（Task 4 切换钉）
+  MsVM vm;
+  Chunk c;
+  AstArena arena;
+  if (!runSrcKeepVm("range(\"x\")\n", &vm, &c, &arena)) {
+    EXPECT(ctx, false);  // 编译失败钉红
+    return;
+  }
+  EXPECT(ctx, vm.hasError);
+  EXPECT(ctx, msIsInstance(&vm.curExc));  // 切换前：直写槽不 raise，curExc nil → 本用例即红
+  if (msIsInstance(&vm.curExc)) {
+    MsObjInstance* inst = (MsObjInstance*)vm.curExc.as.obj;
+    EXPECT(ctx, inst->klass == vm.excClasses[MS_EXC_TYPE_ERROR]);
+    MsObjString* mn = msInternBytes(&vm, "msg", 3);
+    MsValue mv;
+    EXPECT(ctx, mn != NULL && msShapeFieldGet(inst, mn, &mv));
+    EXPECT(ctx, msIsString(&mv) && ((const MsObjString*)mv.as.obj)->byteLen == 27 &&
+                     memcmp(((const MsObjString*)mv.as.obj)->bytes, "range arguments must be int", 27) == 0);
+  }
+  EXPECT(ctx, strstr(vm.errMsg, "TypeError: range arguments must be int") != NULL);
+  EXPECT_EQ(ctx, -1, vm.errLine);  // native 无行号语境：-1 保持
+  runSrcKeepVmClean(&vm, &c, &arena);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -300,6 +399,10 @@ int main(int argc, char** argv) {
       throwTraceLines,
       throwTraceAttached,
       errorUnwindResumeCatch,
+      nativeErrorRaisesRealException,
+      nativeErrorMissingKeyText,
+      nativeExcInstanceOpPath,
+      nativeBerrRaisesRealException,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

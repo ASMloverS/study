@@ -14,8 +14,9 @@
 #include "obj/obj_string.h"
 #include "vm/call.h"
 #include "vm/class_ops.h"
+#include "vm/errors.h"
 
-// 错误槽快捷（不覆盖已置错误）
+// 错误槽快捷（不覆盖已置错误）；T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常
 static void duErr(MsVM* vm, const char* fmt, ...) {
   if (vm->hasError) {
     return;
@@ -24,7 +25,7 @@ static void duErr(MsVM* vm, const char* fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);  // native 无行号语境：-1
 }
 
 bool msDunderFind(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,

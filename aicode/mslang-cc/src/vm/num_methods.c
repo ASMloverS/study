@@ -8,13 +8,15 @@
 
 #include "obj/obj_bigint.h"
 #include "obj/obj_string.h"
+#include "vm/errors.h"
 
+// T023 Task 4：errMsg 先行后 raiseFromSlot 收口为真实异常（幂等护栏：hasError 已置不重复 raise）
 static void methodError(MsVM* vm, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(vm->errMsg, sizeof(vm->errMsg), fmt, ap);
   va_end(ap);
-  vm->hasError = true;
+  msVmRaiseFromSlot(vm, -1);  // native 无行号语境：-1
 }
 
 // i64 → base 字符串（2/8/10/16；负数 '-'）

@@ -195,12 +195,25 @@ void msVmRaiseFromSlot(MsVM* vm, int32_t errLine) {
   msVmRaise(vm, &v);
 }
 
+// 兜底物化（Task 4）：直接置槽来源（msVmPush 溢出、obj_* 残留直写等未 raise 路径）在 unwind
+// 续行前构造真实异常——防 catch/finally 绑定 nil。幂等护栏放行条件：hasError 置位但 curExc 为 nil。
+// 极端 OOM 下 raiseFromSlot 内部失败（hasError 复置、errMsg 更新）→ curExc 仍 nil 续走：可接受
+//（resume 绑 nil 仅于堆彻底耗尽场景，errMsg 兜底直报语义不变）
+static void materializeExcIfNeeded(MsVM* vm) {
+  if (vm->hasError && msIsNil(&vm->curExc)) {
+    vm->hasError = false;  // 临时清 hasError 借道 raiseFromSlot 分类/实例化（其护栏以 hasError 为准）
+    msVmRaiseFromSlot(vm, vm->errLine);
+  }
+}
+
 // unwind 主循环：自顶帧向 entry 搜索 try 记录（catch 匹配不弹记录、置 inCatch 相位——防自捕获循环；
 // 记录弹出纪律：编译码 POP_TRY（try/catch 体尾）+ VM 于 inCatch 再抛与 finally 直入路径弹）。
-// 本帧无可用记录：defers（Task 7 实装，此处恒空表）→ 闭合 upvalue → 弹帧；弹穿 entry = uncaught
+// 本帧无可用记录：defers（Task 7 实装，此处恒空表）→ 闭合 upvalue → 弹帧；弹穿 entry = uncaught。
+// 每轮顶先物化 nil-curExc（直写槽来源）——物化结果跨轮存活（curExc 非 nil 后不再触发）
 void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t* outStackTop) {
   *resumed = false;
   while (vm->frameCount >= entry) {
+    materializeExcIfNeeded(vm);
     MsFrame* frame = &vm->frames[vm->frameCount - 1];
     while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase == frame->base) {
       MsTryRecord* rec = &vm->tryStack[vm->tryCount - 1];
