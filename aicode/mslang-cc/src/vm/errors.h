@@ -32,8 +32,9 @@ typedef enum {
   MS_EXC__COUNT,
 } MsExcKind;
 
-// vm.h 定长 excClasses[19] 与枚举计数互钉（改动须两侧同步）
-_Static_assert(MS_EXC__COUNT == 19, "MsVM.excClasses capacity must match MsExcKind count");
+// vm.h excClasses 定长与枚举计数互钉（sizeof 实测 MsVM 字段——改任一侧即编译期炸出）
+_Static_assert(sizeof(((MsVM*)0)->excClasses) / sizeof(MsObjClass*) == MS_EXC__COUNT,
+               "excClasses capacity must track MsExcKind");
 
 // try 记录（vm->tryStack 元素；纯整数无 GC 值——GC 无需标记）
 typedef struct MsTryRecord {
@@ -45,7 +46,7 @@ typedef struct MsTryRecord {
   bool inCatch;           // 已进入 catch 相位（此间再抛 → 直入 finally，防自捕获循环）
 } MsTryRecord;
 
-bool msExceptionsEnsure(MsVM* vm);  // 惰性构建 19 类（幂等：excClasses[0] 非空即真）；OOM false（errMsg 置）
+bool msExceptionsEnsure(MsVM* vm);  // 惰性构建 19 类（幂等：excClasses[0] 非空即真）；OOM false（errMsg + hasError 置）
 // 类名 → 内置类（惰性 ensure；未命中 NULL 不置错误）
 MsObjClass* msExcClassByName(MsVM* vm, const char* name, int32_t len);
 // MRO 含内置 Error（异常类判定；klass/mro NULL 安全；未 ensure 恒 false）

@@ -37,9 +37,11 @@ static const struct {
     {MS_EXC_ASSERT, "AssertionError", MS_EXC_ERROR},
 };
 
-// OOM 统一收口：仅写 errMsg 不置 hasError（调用方翻译置位，同 msValueAdd 契约）
+// OOM 统一收口：置 hasError + errMsg——错误路径不恢复 stackTop，若仅写 errMsg 则 builtins 回查
+// 按未命中放行后函数表命中续跑，遗留栈 root 错位操作数栈；置位后 PRE_DISPATCH 即刻中止，脏栈随之废弃
 static bool failOom(MsVM* vm) {
   snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+  vm->hasError = true;
   return false;
 }
 
@@ -97,7 +99,7 @@ bool msExceptionsEnsure(MsVM* vm) {
 
 MsObjClass* msExcClassByName(MsVM* vm, const char* name, int32_t len) {
   if (!msExceptionsEnsure(vm)) {
-    return NULL;  // OOM errMsg 已置（builtins 回查按未命中放行，调用方报错）
+    return NULL;  // OOM 槽已置（hasError）：builtins 按未命中放行，PRE_DISPATCH 即刻中止整场 run
   }
   for (int i = 0; i < MS_EXC__COUNT; i++) {  // excClasses[i]->name 即名字表（intern 串）
     MsObjClass* c = vm->excClasses[i];

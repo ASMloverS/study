@@ -63,7 +63,7 @@ typedef struct MsFrame {
   int32_t base;  // 帧值栈基
   MsObjClosure* closure;  // 执行中闭包（LOAD/STORE_UPVAL 与 CLOSURE 间接捕获宿主；普通函数帧 NULL）
   MsIcSlot* ic;  // 帧 chunk 的 IC 块基址（创建时装配；NULL = 恒慢路径）
-  struct MsObjList* defers;  // T023：帧 defer 调度表（vm/errors.h 管理；NULL = 无）
+  struct MsObjList* defers;  // T023：帧 defer 调度表（vm/errors.h 管理；NULL = 无；生成器挂起须随 try 记录一并迁移/清理——Task 7/8）
 } MsFrame;
 
 struct GcHeap;  // gc/gc.h；msVmInit 创建、msVmFree 销毁
