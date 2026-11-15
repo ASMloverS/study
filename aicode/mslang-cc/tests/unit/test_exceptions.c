@@ -190,7 +190,7 @@ TEST(throwTraceAttached) {  // C 面：uncaught 后 curExc 实例带 trace（lis
   AstArena arena;
   astArenaInit(&arena);
   Parser p;
-  parserInit(&p, src, (int32_t)strlen(src), "t.ms", &arena, &diags);
+  parserInit(&p, src, (int32_t)strlen(src), "trace_check.ms", &arena, &diags);  // 独立名：实钉 Chunk.file 回填
   AstNode* mod = parserParseModule(&p);
   EXPECT(ctx, mod != NULL);
   if (mod == NULL) {
@@ -198,11 +198,11 @@ TEST(throwTraceAttached) {  // C 面：uncaught 后 curExc 实例带 trace（lis
     return;
   }
   Binder b;
-  binderInit(&b, &arena, "t.ms", &diags);
+  binderInit(&b, &arena, "trace_check.ms", &diags);
   binderBind(&b, mod);
   binderDestroy(&b);
   Chunk c;
-  EXPECT(ctx, compilerCompile(mod, &c, "t.ms", &diags));
+  EXPECT(ctx, compilerCompile(mod, &c, "trace_check.ms", &diags));
   MsVM vm;
   msVmInit(&vm);
   FILE* f = tmpfile();
@@ -220,15 +220,59 @@ TEST(throwTraceAttached) {  // C 面：uncaught 后 curExc 实例带 trace（lis
     EXPECT_EQ(ctx, 3, trace->count);  // inner + outer + 模块帧
     if (trace->count == 3) {
       MsObjString* first = (MsObjString*)trace->items[0].as.obj;
-      EXPECT(ctx, (int)first->byteLen == 12 && memcmp(first->bytes, "t.ms:2:inner", 12) == 0);
+      EXPECT(ctx, (int)first->byteLen == 22 && memcmp(first->bytes, "trace_check.ms:2:inner", 22) == 0);
       MsObjString* last = (MsObjString*)trace->items[2].as.obj;
-      EXPECT(ctx, (int)last->byteLen == 15 && memcmp(last->bytes, "t.ms:5:<module>", 15) == 0);
+      EXPECT(ctx, (int)last->byteLen == 25 && memcmp(last->bytes, "trace_check.ms:5:<module>", 25) == 0);
     }
   }
   msVmFree(&vm);
   chunkFree(&c);
   fclose(f);
   astArenaDestroy(&arena);
+}
+
+TEST(errorUnwindResumeCatch) {  // C1 回归：RUNTIME_ERROR → unwind-resume 续跑（手工字节码驱动 catch）
+  // PUSH_TRY(catch,0,0) / 1 0 DIV（除零 → RUNTIME_ERROR 收口）→ catch: SWAP 后 print(异常) RETURN
+  // （resume 预压异常值为栈底实参；CALL 约定 [callee, a1..an] 故 SWAP 调序）。
+  // 旧 bug（switch 形态宏尾 NEXT=break 绑 do-while 落穿处理体尾）会向截断栈压脏值 → 输出错乱
+  Chunk c;
+  chunkInit(&c, "main", 4);
+  int32_t kOne = chunkAddConstInt(&c, 1);
+  int32_t kZero = chunkAddConstInt(&c, 0);
+  int32_t kPrint = chunkAddConstText(&c, CONST_STRING, "print", 5);
+  chunkEmitOp(&c, OP_PUSH_TRY, 1);
+  chunkEmitByte(&c, 9);  // catch 偏移（下方布局）
+  chunkEmitByte(&c, 0);  // 无 finally
+  chunkEmitByte(&c, 0);  // stateSlot（finally 路径专用，此处不触）
+  chunkEmitOp(&c, OP_LOAD_CONST, 1);
+  chunkEmitByte(&c, (ms_u8)kOne);
+  chunkEmitOp(&c, OP_LOAD_CONST, 1);
+  chunkEmitByte(&c, (ms_u8)kZero);
+  chunkEmitOp(&c, OP_BINARY_DIV, 1);  // 偏移 8：除零 → ArithmeticError
+  chunkEmitOp(&c, OP_LOAD_GLOBAL, 1);  // 偏移 9：catch 体
+  chunkEmitByte(&c, (ms_u8)kPrint);
+  chunkEmitOp(&c, OP_SWAP, 1);  // [exc, print] → [print, exc]
+  chunkEmitOp(&c, OP_CALL, 1);
+  chunkEmitByte(&c, 1);  // argc = 1（实参 = resume 预压的异常值）
+  chunkEmitByte(&c, 0);
+  chunkEmitOp(&c, OP_LOAD_NIL, 1);
+  chunkEmitOp(&c, OP_RETURN, 1);
+  MsVM vm;
+  msVmInit(&vm);
+  FILE* f = tmpfile();
+  vm.out = f;
+  msVmRun(&vm, &c);
+  EXPECT(ctx, !vm.hasError);
+  long len = ftell(f);
+  char* out = malloc((size_t)len + 1);
+  fseek(f, 0, SEEK_SET);
+  size_t got = fread(out, 1, (size_t)len, f);
+  out[got] = '\0';
+  EXPECT_STREQ(ctx, "ArithmeticError: division by zero\n", out);
+  free(out);
+  fclose(f);
+  msVmFree(&vm);
+  chunkFree(&c);
 }
 
 int main(int argc, char** argv) {
@@ -255,6 +299,7 @@ int main(int argc, char** argv) {
       throwSyntaxGuard,
       throwTraceLines,
       throwTraceAttached,
+      errorUnwindResumeCatch,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

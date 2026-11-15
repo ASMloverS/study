@@ -629,10 +629,14 @@ void msVmRunFrames(MsVM* vm) {
   } while (0)
 
 // T023：dispatch 层错误点唯一收口——errMsg 置文 + 真实异常实例化（前缀分类）+ unwind-resume。
-// 注意：宏尾 NEXT() 使控制流永不落穿——switch 形态 NEXT=break，禁止在 C 循环体内直用（须先出循环）
+// 尾跳经 ERROR_RESUME_NEXT()：switch 形态 NEXT=break 会绑住本宏 do-while（落穿处理体尾）——标签直跳；
+// computed-goto 形态 NEXT 尾即真 goto 不落穿。C 循环体内仍禁直用（须先出循环）
 #define RUNTIME_ERROR(...)                                             \
   do {                                                                 \
     snprintf(vm->errMsg, sizeof(vm->errMsg), __VA_ARGS__);             \
+    frame = &vm->frames[vm->frameCount - 1];                           \
+    frame->ip = ip; /* 顶帧行号同步：trace[0] = 错误点（post-operand ip，同 OP_THROW 约定；*/ \
+                     /* frame 先重取——嵌套执行可搬移 frames，C 局部旧值禁直写）*/          \
     if (!msVmRaiseUnwind(vm, entry, chunkLineAt(chunk, instrOff), &unwIp_, &unwTop_)) { \
       goto dispatchExit;                                               \
     }                                                                  \
@@ -642,7 +646,7 @@ void msVmRunFrames(MsVM* vm) {
     code = chunk->code;                                                \
     consts = chunk->consts;                                            \
     ip = unwIp_;                                                       \
-    NEXT();                                                            \
+    ERROR_RESUME_NEXT();                                               \
   } while (0)
 
 // READ_OPERAND(k)：EXT 链拼接操作数（const/jump），读后清零累积器
@@ -764,14 +768,19 @@ void msVmRunFrames(MsVM* vm) {
     PRE_DISPATCH();          \
     goto *dispatchTable[op]; \
   } while (0)
+#define ERROR_RESUME_NEXT() NEXT()  // T023：NEXT 尾即真 goto——宏 do-while 内不落穿
 #define TRAP_DEFAULT() L_TRAP:
   PRE_DISPATCH();
   goto *dispatchTable[op];
 #else
 #define OPCODE(opname) case opname:
 #define NEXT() break
+// T023：RUNTIME_ERROR 宏尾续跑专用——NEXT=break 会绑住宏体 do-while 落穿处理体尾，故标签直跳
+// 回循环顶重走 PRE_DISPATCH 于新 ip（continue 同病：亦绑 do-while）
+#define ERROR_RESUME_NEXT() goto dispatchResume_
 #define TRAP_DEFAULT() default:
   for (;;) {
+  dispatchResume_:  // T023：resume 续跑点（RUNTIME_ERROR 宏尾跳入）
     PRE_DISPATCH();
     switch (op) {
 #endif
@@ -1671,7 +1680,8 @@ void msVmRunFrames(MsVM* vm) {
           // 子类同名字段默认遮蔽基类；未声明默认即 nil。
           // GC：inst 在栈 root，fname 经 mc ← klass->mro ← inst->klass 可达（分配窗口安全）
           int32_t mroCount = klass->mro != NULL ? klass->mro->count : 0;  // 防御：脚本类恒经 INHERIT_INIT
-          for (int32_t mi = 0; mi < mroCount; mi++) {
+          bool fieldOom = false;  // RUNTIME_ERROR 尾含 ERROR_RESUME_NEXT()：循环内禁直用，出循环收口
+          for (int32_t mi = 0; mi < mroCount && !fieldOom; mi++) {
             MsObjClass* mc = (MsObjClass*)klass->mro->items[mi].as.obj;
             for (int32_t i = 0; i < mc->fieldNames->count; i++) {
               MsObjString* fname = (MsObjString*)mc->fieldNames->items[i].as.obj;
@@ -1683,9 +1693,13 @@ void msVmRunFrames(MsVM* vm) {
               MsValue key = msValueObj(&fname->head);
               (void)msObjMapGet(mc->fieldDefaults, &key, &dflt);  // 未命中保持 nil
               if (!msShapeFieldSet(vm, inst, fname, &dflt)) {
-                RUNTIME_ERROR("RuntimeError: out of memory");
+                fieldOom = true;
+                break;
               }
             }
+          }
+          if (fieldOom) {
+            RUNTIME_ERROR("RuntimeError: out of memory");
           }
           MsObjString* initName = msInternBytes(vm, "__init__", 8);
           if (initName == NULL) {
@@ -1779,7 +1793,9 @@ void msVmRunFrames(MsVM* vm) {
             vm->stack[vm->stackTop - argc - 1] = recv;  // callee 槽改写为接收者，args 原位
             MsValue r = fn(vm, argc + 1, &vm->stack[vm->stackTop - argc - 1]);
             if (vm->hasError) {
-              goto dispatchExit;
+              // T023：native 直写槽或内部 raise（可经 msVmCallValue 嵌套）→ 外层捕获可续跑
+              UNWIND_OR_EXIT();
+              NEXT();  // resume：native 结果压栈跳过（失败无结果）
             }
             vm->stackTop -= argc + 1;
             msVmPush(vm, r);
@@ -2160,6 +2176,11 @@ void msVmRunFrames(MsVM* vm) {
         MsValue ret = pop(vm);
         MsFrame* cur = &vm->frames[vm->frameCount - 1];
         int32_t base = cur->base;
+        // T023 防御：弹本帧 try 记录（编译器 Task 5/6 发射 POP_TRY 配对；此处兜早退/穿透路径残留
+        // ——防 frameBase 复用错配。错误路径不经此（PRE_DISPATCH 已中止），unwind 自行弹帧无双重弹）
+        while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase >= cur->base) {
+          vm->tryCount--;
+        }
         msVmCloseUpvalues(vm, &vm->stack[base]);  // 帧返回：闭合其全部仍开放 upvalue（T018 §6）
         vm->frameCount--;
         if (vm->frameCount == 0) {  // 模块帧：返回值弃置，栈归零
@@ -2199,10 +2220,15 @@ void msVmRunFrames(MsVM* vm) {
           }
           NEXT();
         }
+        bool basesOom = false;  // RUNTIME_ERROR 尾含 ERROR_RESUME_NEXT()：循环内禁直用，出循环收口
         for (int32_t i = 0; i < n; i++) {  // bases 先拷贝（listPush 为 malloc 路径无 GC 点；源槽未动）
           if (!msObjListPush(vm, klass->bases, vm->stack[vm->stackTop - n + i])) {
-            RUNTIME_ERROR("RuntimeError: out of memory");
+            basesOom = true;
+            break;
           }
+        }
+        if (basesOom) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
         }
         vm->stack[vm->stackTop - n] = msValueObj(&klass->head);  // 类占 b1 槽（即刻 root）
         vm->stackTop -= n - 1;  // [b1..bn] → [class]：净弹 n-1（类留栈顶）
@@ -2593,6 +2619,10 @@ void msVmRunFrames(MsVM* vm) {
             MS_ARRAY_PUSH(co->links, co->linkCount, co->linkCap, link);
           }
         }
+        // T023 防御：弹挂起帧 try 记录（Task 8 换真实迁移——挂起跨 yield 捕获；此前防 frameBase 复用错配）
+        while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase >= cur->base) {
+          vm->tryCount--;
+        }
         msVmCloseUpvalues(vm, &vm->stack[cur->base]);
         vm->frameCount--;
         *coroSlot = v;  // 值覆盖协程槽（协程经调用方变量/迭代槽保活；覆盖至退出间无分配点）
@@ -2949,7 +2979,9 @@ void msVmRunFrames(MsVM* vm) {
         NEXT();
       }
 
-      OPCODE(OP_PUSH_TRY) {  // T023：<t catch> <t finally> <u8 stateSlot>（发射方 Task 5；防御接线）
+      OPCODE(OP_PUSH_TRY) {  // T023：<t catch> <t finally> <u8 stateSlot>（发射方 Task 5；防御接线）。
+        // 操作数暂差：handler 读 3 操作数（jump+jump+u8 stateSlot），msOpLayouts 仍记 OPL_JUMP_JUMP
+        // ——Task 5 发射方落地时一并补 OPL_JUMP_JUMP_U8 布局与表项
         READ_OPERAND(catchT);
         READ_OPERAND(finT);
         ms_u8 stateSlot = code[ip++];

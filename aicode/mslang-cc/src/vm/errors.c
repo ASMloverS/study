@@ -100,8 +100,11 @@ bool msExcAttachTrace(MsVM* vm, MsObjInstance* inst) {
       }
       char buf[512];  // C 局部过分配窗口：inst/trace 已栈 root
       int n = snprintf(buf, sizeof(buf), "%.*s:%d:%.*s",
-                       c->fileLen > 0 ? c->fileLen : 4, c->fileLen > 0 ? c->file : "t.ms",
+                       c->fileLen > 0 ? c->fileLen : 9, c->fileLen > 0 ? c->file : "<unknown>",
                        line > 0 ? line : 0, fnLen, fn);
+      if (n >= (int)sizeof(buf)) {
+        n = (int)sizeof(buf) - 1;  // snprintf 返回欲写长度：截断防御（避免过读 buf）
+      }
       MsObjString* s = msObjStringNew(vm, buf, n);
       if (s == NULL || !msObjListPush(vm, trace, msValueObj(&s->head))) {  // push 非 GC 点（obj_list.c）
         ok = false;
