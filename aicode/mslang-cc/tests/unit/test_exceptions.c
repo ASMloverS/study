@@ -1,5 +1,6 @@
 // T023：异常系统单测（Task 1）：内置异常类树构建 + builtin/脚本名查找 + GC 压力常驻
 // Task 2：异常实例语义（构造 msg、str/repr 形态、.str()/.repr() 回退、优先序）
+// Task 2 review：msg 链深度限幅回归 + 形态优先序/实参校验钉测
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -99,6 +100,54 @@ TEST(excSubclassStrPrecedence) {  // 自定义 __str__ 覆盖异常默认形态�
   free(r.out);
 }
 
+TEST(excUserReprPrecedence) {  // repr 侧用户 __repr__ 优先于异常形态（06 §5 序对侧不回退）
+  RunResult r = runSrc(
+      "class W2 : Error { func __repr__() { return \"R!\" } }\n"
+      "print(repr(W2(\"m\")))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "R!\n", r.out);
+  free(r.out);
+}
+
+TEST(excNonStringMsg) {  // 非 string msg：str 形态按值转换
+  RunResult r = runSrc("print(str(ValueError(42)))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "ValueError: 42\n", r.out);
+  free(r.out);
+}
+
+TEST(excNestedMsgForm) {  // 一层嵌套 msg：内层异常自身走 str 形态（截断前基线）
+  RunResult r = runSrc("print(str(ValueError(ValueError(\"x\"))))\n");
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "ValueError: ValueError: x\n", r.out);
+  free(r.out);
+}
+
+TEST(excMethodFallbackArity) {  // .str() 回退实参数校验：拒绝多参
+  RunResult r = runSrc("ValueError(\"b\").str(1)\n");
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "ArgumentError") != NULL);
+  free(r.out);
+}
+
+TEST(excSelfMsgCycle) {  // msg 自引用：深度预算截断，不爆 C 栈（review I-1 回归）
+  RunResult r = runSrc("var e = Error(\"x\")\ne.msg = e\nprint(e)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT(ctx, strncmp(r.out, "Error: Error:", 13) == 0);
+  EXPECT(ctx, strstr(r.out, "[...]") != NULL);
+  EXPECT(ctx, strstr(r.out, "Error: [...]\n") != NULL);  // 末级截断形态收尾
+  free(r.out);
+}
+
+TEST(excDeepMsgChain) {  // 5000 层嵌套 msg：截断标记，不爆 C 栈（review I-1 回归）
+  RunResult r = runSrc("var e = Error(\"deep\")\nfor i in range(5000) { e = Error(e) }\nprint(e)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT(ctx, strstr(r.out, "[...]") != NULL);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -112,6 +161,12 @@ int main(int argc, char** argv) {
       excReprForm,
       excCustomSubclass,
       excSubclassStrPrecedence,
+      excUserReprPrecedence,
+      excNonStringMsg,
+      excNestedMsgForm,
+      excMethodFallbackArity,
+      excSelfMsgCycle,
+      excDeepMsgChain,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

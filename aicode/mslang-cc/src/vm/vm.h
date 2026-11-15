@@ -159,5 +159,8 @@ MsValue msValueFromConst(MsVM* vm, const ConstEntry* e, bool* okOut);  // BIGINT
 // OOM 返回 NULL 不置错误槽（调用方处理）；list 递归构建期间产物经 VM 栈 root（D10 GC 纪律）
 MsObjString* msValueStrForm(MsVM* vm, const MsValue* v);
 MsObjString* msValueReprForm(MsVM* vm, const MsValue* v);
+// 深度携带入口（T023）：异常 msg 链形态递归（errors.c 消费）；depth 计入 MS_FORM_MAX_DEPTH 预算
+MsObjString* msValueStrFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
+MsObjString* msValueReprFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
 
 #endif  // INCLUDE_MS_VM_VM_H_

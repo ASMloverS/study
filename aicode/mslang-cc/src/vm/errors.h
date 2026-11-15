@@ -53,10 +53,11 @@ MsObjClass* msExcClassByName(MsVM* vm, const char* name, int32_t len);
 bool msExcIsExceptionClass(const MsVM* vm, const MsObjClass* klass);
 
 // 异常实例 str 形态（07 §4）："TypeName: msg"（msg 缺失/nil → "TypeName: nil"）
-// inst 由调用方 root（instanceStrForm 纪律）；OOM/栈溢出 NULL（错误槽收口契约）
-MsObjString* msExcStrForm(MsVM* vm, const struct MsObjInstance* inst);
-// 异常实例 repr 形态（07 §4）："TypeName(msgRepr)"（msg repr 形态；缺失/nil → nil）
-MsObjString* msExcReprForm(MsVM* vm, const struct MsObjInstance* inst);
+// 前置：inst 由调用方 root 且 klass/klass->name 非空（instanceStrForm 调用面已保证）；
+// msg 形态按 depth+1 计入 MS_FORM_MAX_DEPTH 预算；NULL = OOM（不置槽，调用方翻译）或内部栈溢出（槽已置）
+MsObjString* msExcStrForm(MsVM* vm, const struct MsObjInstance* inst, int32_t depth);
+// 异常实例 repr 形态（07 §4）："TypeName(msgRepr)"（msg repr 形态；缺失/nil → nil）；契约同上
+MsObjString* msExcReprForm(MsVM* vm, const struct MsObjInstance* inst, int32_t depth);
 
 // 实例 trace 字段已存在则 true（首抛挂 trace、重抛保留）
 bool msExcHasTrace(const struct MsObjInstance* inst);

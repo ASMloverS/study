@@ -727,10 +727,29 @@ static MsObjString* instFormResult(MsVM* vm, const MsObjInstance* inst, const ch
   return (MsObjString*)r->as.obj;
 }
 
+// 深度限幅（T014 review）：SET_INDEX 落地后自引用/深嵌套可构造，超限层级渲染 `[...]`/`(...)`/`{...}`
+// （同 Python 循环 repr 形态；list/tuple/map 容器共用；T023 异常 msg 链同入预算）
+#define MS_FORM_MAX_DEPTH 100
+
+// 异常 msg 链截断形态（T023 review I-1）：msg 自引用/深嵌套超限时 msg 部分渲染 "[...]"
+// （容器同款标记）；类名段截断钳制同 classForm
+static MsObjString* excTruncForm(MsVM* vm, const MsObjInstance* inst, bool strSide) {
+  char buf[96];
+  const MsObjClass* c = inst->klass;
+  int len = strSide ? snprintf(buf, sizeof(buf), "%.*s: [...]", (int)c->name->byteLen, c->name->bytes)
+                    : snprintf(buf, sizeof(buf), "%.*s([...])", (int)c->name->byteLen, c->name->bytes);
+  if (len < 0 || len >= (int)sizeof(buf)) {
+    len = (int)sizeof(buf) - 1;
+  }
+  return msObjStringNew(vm, buf, len);
+}
+
 // 实例形态（T021，06 §5；T023 异常态）：str 侧 __str__ → 异常形态 → __repr__ → 默认；
-// repr 侧 __repr__ → 异常形态 → 默认。异常形态（07 §4）压过 __repr__/默认，不敌用户 __str__/__repr__。
-// v 由调用方持有处 root（既有形态纪律）；__str__/__repr__ 调用经 msDunderInvoke 自 root
-static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool strSide) {
+// repr 侧 __repr__ → 异常形态 → 默认。异常形态（07 §4）不敌本侧用户 dunder（str 侧 __str__、
+// repr 侧 __repr__）；压过对侧回退与默认形态。
+// v 由调用方持有处 root（既有形态纪律）；__str__/__repr__ 调用经 msDunderInvoke 自 root；
+// depth 跨异常 msg 链累计（msg 形态 = depth+1），与容器共用 MS_FORM_MAX_DEPTH 预算
+static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool strSide, int32_t depth) {
   MsValue r;
   if (strSide) {
     MsDuStatus du = msDunderInvoke(vm, inst, "__str__", 7, NULL, 0, &r);
@@ -741,7 +760,10 @@ static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool st
       return instFormResult(vm, inst, "__str__", &r);
     }
     if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于 __repr__/默认
-      return msExcStrForm(vm, inst);
+      if (depth >= MS_FORM_MAX_DEPTH) {
+        return excTruncForm(vm, inst, true);  // msg 链深嵌套/自引用截断
+      }
+      return msExcStrForm(vm, inst, depth);
     }
   }
   MsDuStatus du = msDunderInvoke(vm, inst, "__repr__", 8, NULL, 0, &r);
@@ -752,14 +774,13 @@ static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool st
     return instFormResult(vm, inst, "__repr__", &r);
   }
   if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于默认
-    return msExcReprForm(vm, inst);
+    if (depth >= MS_FORM_MAX_DEPTH) {
+      return excTruncForm(vm, inst, false);
+    }
+    return msExcReprForm(vm, inst, depth);
   }
   return instanceForm(vm, inst);
 }
-
-// 深度限幅（T014 review）：SET_INDEX 落地后自引用/深嵌套可构造，超限层级渲染 `[...]`/`(...)`/`{...}`
-// （同 Python 循环 repr 形态；list/tuple/map 容器共用）
-#define MS_FORM_MAX_DEPTH 100
 
 static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
 static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
@@ -947,7 +968,7 @@ static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
     if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：__str__ → 异常形态 → __repr__ → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
       if (inst->klass != NULL && inst->klass->name != NULL) {
-        return instanceStrForm(vm, inst, true);
+        return instanceStrForm(vm, inst, true, depth);
       }
     }
   }
@@ -955,7 +976,12 @@ static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
 }
 
 MsObjString* msValueStrForm(MsVM* vm, const MsValue* v) {
-  return strFormDepth(vm, v, 0);
+  return msValueStrFormDepth(vm, v, 0);
+}
+
+// 深度携带公共面（T023）：异常 msg 链递归入口（errors.c 形态消费；depth 计入 MS_FORM_MAX_DEPTH 预算）
+MsObjString* msValueStrFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
+  return strFormDepth(vm, v, depth);
 }
 
 static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
@@ -993,7 +1019,7 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
     if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：repr 侧不走 __str__（06 §5）→ 异常形态 → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
       if (inst->klass != NULL && inst->klass->name != NULL) {
-        return instanceStrForm(vm, inst, false);
+        return instanceStrForm(vm, inst, false, depth);
       }
     }
   }
@@ -1001,7 +1027,12 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
 }
 
 MsObjString* msValueReprForm(MsVM* vm, const MsValue* v) {
-  return reprFormDepth(vm, v, 0);
+  return msValueReprFormDepth(vm, v, 0);
+}
+
+// 深度携带公共面（T023）：同 msValueStrFormDepth（repr 侧）
+MsObjString* msValueReprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
+  return reprFormDepth(vm, v, depth);
 }
 
 // 栈顶 n 个已 root 值 → list（BUILD_LIST 同款 peek 直填 + 收缩；T014 自 str_methods 抽出共用）

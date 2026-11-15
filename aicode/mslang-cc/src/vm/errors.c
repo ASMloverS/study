@@ -36,27 +36,30 @@ static bool excMsgValue(MsVM* vm, const MsObjInstance* inst, MsValue* out) {
 }
 
 // str 形态 "TypeName: msg"：part 先落栈 root（msg 形态构建是分配窗口）；末段 concat 源字节
-// 先拷后分配（obj_string.c 契约）——mf 作 C 局部即安全
-MsObjString* msExcStrForm(MsVM* vm, const struct MsObjInstance* inst) {
+// 先拷后分配（obj_string.c 契约）——mf 作 C 局部即安全；msg 形态按 depth+1 计入深度预算
+// （msg 链超限截断归 instanceStrForm 入口闸，此处纯传递）
+MsObjString* msExcStrForm(MsVM* vm, const MsObjInstance* inst, int32_t depth) {
   MsObjString* part = msObjStringConcat(vm, inst->klass->name, ": ", 2);  // name 经 inst 可达
   if (part == NULL || !msVmPush(vm, msValueObj(&part->head))) {
     return NULL;  // OOM；或 push 置 StackOverflow 槽——错误路径不恢复 stackTop（D10 纪律）
   }
   MsValue msg;
-  MsObjString* mf = excMsgValue(vm, inst, &msg) ? msValueStrForm(vm, &msg) : NULL;  // msg 经 inst 可达
+  MsObjString* mf =
+      excMsgValue(vm, inst, &msg) ? msValueStrFormDepth(vm, &msg, depth + 1) : NULL;  // msg 经 inst 可达
   MsObjString* r = mf != NULL ? msObjStringConcat(vm, part, mf->bytes, (int32_t)mf->byteLen) : NULL;
   vm->stackTop--;  // 弹 part root
   return r;
 }
 
-// repr 形态 "TypeName(msgRepr)"：root 纪律同 msExcStrForm（msg 走 repr 形态：string 带引号转义）
-MsObjString* msExcReprForm(MsVM* vm, const struct MsObjInstance* inst) {
+// repr 形态 "TypeName(msgRepr)"：root/深度纪律同 msExcStrForm（msg 走 repr 形态：string 带引号转义）
+MsObjString* msExcReprForm(MsVM* vm, const MsObjInstance* inst, int32_t depth) {
   MsObjString* part = msObjStringConcat(vm, inst->klass->name, "(", 1);  // name 经 inst 可达
   if (part == NULL || !msVmPush(vm, msValueObj(&part->head))) {
     return NULL;
   }
   MsValue msg;
-  MsObjString* mf = excMsgValue(vm, inst, &msg) ? msValueReprForm(vm, &msg) : NULL;
+  MsObjString* mf =
+      excMsgValue(vm, inst, &msg) ? msValueReprFormDepth(vm, &msg, depth + 1) : NULL;
   MsObjString* mid = mf != NULL ? msObjStringConcat(vm, part, mf->bytes, (int32_t)mf->byteLen) : NULL;
   vm->stackTop--;  // 弹 part root
   return mid != NULL ? msObjStringConcat(vm, mid, ")", 1) : NULL;

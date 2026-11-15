@@ -1696,7 +1696,10 @@ void msVmRunFrames(MsVM* vm) {
             }
             MsValue msg = argc == 1 ? vm->stack[vm->stackTop - 1] : msValueNil();  // args[0] 实时读
             if (!msShapeFieldSet(vm, inst, mn, &msg)) {  // inst/args 均栈 root
-              RUNTIME_ERROR("RuntimeError: out of memory");
+              if (!vm->hasError) {
+                RUNTIME_ERROR("RuntimeError: out of memory");
+              }
+              goto dispatchExit;  // 槽已置（如 StackOverflow：fieldSet 内部 push 失败）
             }
             vm->stackTop -= argc;  // 弹 args（instance 即结果）
             NEXT();
@@ -1975,11 +1978,11 @@ void msVmRunFrames(MsVM* vm) {
             bool wantRepr = consts[k].as.text.len == 4 && memcmp(consts[k].as.text.start, "repr", 4) == 0;
             if (wantStr || wantRepr) {
               if (argc != 0) {
-                RUNTIME_ERROR("ArgumentError: %.*s expects no arguments", (int)consts[k].as.text.len,
-                              consts[k].as.text.start);
+                RUNTIME_ERROR("ArgumentError: %.*s expects no arguments, got %d", (int)consts[k].as.text.len,
+                              consts[k].as.text.start, argc);
               }
-              MsObjString* f =
-                  wantStr ? msValueStrForm(vm, &args[0]) : msValueReprForm(vm, &args[0]);  // recv 栈 root
+              MsValue recv = args[0];  // 值拷贝：形态内部 push 可搬移栈，args 指针不跨分配复用（nativeStr 纪律）
+              MsObjString* f = wantStr ? msValueStrForm(vm, &recv) : msValueReprForm(vm, &recv);  // recv 栈 root
               if (f == NULL) {
                 if (!vm->hasError) {
                   RUNTIME_ERROR("RuntimeError: out of memory");
