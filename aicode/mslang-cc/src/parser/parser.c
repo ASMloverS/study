@@ -6,6 +6,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+// T023：内置异常类名表（07 §2 全树 19 名；与 src/vm/exceptions_data.c kExcTree 同源钉，增类须两侧同步）
+static const char* const kBuiltinExcNames[] = {
+    "Error",         "ValueError",      "TypeError",        "KeyError",       "IndexError",
+    "ArithmeticError", "ZeroDivisionError", "OverflowError", "ArgumentError",  "AttributeError",
+    "RuntimeError",  "StackOverflowError", "IteratorError",  "ImportError",    "IOError",
+    "FileNotFoundError", "ChannelError", "CancelledError",   "AssertionError",
+};
+
+bool msIsBuiltinExcName(const char* name, int32_t len) {
+  for (size_t i = 0; i < sizeof(kBuiltinExcNames) / sizeof(kBuiltinExcNames[0]); i++) {
+    if ((int32_t)strlen(kBuiltinExcNames[i]) == len &&
+        memcmp(kBuiltinExcNames[i], name, (size_t)len) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------- AST arena ----------------
 
 #define AST_ARENA_BLOCK_PAYLOAD 4096  // 单块载荷容量（块头另计）
@@ -2078,7 +2096,7 @@ static AstNode* parseSwitchStmt(Parser* p) {
 }
 
 // try/catch/finally（07 §1）：类型子句在前、裸绑定兜底最后
-// 单 ID 子句一律按裸绑定解析（任务 §5.1 排序用例；绑定名恰为类名的复核归 T023 binder）
+// 单 ID 子句按裸绑定解析（内置异常类名除外——排序按类型子句计；binder 复核改写归 T023）
 static AstNode* parseTryStmt(Parser* p) {
   int32_t line = p->cur.line, col = p->cur.col;
   advance(p);  // try
@@ -2098,6 +2116,7 @@ static AstNode* parseTryStmt(Parser* p) {
       orderError = true;
     }
     AstCatchClause clause = {0};
+    clause.bindSlot = -1;  // T023：无绑定 / 模块层哨兵（binder 函数帧内覆写为槽位）
     if (check(p, TK_ID)) {
       const char* firstName = p->cur.start;
       int32_t firstLen = p->cur.len;
@@ -2134,10 +2153,10 @@ static AstNode* parseTryStmt(Parser* p) {
           memcpy(clause.types, types, sizeof(AstNode*) * (size_t)typeCount);
         }
         free(types);
-      } else {  // 裸绑定兜底：catch e
+      } else {  // 裸绑定兜底：catch e（名恰为内置异常类名 → 实为类型子句，T023 binder 复核改写）
         clause.bindName = firstName;
         clause.bindLen = firstLen;
-        seenBare = true;
+        seenBare = !msIsBuiltinExcName(firstName, firstLen);  // 类型子句不占兜底位（序约束按此判）
       }
     }
     clause.block = parseBlock(p);

@@ -49,4 +49,8 @@ typedef struct Parser {
 void parserInit(Parser* p, const char* src, int32_t len, const char* file, AstArena* arena, MsDiagSink* diags);
 AstNode* parserParseModule(Parser* p);  // 失败也返回部分树（诊断在 sink）
 
+// T023：内置异常类名判定（07 §2 全树 19 名；与 src/vm/exceptions_data.c kExcTree 同源钉，增类须两侧同步）
+// catch 单 ID 子句的语法歧义消解（类型子句 vs 裸绑定兜底）依赖此表
+bool msIsBuiltinExcName(const char* name, int32_t len);
+
 #endif  // INCLUDE_MS_PARSER_PARSER_H_

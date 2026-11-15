@@ -182,6 +182,7 @@ typedef struct AstCatchClause {
   int32_t typeCount;
   const char* bindName;  // 可选绑定名
   int32_t bindLen;
+  int32_t bindSlot;  // T023：绑定名帧局部槽（binder 填；-1 = 无绑定 / 模块层 global 落盘）
   AstNode* block;  // AST_BLOCK
 } AstCatchClause;
 

@@ -758,10 +758,12 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_UNPACK_STAR);
   SET_HANDLER(OP_FORMAT_STRING);
   SET_HANDLER(OP_CHECK_SAFEPOINT);
-  SET_HANDLER(OP_PUSH_TRY);  // T023：try 记录栈（发射方 Task 5）
+  SET_HANDLER(OP_PUSH_TRY);  // T023：try 记录栈（compileTry 发射）
+  SET_HANDLER(OP_PUSH_FINALLY);  // T023：finallyEntry 修订（Task 6 发射方）
   SET_HANDLER(OP_POP_TRY);
   SET_HANDLER(OP_THROW);  // 抛出/重抛 + unwind-resume
   SET_HANDLER(OP_RERAISE);
+  SET_HANDLER(OP_MATCH_CATCH);  // T023：catch 链类型探测（compileTry 发射）
 #define OPCODE(opname) LBL(opname):
 #define NEXT()               \
   do {                       \
@@ -1661,7 +1663,8 @@ void msVmRunFrames(MsVM* vm) {
         if ((callFlags & 1) != 0) {  // 先展平：args 指针/argc 随之改变，须先于 callee 读取
           if (!msVmFlattenSpread(vm, &argc)) {
             vm->errLine = chunkLineAt(chunk, instrOff);
-            goto dispatchExit;
+            UNWIND_OR_EXIT();  // T023：展平 TypeError/栈错已产真实异常 → 外层捕获可续跑
+            NEXT();
           }
         }
         MsValue* args = &vm->stack[vm->stackTop - argc];
@@ -1724,7 +1727,8 @@ void msVmRunFrames(MsVM* vm) {
             if (!msVmSetupCall(vm, argc + 1)) {
               vm->callDepth--;
               vm->errLine = chunkLineAt(chunk, instrOff);
-              goto dispatchExit;
+              UNWIND_OR_EXIT();  // T023：__init__ arity 错可捕获（callErr 已产真实异常）
+              NEXT();
             }
             if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
               // 防御：生成器 __init__ 入口即挂起（体不执行）；协程弃置，实例仍为实例化结果
@@ -1814,7 +1818,8 @@ void msVmRunFrames(MsVM* vm) {
             frame->ip = ip;
             if (!msVmSetupCall(vm, argc + 1)) {
               vm->errLine = chunkLineAt(chunk, instrOff);
-              goto dispatchExit;
+              UNWIND_OR_EXIT();  // T023：调用装配错可捕获（callErr 已产真实异常）
+              NEXT();
             }
             if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
               msVmGeneratorSuspendEntry(vm);  // T019：生成器 bound 方法 → 入口即挂起（体不执行）
@@ -1858,7 +1863,8 @@ void msVmRunFrames(MsVM* vm) {
           frame->ip = ip;  // 调用方 ip 落帧（OP_RETURN 回收续点）
           if (!msVmSetupCall(vm, argc)) {
             vm->errLine = chunkLineAt(chunk, instrOff);
-            goto dispatchExit;
+            UNWIND_OR_EXIT();  // T023：调用装配错可捕获（callErr 已产真实异常）
+            NEXT();
           }
           const Chunk* calleeProto = vm->frames[vm->frameCount - 1].chunk;
           if ((calleeProto->flags & MS_CHUNK_GENERATOR) != 0) {  // T019：生成器调用 → 入口即挂起（体不执行）
@@ -1895,7 +1901,8 @@ void msVmRunFrames(MsVM* vm) {
             frame->ip = ip;
             if (!msVmSetupCall(vm, argc + 1)) {
               vm->errLine = chunkLineAt(chunk, instrOff);
-              goto dispatchExit;
+              UNWIND_OR_EXIT();  // T023：调用装配错可捕获（callErr 已产真实异常）
+              NEXT();
             }
             if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
               msVmGeneratorSuspendEntry(vm);  // 生成器 __call__ → 入口挂起（协程即结果，同 bound）
@@ -1931,7 +1938,8 @@ void msVmRunFrames(MsVM* vm) {
         if ((callFlags & 1) != 0) {  // 先展平：接收者之上的实参区改变，args 指针须重算
           if (!msVmFlattenSpread(vm, &argc)) {
             vm->errLine = chunkLineAt(chunk, instrOff);
-            goto dispatchExit;
+            UNWIND_OR_EXIT();  // T023：展平 TypeError/栈错已产真实异常 → 外层捕获可续跑
+            NEXT();
           }
         }
         MsValue* args = &vm->stack[vm->stackTop - argc - 1];  // peek：接收者+实参均在栈
@@ -1986,7 +1994,8 @@ void msVmRunFrames(MsVM* vm) {
               frame->ip = ip;
               if (!msVmSetupCall(vm, argc + 1)) {
                 vm->errLine = chunkLineAt(chunk, instrOff);
-                goto dispatchExit;
+                UNWIND_OR_EXIT();  // T023：方法直调装配错可捕获（callErr 已产真实异常）
+                NEXT();
               }
               if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
                 msVmGeneratorSuspendEntry(vm);  // T019：生成器方法 → 入口即挂起（协程即调用结果）
@@ -2025,7 +2034,8 @@ void msVmRunFrames(MsVM* vm) {
               frame->ip = ip;
               if (!msVmSetupCall(vm, argc)) {
                 vm->errLine = chunkLineAt(chunk, instrOff);
-                goto dispatchExit;
+                UNWIND_OR_EXIT();  // T023：字段/类属性调用装配错可捕获（callErr 已产真实异常）
+                NEXT();
               }
               if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
                 msVmGeneratorSuspendEntry(vm);  // T019：生成器值调用 → 入口即挂起（体不执行）
@@ -2117,7 +2127,8 @@ void msVmRunFrames(MsVM* vm) {
               frame->ip = ip;
               if (!msVmSetupCall(vm, argc)) {
                 vm->errLine = chunkLineAt(chunk, instrOff);
-                goto dispatchExit;
+                UNWIND_OR_EXIT();  // T023：字段/类属性调用装配错可捕获（callErr 已产真实异常）
+                NEXT();
               }
               if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
                 msVmGeneratorSuspendEntry(vm);  // T019：生成器 → 入口即挂起（协程即调用结果）
@@ -2968,25 +2979,67 @@ void msVmRunFrames(MsVM* vm) {
 
       // OP_RERAISE 与 OP_THROW 共体：裸 throw 由编译码 LOAD excTemp 预置值后同语义（trace 首抛已挂保留）
       OPCODE(OP_RERAISE) OPCODE(OP_THROW) {  // T023：抛栈顶值（任意值，07 §1）+ unwind-resume
-        MsValue v = pop(vm);
-        frame->ip = ip;                       // 顶帧行号同步：trace 首帧行 = 抛出点
-        vm->errLine = chunkLineAt(chunk, instrOff);  // msVmRaise 不设行号——抛出点直置
+        MsValue v = vm->stack[vm->stackTop - 1];  // peek：首抛探测 intern 窗口内保持栈 root
+        bool firstThrow = !msIsInstance(&v) || !msExcHasTrace(vm, (MsObjInstance*)v.as.obj);
+        frame->ip = ip;  // 顶帧行号同步：trace 首帧行 = 抛出点
+        if (firstThrow) {
+          vm->errLine = chunkLineAt(chunk, instrOff);  // M2：首抛置抛出点；重抛保留原 raise 行
+        }
         if (!msExceptionsEnsure(vm)) {
           goto dispatchExit;  // OOM 槽已置（failOom errMsg + hasError）
         }
+        vm->stackTop--;  // 弹出（ensure 窗口后——v 全程栈 root；raise 首句置 curExc 接管）
         msVmRaise(vm, &v);  // curExc 置位即 GC root：v 的 C 局部引用安全
         UNWIND_OR_EXIT();
         NEXT();
       }
 
-      OPCODE(OP_PUSH_TRY) {  // T023：<t catch> <t finally> <u8 stateSlot>（发射方 Task 5；防御接线）。
-        // 操作数暂差：handler 读 3 操作数（jump+jump+u8 stateSlot），msOpLayouts 仍记 OPL_JUMP_JUMP
-        // ——Task 5 发射方落地时一并补 OPL_JUMP_JUMP_U8 布局与表项
+      OPCODE(OP_PUSH_TRY) {  // T023：<t catch> <u8 stateSlot>：try 记录压栈（发射方 compileTry）。
+        // finallyEntry 恒 0 起步——带 finally 的 try 由紧随其后的 PUSH_FINALLY 修订（Task 6 发射）
         READ_OPERAND(catchT);
-        READ_OPERAND(finT);
         ms_u8 stateSlot = code[ip++];
-        MsTryRecord rec = {frame->base, catchT, finT, vm->stackTop, stateSlot, false};
+        MsTryRecord rec = {frame->base, catchT, 0, vm->stackTop, stateSlot, false};
         MS_ARRAY_PUSH(vm->tryStack, vm->tryCount, vm->tryCap, rec);
+        NEXT();
+      }
+
+      OPCODE(OP_PUSH_FINALLY) {  // T023：<t finally>：修订栈顶 try 记录 finallyEntry（Task 6 发射方；
+        // 防御直驱：无记录 / 顶记录不属于本帧时忽略——不弹不建，维持记录栈一致）
+        READ_OPERAND(finT);
+        if (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase == frame->base) {
+          vm->tryStack[vm->tryCount - 1].finallyEntry = finT;
+        }
+        NEXT();
+      }
+
+      OPCODE(OP_MATCH_CATCH) {  // T023：<const class>：peek 异常 → 类匹配压 bool（异常留栈：未中链续测/重抛源）
+        READ_OPERAND(k);
+        const ConstEntry* name = &consts[k];
+        bool hit = false;
+        MsValue exc = vm->stack[vm->stackTop - 1];
+        if (exc.kind == MS_VAL_OBJ && exc.as.obj->type == MS_OBJ_INSTANCE) {
+          MsObjClass* klass = NULL;
+          MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
+          if (key != NULL) {  // globals 优先：用户类覆盖同频（映射自 catch 子句类型名）
+            MsValue kv = msValueObj(&key->head);
+            MsValue cv;
+            if (msObjMapGet(vm->globals, &kv, &cv) == MS_MAP_OK && msIsClass(&cv)) {
+              klass = (MsObjClass*)cv.as.obj;
+            }
+          }
+          if (klass == NULL) {  // builtin 回查（内置异常类经 msExcClassByName 命中）
+            MsValue bv = msValueNil();
+            if (msBuiltinLookup(vm, name->as.text.start, name->as.text.len, &bv) && msIsClass(&bv)) {
+              klass = (MsObjClass*)bv.as.obj;
+            }
+          }
+          if (klass != NULL) {
+            hit = msClassMroContains(((const MsObjInstance*)exc.as.obj)->klass, klass);
+          }
+        }
+        if (!msVmPush(vm, msValueBool(hit))) {
+          goto dispatchExit;  // StackOverflow 槽已置
+        }
         NEXT();
       }
 

@@ -75,6 +75,7 @@ const char* const msOpNames[OP__COUNT] = {
     "YIELD",
     "RESUME",
     "PUSH_TRY",
+    "PUSH_FINALLY",
     "POP_TRY",
     "THROW",
     "MATCH_CATCH",
@@ -172,7 +173,8 @@ const MsOpndLayout msOpLayouts[OP__COUNT] = {
     OPL_JUMP,         // FOR_ITER
     OPL_NONE,         // YIELD
     OPL_NONE,         // RESUME
-    OPL_JUMP_JUMP,    // PUSH_TRY
+    OPL_JUMP_U8,      // PUSH_TRY（catch 目标 + stateSlot，T023）
+    OPL_JUMP,         // PUSH_FINALLY（finallyEntry 修订，Task 6 发射）
     OPL_NONE,         // POP_TRY
     OPL_NONE,         // THROW
     OPL_CONST,        // MATCH_CATCH
@@ -407,6 +409,7 @@ static int32_t operandBytesOf(MsOpndLayout layout) {
     case OPL_CONST_U8:
     case OPL_CONST_CONST:
     case OPL_JUMP_JUMP:
+    case OPL_JUMP_U8:
       return 2;
     case OPL_CONST_U8_U8:
       return 3;

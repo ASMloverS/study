@@ -84,10 +84,11 @@ typedef enum MsOpcode {
   OP_YIELD,
   OP_RESUME,
   // 异常 / defer（21 §3.7）
-  OP_PUSH_TRY,  // <t catch> <t finally>
+  OP_PUSH_TRY,       // <t catch> <u8 stateSlot>（finallyEntry 由 PUSH_FINALLY 修订，T023 Task 6）
+  OP_PUSH_FINALLY,   // <t finally>：修订栈顶 try 记录 finallyEntry（紧随 PUSH_TRY 发射，T023 Task 6）
   OP_POP_TRY,
   OP_THROW,        // 抛出栈顶值
-  OP_MATCH_CATCH,  // <const class>
+  OP_MATCH_CATCH,  // <const class>：peek 异常 → 类匹配压 bool（异常留栈，T023）
   OP_PUSH_DEFER,   // <const fn>
   OP_RUN_DEFERS,   // <u8 n>
   OP_RERAISE,      // 裸 throw 重抛
@@ -126,6 +127,7 @@ typedef enum MsOpndLayout {
   OPL_CONST_U8,
   OPL_CONST_CONST,
   OPL_JUMP_JUMP,
+  OPL_JUMP_U8,  // T023：PUSH_TRY（jump catch + u8 stateSlot；EXT 前缀仅作用首操作数）
   OPL_CONST_U8_U8,
   OPL_CONST_U8_U8_U8,
   OPL_SPECIAL,

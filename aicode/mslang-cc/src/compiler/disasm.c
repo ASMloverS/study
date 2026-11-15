@@ -112,6 +112,7 @@ static int32_t decodeAt(const Chunk* c, int32_t off, ms_u8* opOut, int32_t opera
     case OPL_CONST_U8:
     case OPL_CONST_CONST:
     case OPL_JUMP_JUMP:
+    case OPL_JUMP_U8:
       bytes[0] = 1;
       bytes[1] = 1;
       break;
@@ -180,7 +181,7 @@ static void disasmChunk(const Chunk* c, FILE* out, bool isModule) {
         layout == OPL_CONST_U8_U8_U8) {
       fprintf(out, " ; ");
       printConstValue(out, &c->consts[operands[0]]);
-    } else if (layout == OPL_JUMP || layout == OPL_JUMP_JUMP) {
+    } else if (layout == OPL_JUMP || layout == OPL_JUMP_JUMP || layout == OPL_JUMP_U8) {
       fprintf(out, " ; -> %04d", operands[0]);
     }
     putc('\n', out);

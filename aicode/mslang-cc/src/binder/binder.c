@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "parser/parser.h"  // T023：msIsBuiltinExcName（catch 单 ID 子句复核）
+
 #define MS_BIND_MAX_FUNCS 64  // 解析路径上最多记录的函数边界数（嵌套超深时不再记录捕获）
 
 typedef enum ScopeKind {
@@ -518,12 +520,28 @@ static void bindStmt(Binder* b, AstNode* n) {
       bindBlock(b, n->as.tryStmt.tryBlock);
       for (int32_t i = 0; i < n->as.tryStmt.catchCount; i++) {
         AstCatchClause* c = &n->as.tryStmt.catches[i];
+        // T023 复核：单 ID 子句名恰为内置异常类名 → 改写为类型子句（catch V { } 不绑形式，07 §1）
+        if (c->typeCount == 0 && c->bindName != NULL && msIsBuiltinExcName(c->bindName, c->bindLen)) {
+          AstNode* tn = astNewNode(b->arena, AST_IDENT, c->block != NULL ? c->block->line : 0,
+                                   c->block != NULL ? c->block->col : 0);
+          tn->as.ident.name = c->bindName;
+          tn->as.ident.nameLen = c->bindLen;
+          c->types = astNewNodeArray(b->arena, 1);
+          c->types[0] = tn;
+          c->typeCount = 1;
+          c->bindName = NULL;
+          c->bindLen = 0;
+          c->bindSlot = -1;
+        }
         pushScope(b, SCOPE_BLOCK);  // catch 子句作用域（bindName 宿主）
         for (int32_t t = 0; t < c->typeCount; t++) {
           bindExpr(b, c->types[t]);
         }
         if (c->bindName != NULL) {
-          declareStrict(b, c->bindName, c->bindLen, false, c->block);
+          Sym* sym = declareStrict(b, c->bindName, c->bindLen, false, c->block);
+          if (sym != NULL) {
+            c->bindSlot = sym->slot;  // T023：子句绑定槽（函数帧局部；模块层 -1 → global 落盘）
+          }
         }
         if (c->block != NULL) {
           bindBlock(b, c->block);

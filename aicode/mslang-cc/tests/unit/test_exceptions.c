@@ -233,8 +233,8 @@ TEST(throwTraceAttached) {  // C 面：uncaught 后 curExc 实例带 trace（lis
 }
 
 TEST(errorUnwindResumeCatch) {  // C1 回归：RUNTIME_ERROR → unwind-resume 续跑（手工字节码驱动 catch）
-  // PUSH_TRY(catch,0,0) / 1 0 DIV（除零 → RUNTIME_ERROR 收口）→ catch: SWAP 后 print(异常) RETURN
-  // （resume 预压异常值为栈底实参；CALL 约定 [callee, a1..an] 故 SWAP 调序）。
+  // PUSH_TRY(catch,0)（2 操作数：jump + stateSlot）/ 1 0 DIV（除零 → RUNTIME_ERROR 收口）→
+  // catch: SWAP 后 print(异常) RETURN（resume 预压异常值为栈底实参；CALL 约定 [callee, a1..an] 故 SWAP 调序）。
   // 旧 bug（switch 形态宏尾 NEXT=break 绑 do-while 落穿处理体尾）会向截断栈压脏值 → 输出错乱
   Chunk c;
   chunkInit(&c, "main", 4);
@@ -242,15 +242,14 @@ TEST(errorUnwindResumeCatch) {  // C1 回归：RUNTIME_ERROR → unwind-resume �
   int32_t kZero = chunkAddConstInt(&c, 0);
   int32_t kPrint = chunkAddConstText(&c, CONST_STRING, "print", 5);
   chunkEmitOp(&c, OP_PUSH_TRY, 1);
-  chunkEmitByte(&c, 9);  // catch 偏移（下方布局）
-  chunkEmitByte(&c, 0);  // 无 finally
-  chunkEmitByte(&c, 0);  // stateSlot（finally 路径专用，此处不触）
+  chunkEmitByte(&c, 8);  // catch 偏移（下方布局；stateSlot=0 随后）
+  chunkEmitByte(&c, 0);  // stateSlot（finally 路径专用，Task 6；catch-only 恒 0）
   chunkEmitOp(&c, OP_LOAD_CONST, 1);
   chunkEmitByte(&c, (ms_u8)kOne);
   chunkEmitOp(&c, OP_LOAD_CONST, 1);
   chunkEmitByte(&c, (ms_u8)kZero);
-  chunkEmitOp(&c, OP_BINARY_DIV, 1);  // 偏移 8：除零 → ArithmeticError
-  chunkEmitOp(&c, OP_LOAD_GLOBAL, 1);  // 偏移 9：catch 体
+  chunkEmitOp(&c, OP_BINARY_DIV, 1);  // 偏移 7：除零 → ArithmeticError
+  chunkEmitOp(&c, OP_LOAD_GLOBAL, 1);  // 偏移 8：catch 体
   chunkEmitByte(&c, (ms_u8)kPrint);
   chunkEmitOp(&c, OP_SWAP, 1);  // [exc, print] → [print, exc]
   chunkEmitOp(&c, OP_CALL, 1);
@@ -374,6 +373,113 @@ TEST(nativeBerrRaisesRealException) {  // C 面：bErr 直写槽起源（range �
   runSrcKeepVmClean(&vm, &c, &arena);
 }
 
+// ---- Task 5：compileTry（catch 段）+ MATCH_CATCH + PUSH_TRY 真接线 ----
+
+TEST(catchByType) {  // 类型子句链：逐类型 MATCH_CATCH 探测命中
+  RunResult r = runSrc("try { throw TypeError(\"t\") } catch ValueError { print(\"v\") } catch TypeError { print(\"T\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "T\n", r.out);
+  free(r.out);
+}
+
+TEST(catchMultiType) {  // 多类型子句：任一命中即入体
+  RunResult r = runSrc("try { throw TypeError(\"x\") } catch ValueError, TypeError { print(\"vt\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "vt\n", r.out);
+  free(r.out);
+}
+
+TEST(catchPropagate) {  // 跨帧抛出 + 裸子句绑定：e.msg 经 global 落盘可读
+  RunResult r = runSrc("func inner() { throw ValueError(\"keep\") }\ntry { inner() } catch TypeError { print(\"t\") } catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "keep\n", r.out);
+  free(r.out);
+}
+
+TEST(catchSubclassMatch) {  // 子类异常命中基类子句（MRO 判定）
+  RunResult r = runSrc("try { throw ZeroDivisionError(\"z\") } catch ArithmeticError { print(\"arith\") } catch e { print(\"bare\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "arith\n", r.out);
+  free(r.out);
+}
+
+TEST(catchBindAndUnbound) {  // 未绑定类型子句不消费绑定名；裸子句绑定可读 msg
+  RunResult r = runSrc("try { throw ValueError(\"m\") } catch ValueError { print(\"novar\") } catch e { print(\"bad\") }\ntry { throw KeyError(\"k\") } catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "novar\nk\n", r.out);
+  free(r.out);
+}
+
+TEST(catchUncaughtStillExits) {  // 链尾未中 → 重抛外搜 → uncaught：后续语句不执行
+  RunResult r = runSrc("try { throw ValueError(\"x\") } catch TypeError { print(\"t\") }\nprint(\"after\")\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_STREQ(ctx, "", r.out);
+  free(r.out);
+}
+
+TEST(throwTraceLinesCaught) {  // e.trace 捕获形态可读（Task 3 版解封）：首帧行 = 抛出点
+  RunResult r = runSrc("func inner() {\n    throw ValueError(\"x\")\n}\nfunc outer() { inner() }\ntry { outer() } catch e { print(e.trace[0]) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT(ctx, strstr(r.out, ":2:") != NULL);
+  EXPECT(ctx, strstr(r.out, "inner") != NULL);
+  free(r.out);
+}
+
+TEST(catchUserClassAndRethrowLine) {  // M2：链尾重抛保留原抛出行（errLine 不被重抛点覆盖）
+  RunResult r = runSrc("func f() {\n    throw ValueError(\"x\")\n}\ntry {\n    try { f() } catch TypeError { print(\"no\") }\n} catch e2 { print(\"caught\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "caught\n", r.out);
+  free(r.out);
+}
+
+TEST(setupCallArityCatchable) {  // E：setupCall ArgumentError（f() 缺参）可捕获
+  RunResult r = runSrc("func f(a) { return a }\ntry { f() } catch ArgumentError { print(\"arity\") } catch e { print(\"other\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "arity\n", r.out);
+  free(r.out);
+}
+
+TEST(returnInsideTry) {  // return 穿越 catch-only try：POP_TRY 先于 RETURN
+  RunResult r = runSrc("func f() { try { return 42 } catch e { return 1 } }\nprint(f())\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "42\n", r.out);
+  free(r.out);
+}
+
+TEST(breakAcrossTry) {  // break 穿越循环内 try：记录弹出 + 迭代器弹出
+  RunResult r = runSrc("var n = 0\nfor i in range(5) {\n    try { n = n + 1; break } catch e { print(\"no\") }\n}\nprint(n)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\n", r.out);
+  free(r.out);
+}
+
+TEST(bareThrowReraise) {  // catch 体内裸 throw：excTemp 经 catchStack 重抛，外层再捕获
+  RunResult r = runSrc("func f() {\n    throw ValueError(\"up\")\n}\ntry {\n    try { f() } catch ValueError { throw }\n} catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "up\n", r.out);
+  free(r.out);
+}
+
+TEST(catchUnderHeapPressure) {  // GC 压力（1B 阈值）：MATCH_CATCH 名解析 intern 窗口内异常值栈 root
+  RunResult r = runSrcHeapCap("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch ValueError, TypeError { print(\"vt\") } catch e { print(e.msg) }\n", "1");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "vt\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -403,6 +509,19 @@ int main(int argc, char** argv) {
       nativeErrorMissingKeyText,
       nativeExcInstanceOpPath,
       nativeBerrRaisesRealException,
+      catchByType,
+      catchMultiType,
+      catchPropagate,
+      catchSubclassMatch,
+      catchBindAndUnbound,
+      catchUncaughtStillExits,
+      throwTraceLinesCaught,
+      catchUserClassAndRethrowLine,
+      setupCallArityCatchable,
+      returnInsideTry,
+      breakAcrossTry,
+      bareThrowReraise,
+      catchUnderHeapPressure,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
