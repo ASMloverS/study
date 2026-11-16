@@ -25,7 +25,9 @@ typedef struct MsUpvalLink {
   struct MsObjUpvalue* upv;    // 挂起期间 location=&closed（自包含，无悬垂）
 } MsUpvalLink;
 
-// 挂起帧 try 记录暂存（T023 Task 8，偏移形态）：恢复按新帧 base 还原绝对位
+// 挂起帧 try 记录暂存（T023 Task 8，偏移形态）：恢复按新帧 base 还原绝对位。
+// 维护不变量：字段须与 MsTryRecord（vm/errors.h）逐域对应——增字段须同步此结构与两迁点
+// （vm.c OP_YIELD 迁出 / generator.c resume 还原），漏同步 → 挂起跨恢复静默丢失。
 typedef struct MsTryPark {
   int32_t catchEntry, finallyEntry;
   int32_t savedOff;   // savedStackTop - frameBase（挂起时换算）

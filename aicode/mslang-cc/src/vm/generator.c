@@ -82,8 +82,10 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
     }
   }
   relinkUpvalues(vm, co, base);
-  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk), NULL};
+  // T023 Task 8：defer 表随帧归还（可为 NULL）——协程即清持有（帧 root 标记接管）
+  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk), co->defers};
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
+  co->defers = NULL;
   // T023 Task 8：try 记录逆序还原——挂起时自顶（内层）迁出 → parked[count-1]=最外；
   // 先压最外方使最内复居栈顶（LIFO 重建），frameBase/savedStackTop 按新帧 base 重算
   for (int32_t i = co->parkedCount - 1; i >= 0; i--) {
@@ -92,8 +94,6 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
     MS_ARRAY_PUSH(vm->tryStack, vm->tryCount, vm->tryCap, rec);
   }
   co->parkedCount = 0;
-  vm->frames[vm->frameCount - 1].defers = co->defers;  // defer 表归还（可为 NULL）
-  co->defers = NULL;
   co->state = MS_CORO_RUNNING;
   vm->callDepth++;
   msVmRunFrames(vm);  // YIELD 挂起退出（entry 机制）或 RETURN 耗尽

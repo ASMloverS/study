@@ -36,7 +36,8 @@ typedef enum {
 _Static_assert(sizeof(((MsVM*)0)->excClasses) / sizeof(MsObjClass*) == MS_EXC__COUNT,
                "excClasses capacity must track MsExcKind");
 
-// try 记录（vm->tryStack 元素；纯整数无 GC 值——GC 无需标记）
+// try 记录（vm->tryStack 元素；纯整数无 GC 值——GC 无需标记；挂起暂存偏移形态见 obj_coroutine.h
+// MsTryPark——字段须逐域同步）
 typedef struct MsTryRecord {
   int32_t frameBase;      // 所属帧 base（帧边界归属判定）
   int32_t catchEntry;     // catch 链入口偏移（0 = 无）

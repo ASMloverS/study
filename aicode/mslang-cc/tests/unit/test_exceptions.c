@@ -846,6 +846,18 @@ TEST(generatorUncaughtThroughYield) {  // Task 8：恢复后未捕获异常 → 
   free(r.out);
 }
 
+TEST(generatorRethrowInCatchAcrossYield) {  // Task 8：inCatch 相位跨挂起——恢复后重抛直入 finally（不自捕获）
+  RunResult r = runSrc(
+      "func g() {\n    try {\n        throw ValueError(\"first\")\n    } catch e {\n"
+      "        yield \"in-catch:\" + e.msg\n        throw ValueError(\"rethrow\")\n"
+      "    } finally { print(\"fin\") }\n}\n"
+      "var it = g()\nprint(next(it))\ntry { next(it) } catch e { print(\"out:\" + e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "in-catch:first\nfin\nout:rethrow\n", r.out);
+  free(r.out);
+}
+
 TEST(generatorDeferAcrossYieldHeapPressure) {  // GC 压力（1B 阈值）：挂起期 defer 表经协程 markChildren 常驻
   RunResult r = runSrcHeapCap(
       "func g() {\n    defer print(\"dd\")\n    yield 1\n    yield 2\n}\n"
@@ -935,6 +947,7 @@ int main(int argc, char** argv) {
       generatorDeferAcrossYield,
       generatorFinallyAcrossYield,
       generatorUncaughtThroughYield,
+      generatorRethrowInCatchAcrossYield,
       generatorDeferAcrossYieldHeapPressure,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
