@@ -37,7 +37,7 @@
 - [x] 既有 fixtures 中"stderr TypeError/退出码 1"的用例在真实异常下行为不变
 - [x] uncaught traceback 输出格式（文件:行 + 源码行 + 指示）符合 20 §1 风格
 
-DoD 证据注记：首两条以 `tests/fixtures/exception/basics.ms` / `defer_unwind.ms` golden（07 §1/§4 逐字）为准；uncaught 格式钉于 `traceback.ms`（`.code`=1 + stderr 首行针 + 帧列表 + 源码行 ^ 指示）；兼容条目由 174 项既有用例全绿背书（首行 `path:line: msg` 逐字保持，仅追加 traceback 尾部）。
+DoD 证据注记：首两条以 `tests/fixtures/exception/basics.ms` / `defer_unwind.ms` golden（07 §1/§4 逐字）为准；uncaught 条目由 `traceback.ms` 钉 `.code`=1 + `.err` 帧行针（取实际帧行 `at deep (…traceback.ms:3)` 的路径无关尾段 `traceback.ms:3)`——runner 按绝对路径调用，针不横跨机器相关前缀），首行 `path:line: msg` 格式经既有 legacy fixtures（divzero 等）背书；源码行 ^ 指示当前无独立针（人工验证）。兼容条目由 174 项既有用例全绿背书（首行逐字保持，仅追加 traceback 尾部）。
 
 ## 5. 测试计划
 

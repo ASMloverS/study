@@ -881,6 +881,27 @@ TEST(catchThenDirectSlotErrorFresh) {  // Task 9：已捕获遗留 curExc 不污
   free(r.out);
 }
 
+TEST(finallyThenDirectSlotErrorFresh) {  // Task 9：finally 直入点 curExc 清除（catch 点的姊妹路径）
+  // 形态：finally 体内触发直写槽错误（list 迭代中变更、体内未捕获）→ 外层 catch 须见
+  // IteratorError（07 §3：finally 内异常覆盖进行中的退出）而非直入时遗留的陈旧 ValueError
+  RunResult r = runSrc(
+      "func f() {\n"
+      "    try {\n"
+      "        throw ValueError(\"v\")\n"
+      "    } finally {\n"
+      "        var l = [1]\n"
+      "        var g = func(){ for x in l { l.append(9); yield x } }()\n"
+      "        next(g)\n"
+      "        next(g)\n"
+      "    }\n"
+      "}\n"
+      "try { f() } catch e { print(\"out:\" + e.str()) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "out:IteratorError: list modified during iteration\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -963,6 +984,7 @@ int main(int argc, char** argv) {
       generatorRethrowInCatchAcrossYield,
       generatorDeferAcrossYieldHeapPressure,
       catchThenDirectSlotErrorFresh,
+      finallyThenDirectSlotErrorFresh,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

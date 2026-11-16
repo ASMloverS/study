@@ -154,7 +154,7 @@ static void printDiags(const MsDiagSink* diags, const char* src) {
   }
 }
 
-// ---- T023 uncaught traceback（07 §4：彩色 trace + 源码行 ^ 指示） ----
+// ---- T023 uncaught traceback（07 §3：彩色 trace + 源码行 ^ 指示） ----
 
 // trace 项 "file:line:fn" 自右解析：末冒号定 fn，其前段末冒号定 line（file 自身可含冒号）
 static bool splitTraceEntry(const char* text, int32_t len, const char** fileOut, int32_t* fileLenOut,
@@ -208,8 +208,8 @@ static const char* srcLineAt(const char* src, int line) {
   return current == line && *p != '\0' && *p != '\n' ? p : NULL;
 }
 
-// 源码行 + ^ 指示（最内层帧）：4 空格缩进；指示行按前导空白对齐（tab 展开 4 空格），
-// ^ 覆盖语句区整行宽度（上限 40）；色彩绿色仅探测启用时
+// 源码行 + ^ 指示（最内层帧）：4 空格缩进；源码行与指示行 tab 同步展开 4 空格（对齐与终端
+// tab 设置无关）；指示行按前导空白对齐，^ 覆盖语句区整行宽度（上限 40）；色彩绿色仅探测启用时
 static void printSourceCaret(const char* src, int line, bool color) {
   const char* p = srcLineAt(src, line);
   if (p == NULL) {
@@ -223,7 +223,15 @@ static void printSourceCaret(const char* src, int line, bool color) {
   while (stmt < end && (*stmt == ' ' || *stmt == '\t')) {
     stmt++;
   }
-  fprintf(stderr, "    %.*s\n", (int)(end - p), p);
+  fputs("    ", stderr);
+  for (const char* q = p; q < end; q++) {  // 源码行：tab 展开（与指示行同宽基准）
+    if (*q == '\t') {
+      fputs("    ", stderr);
+    } else {
+      fputc(*q, stderr);
+    }
+  }
+  fputc('\n', stderr);
   fputs("    ", stderr);
   for (const char* q = p; q < stmt; q++) {
     if (*q == '\t') {
