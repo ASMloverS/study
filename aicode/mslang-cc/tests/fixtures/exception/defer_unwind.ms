@@ -1,4 +1,6 @@
 // T023 defer 与 unwind（07 §4）：异常展开仍执行 defer；资源句柄惯用法（伪句柄）
+// 注：07 §4 原例以 repr(e) 呈现 `ValueError("boom")`——此处用 str() 形态 `ValueError: boom`
+// （repr 逐字形态由单测 excReprForm 钉；顺序断言 always → 异常两者一致）
 func work() {
     defer print("always")
     throw ValueError("boom")

@@ -93,7 +93,7 @@ typedef struct MsUnwindResult { bool handled; int32_t newFrameCount; int32_t new
 
 - 新增: src/vm/errors.c/.h、src/vm/exceptions_data.c、tests/unit/test_exceptions.c、tests/fixtures/exception/{basics,defer_unwind,finally_paths,traceback,custom_error,err_mapping}.ms（+ .out/.err/.code 侧车）
 - 修改: src/compiler/compiler.c（compileTry/compileThrow/compileDefer + MATCH_CATCH 配对发射）、src/vm/vm.c（7 指令 handler + RUNTIME_ERROR 改造 + OP_RETURN defers）、src/vm/vm.h（MsFrame.defers、vm->tryStack/curExc/excClasses、API 面）、src/vm/builtins.c（18 名回查）、src/gc/gc.c（msErrorsMarkRoots 接入）、tools/ms.c（uncaught 打印）、src/plat（VT 探测，plat_io 或新 plat_term）、tests/CMakeLists.txt（test_exceptions 注册）
-- 不动: parser/binder（T008/T009 已完备）
+- 修订（实现后勘误）：parser/binder 实际有三处增量——T008 已含 defer/try 语法解析，本任务补 typed-catch 尾随绑定产生式、内置 19 名单 ID 子句改判（parser 表 + binder 重写）、AstCatchClause.bindSlot 登记；spec 初稿"不动: parser/binder"以本行为准
 
 ## 4. 验收对照（DoD）
 
