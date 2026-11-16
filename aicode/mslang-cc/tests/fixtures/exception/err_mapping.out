@@ -1,0 +1,4 @@
+ArithmeticError: division by zero
+KeyError: key not found
+IndexError: list index out of range
+IteratorError: list modified during iteration

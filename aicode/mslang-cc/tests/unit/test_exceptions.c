@@ -7,6 +7,7 @@
 // Task 6：finally 状态机（四入口/return 跨越/覆盖语义）+ 类型子句带绑定语法 + 加固钉测
 // Task 7：defer（04 §7）——PUSH_DEFER 注册快照 + RETURN/unwind 帧出口 LIFO 执行 + bound 展开
 // Task 8：生成器 try 记录与 defers 迁移——YIELD 挂起偏移化入协程、RESUME 逆序还原（跨挂起捕获/finally/defer）
+// Task 9：resume 清 curExc 不变量回归——已捕获遗留不污染后续直写槽错误物化
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -868,6 +869,18 @@ TEST(generatorDeferAcrossYieldHeapPressure) {  // GC 压力（1B 阈值）：挂
   free(r.out);
 }
 
+TEST(catchThenDirectSlotErrorFresh) {  // Task 9：已捕获遗留 curExc 不污染后续直写槽错误
+  //（resume 清 curExc 恢复"非 nil = 进行中"不变量——否则 iterErr 直写槽物化被跳过，陈旧异常被分发）
+  RunResult r = runSrc(
+      "func d() { try { throw ValueError(\"v\") } catch e { print(\"first:\" + e.msg) } }\n"
+      "func it() {\n    var l = [1]\n    var g = func(){ for x in l { l.append(9); yield x } }()\n    next(g)\n    try { next(g) } catch e { print(\"second:\" + e.str()) }\n}\n"
+      "d()\nit()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "first:v\nsecond:IteratorError: list modified during iteration\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -949,6 +962,7 @@ int main(int argc, char** argv) {
       generatorUncaughtThroughYield,
       generatorRethrowInCatchAcrossYield,
       generatorDeferAcrossYieldHeapPressure,
+      catchThenDirectSlotErrorFresh,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

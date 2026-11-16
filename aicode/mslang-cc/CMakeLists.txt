@@ -54,7 +54,7 @@ endif()
 add_library(ms_common STATIC src/common/common.c)
 target_include_directories(ms_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_library(ms_plat STATIC src/plat/plat_thread.c src/plat/plat_time.c)
+add_library(ms_plat STATIC src/plat/plat_thread.c src/plat/plat_time.c src/plat/plat_term.c)  # plat_term：T023 色彩探测
 target_include_directories(ms_plat PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ms_plat PUBLIC ms_common)
 

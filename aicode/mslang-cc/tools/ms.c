@@ -6,8 +6,13 @@
 #include "binder/binder.h"
 #include "common/common.h"
 #include "compiler/compiler.h"
+#include "obj/obj_class.h"
+#include "obj/obj_list.h"
+#include "obj/obj_string.h"
+#include "obj/shape.h"
 #include "parser/ast.h"
 #include "parser/parser.h"
+#include "plat/plat_term.h"
 #include "scanner/scanner.h"
 #include "vm/vm.h"
 
@@ -149,6 +154,146 @@ static void printDiags(const MsDiagSink* diags, const char* src) {
   }
 }
 
+// ---- T023 uncaught traceback（07 §4：彩色 trace + 源码行 ^ 指示） ----
+
+// trace 项 "file:line:fn" 自右解析：末冒号定 fn，其前段末冒号定 line（file 自身可含冒号）
+static bool splitTraceEntry(const char* text, int32_t len, const char** fileOut, int32_t* fileLenOut,
+                            int32_t* lineOut, const char** fnOut, int32_t* fnLenOut) {
+  int32_t fnColon = -1;
+  for (int32_t i = 0; i < len; i++) {
+    if (text[i] == ':') {
+      fnColon = i;
+    }
+  }
+  int32_t lineColon = -1;
+  for (int32_t i = 0; i < fnColon; i++) {
+    if (text[i] == ':') {
+      lineColon = i;
+    }
+  }
+  if (fnColon < 0 || lineColon < 0) {
+    return false;
+  }
+  int32_t line = 0;
+  for (int32_t i = lineColon + 1; i < fnColon; i++) {
+    if (text[i] < '0' || text[i] > '9') {
+      return false;
+    }
+    line = line * 10 + (text[i] - '0');
+  }
+  if (lineColon + 1 == fnColon) {
+    return false;  // 行号空段
+  }
+  *fileOut = text;
+  *fileLenOut = lineColon;
+  *lineOut = line;
+  *fnOut = text + fnColon + 1;
+  *fnLenOut = len - fnColon - 1;
+  return true;
+}
+
+// 定位 src 第 line 行（1 起）行首；越界/空源返回 NULL（src 已 LF 归一化）
+static const char* srcLineAt(const char* src, int line) {
+  if (line <= 0) {
+    return NULL;
+  }
+  int current = 1;
+  const char* p = src;
+  while (*p != '\0' && current < line) {
+    if (*p == '\n') {
+      current++;
+    }
+    p++;
+  }
+  return current == line && *p != '\0' && *p != '\n' ? p : NULL;
+}
+
+// 源码行 + ^ 指示（最内层帧）：4 空格缩进；指示行按前导空白对齐（tab 展开 4 空格），
+// ^ 覆盖语句区整行宽度（上限 40）；色彩绿色仅探测启用时
+static void printSourceCaret(const char* src, int line, bool color) {
+  const char* p = srcLineAt(src, line);
+  if (p == NULL) {
+    return;
+  }
+  const char* end = p;
+  while (*end != '\0' && *end != '\n') {
+    end++;
+  }
+  const char* stmt = p;
+  while (stmt < end && (*stmt == ' ' || *stmt == '\t')) {
+    stmt++;
+  }
+  fprintf(stderr, "    %.*s\n", (int)(end - p), p);
+  fputs("    ", stderr);
+  for (const char* q = p; q < stmt; q++) {
+    if (*q == '\t') {
+      fputs("    ", stderr);
+    } else {
+      fputc(' ', stderr);
+    }
+  }
+  int width = (int)(end - stmt);
+  if (width > 40) {
+    width = 40;
+  }
+  if (color) {
+    fputs("\033[32m", stderr);
+  }
+  for (int i = 0; i < width; i++) {
+    fputc('^', stderr);
+  }
+  if (color) {
+    fputs("\033[0m", stderr);
+  }
+  fputc('\n', stderr);
+}
+
+// uncaught 处理：首行 `path:line: str形态`（与旧 errMsg 行逐字兼容——raise 时 errMsg 同步 str 形态文本），
+// 其后 Traceback 头 + 各帧 `  at fn (file:line)`（trace 内层在前）+ 源码行 ^ 指示；
+// 色彩仅 VT+TTY+无 NO_COLOR（plat_term）；trace 缺席（attach OOM）时退化为仅首行
+static void printUncaught(MsVM* vm, const char* path, const char* src) {
+  const bool color = msPlatColorsEnabled();
+  const char* blue = color ? "\033[34m" : "";
+  const char* red = color ? "\033[31m" : "";
+  const char* bold = color ? "\033[1m" : "";
+  const char* reset = color ? "\033[0m" : "";
+  MsObjString* s = msValueStrForm(vm, &vm->curExc);  // curExc 为 GC root：分配窗口安全
+  const char* msg = s != NULL ? s->bytes : vm->errMsg;  // OOM 兜底退错误槽文本
+  int msgLen = s != NULL ? (int)s->byteLen : (int)strlen(vm->errMsg);
+  fprintf(stderr, "%s%s:%d:%s %s%.*s%s\n", blue, path, vm->errLine > 0 ? vm->errLine : 0, reset, red,
+          msgLen, msg, reset);
+  MsObjInstance* inst = (MsObjInstance*)vm->curExc.as.obj;
+  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配
+  MsValue tv;
+  MsObjList* trace =
+      tn != NULL && msShapeFieldGet(inst, tn, &tv) && msIsList(&tv) ? (MsObjList*)tv.as.obj : NULL;
+  if (trace == NULL) {
+    return;
+  }
+  fprintf(stderr, "%sTraceback (most recent call last):%s\n", bold, reset);
+  int32_t throwLine = 0;
+  for (int32_t i = 0; i < trace->count; i++) {
+    const MsValue* item = &trace->items[i];
+    if (!msIsString(item)) {
+      continue;
+    }
+    const MsObjString* es = (const MsObjString*)item->as.obj;
+    const char* file;
+    const char* fn;
+    int32_t fileLen;
+    int32_t fnLen;
+    int32_t line;
+    if (!splitTraceEntry(es->bytes, (int32_t)es->byteLen, &file, &fileLen, &line, &fn, &fnLen)) {
+      continue;
+    }
+    fprintf(stderr, "  at %.*s (%.*s:%d)\n", (int)fnLen, fn, (int)fileLen, file, line);
+    if (i == 0) {
+      throwLine = line;
+    }
+  }
+  printSourceCaret(src, throwLine > 0 ? throwLine : (vm->errLine > 0 ? vm->errLine : 0), color);
+}
+
 // run（T011 接入执行）：前端 + 编译 + VM；诊断 stderr；编译错 3、运行时错误 1（27 §10）
 static int runScript(const char* path, bool trace) {
   size_t len = 0;
@@ -175,7 +320,12 @@ static int runScript(const char* path, bool trace) {
       vm.trace = trace ? stdout : NULL;
       msVmRun(&vm, &chunk);
       if (vm.hasError) {
-        fprintf(stderr, "%s:%d: %s\n", path, vm.errLine > 0 ? vm.errLine : 0, vm.errMsg);
+        if (!msIsNil(&vm.curExc) && msIsInstance(&vm.curExc)) {
+          printUncaught(&vm, path, src);  // T023：uncaught 彩色 traceback（首行旧格式逐字兼容）
+        } else {
+          // OOM 兜底路径（curExc 未物化）：沿用直报错误槽文本
+          fprintf(stderr, "%s:%d: %s\n", path, vm.errLine > 0 ? vm.errLine : 0, vm.errMsg);
+        }
         // T020：模块体执行期的编译期等价错误（MRO 冲突等）按编译错退出码路由（27 §10）
         exitCode = strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1;
       }

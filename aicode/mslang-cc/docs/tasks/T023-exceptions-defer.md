@@ -3,7 +3,7 @@
 - 阶段: P6 异常/模块（roadmap 期 6）
 - 依赖: T020
 - 规模: L
-- 状态: 未开始
+- 状态: ✅
 - 设计文档: `docs/language/07-errors.md` 全文、`21-bytecode.md` §3.7
 
 ## 1. 目标与范围
@@ -30,12 +30,14 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] 07 §1-§5 全部示例输出逐字匹配（含 defer→catch 顺序例）
-- [ ] finally 四路径（正常/捕获/再抛/嵌套）全过；finally 覆盖 return/throw
-- [ ] 裸 throw 重抛保留 traceback（行号断言）
-- [ ] 自定义异常类（`class AppError : Error`）可抛可捕
-- [ ] 既有 fixtures 中"stderr TypeError/退出码 1"的用例在真实异常下行为不变
-- [ ] uncaught traceback 输出格式（文件:行 + 源码行 + 指示）符合 20 §1 风格
+- [x] 07 §1-§5 全部示例输出逐字匹配（含 defer→catch 顺序例）
+- [x] finally 四路径（正常/捕获/再抛/嵌套）全过；finally 覆盖 return/throw
+- [x] 裸 throw 重抛保留 traceback（行号断言）
+- [x] 自定义异常类（`class AppError : Error`）可抛可捕
+- [x] 既有 fixtures 中"stderr TypeError/退出码 1"的用例在真实异常下行为不变
+- [x] uncaught traceback 输出格式（文件:行 + 源码行 + 指示）符合 20 §1 风格
+
+DoD 证据注记：首两条以 `tests/fixtures/exception/basics.ms` / `defer_unwind.ms` golden（07 §1/§4 逐字）为准；uncaught 格式钉于 `traceback.ms`（`.code`=1 + stderr 首行针 + 帧列表 + 源码行 ^ 指示）；兼容条目由 174 项既有用例全绿背书（首行 `path:line: msg` 逐字保持，仅追加 traceback 尾部）。
 
 ## 5. 测试计划
 
@@ -77,3 +79,7 @@ try { risky() } catch ValueError, TypeError { print("vt") } catch e { print("all
 
 - unwind 与闭包闭合点的顺序：帧销毁时先 RUN_DEFERS 再闭合 upvalue——顺序错误将导致 defer 内闭包读已闭合值，单测专设此场景。
 - 彩色输出在 Windows Terminal 旧控制台的兼容：启用 VT 处理失败时降级纯文本（plat 层一次性探测）。
+- 编码注记：PUSH_TRY 拆分为 `PUSH_TRY <t catch> <u8 stateSlot>` + `PUSH_FINALLY <t finally>` 双指令（21-bytecode.md §3.7 草案的 3 操作数形态受 EXT 累积仅作用首操作数限制；见 opcodes.h 注释）。
+- 限制：break/continue 跨 finally 编译期拒绝（"not supported yet"）；defer 尾参 `*spread` 拒绝；用户自定义异常类单 ID 子句（`catch AppErr {}`）按裸绑定解析（静态不可知——内置 19 名经 parser/binder 改判；多类型子句/双 token 形态可捕获用户类）；弃置挂起生成器的 defer 不执行（close 归 T037）。
+- 兼容：既有 .err 针与退出码经 msVmRaise errMsg 同步逐字保持；uncaught 首行格式不变。
+- Task 9 修复：catch/finally resume 时清 curExc——恢复"curExc 非 nil = 进行中异常"不变量；此前已捕获遗留的 curExc 会使后续直写槽错误（iterErr 等）物化被跳过、陈旧异常被再度分发（单测 catchThenDirectSlotErrorFresh 钉）。

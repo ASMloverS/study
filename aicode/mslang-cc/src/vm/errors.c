@@ -224,6 +224,10 @@ void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t*
         *outIp = rec->catchEntry;
         *outStackTop = vm->stackTop;
         *resumed = true;
+        // 异常已交付栈面（catch 参数/excTemp 局部承接重抛）：curExc 清 nil 恢复"非 nil = 进行中"
+        // 不变量——否则此前已捕获遗留的 curExc 会令后续直写槽错误（iterErr 等）物化被跳过、
+        // 陈旧异常被再度分发（materializeExcIfNeeded 仅以 nil 判物化需求）
+        vm->curExc = msValueNil();
         vm->hasError = false;
         return;
       }
@@ -236,6 +240,7 @@ void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t*
           *outIp = rec->finallyEntry;
           *outStackTop = vm->stackTop;
           *resumed = true;
+          vm->curExc = msValueNil();  // 同 catch 交付：重抛源在栈，curExc 复位不变量
           vm->hasError = false;
           return;
         }
