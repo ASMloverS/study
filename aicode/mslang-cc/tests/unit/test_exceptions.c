@@ -746,6 +746,26 @@ TEST(deferFinallyOrder) {  // defer 注册于 try 体：finally 先（try 出口
   free(b.out);
 }
 
+TEST(deferReturnValueRooted) {  // 回归（review High）：堆对象返回值在 defer 调用 GC 窗口内保持 root
+  //（OP_RETURN peek 不先弹——pop 入 C 局部即脱离 root 面，1B 堆压下被扫成悬垂指针）
+  RunResult r = runSrcHeapCap(
+      "func mk() { return \"p\" + \"q\" }\n"
+      "func f() { defer mk(); return [1, 2] }\n"
+      "var r = f()\nprint(r)\n", "1");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "[1, 2]\n", r.out);
+  free(r.out);
+}
+
+TEST(deferInLoopPerIteration) {  // 04 §7：defer 语句每次执行注册一条——循环 N 次 N 条，LIFO 出口
+  RunResult r = runSrc("func f() {\n    for i in range(3) { defer print(i) }\n    print(\"body\")\n}\nf()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "body\n2\n1\n0\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -816,6 +836,8 @@ int main(int argc, char** argv) {
       deferWithArgsSnapshotOrder,
       deferUnderHeapPressure,
       deferFinallyOrder,
+      deferReturnValueRooted,
+      deferInLoopPerIteration,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

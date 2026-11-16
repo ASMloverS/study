@@ -2185,7 +2185,9 @@ void msVmRunFrames(MsVM* vm) {
       }
 
       OPCODE(OP_RETURN) {
-        MsValue ret = pop(vm);
+        MsValue ret = vm->stack[vm->stackTop - 1];  // peek 不先弹：C 局部脱离 root 面——defer 调用含
+        // GC 窗口（msVmCallValue 分配），pop 入局部后堆对象返回值被扫即悬垂（review High UAF）；
+        // 值留栈顶跨 defers 标记，净尽后方弹（失败路径整栈经 unwind 废弃，不经弹点）
         MsFrame* cur = &vm->frames[vm->frameCount - 1];
         int32_t base = cur->base;
         // T023 Task 7：帧出口 defer（04 §7 LIFO 尽力）——先于 try 残弹/upvalue 闭合/弹帧执行；
@@ -2205,6 +2207,7 @@ void msVmRunFrames(MsVM* vm) {
           cur = &vm->frames[vm->frameCount - 1];  // defer 调用可嵌套扩 frames（realloc 搬移）：重取
           base = cur->base;
         }
+        vm->stackTop--;  // 弹返回值（defers 净尽后；成功路径各调用对称，栈顶即返回值位）
         // T023 防御：弹本帧 try 记录（编译器 Task 5/6 发射 POP_TRY 配对；此处兜早退/穿透路径残留
         // ——防 frameBase 复用错配。错误路径不经此（PRE_DISPATCH 已中止），unwind 自行弹帧无双重弹）
         while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase >= cur->base) {
