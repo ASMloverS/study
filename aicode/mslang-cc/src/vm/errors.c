@@ -208,7 +208,7 @@ static void materializeExcIfNeeded(MsVM* vm) {
 
 // unwind 主循环：自顶帧向 entry 搜索 try 记录（catch 匹配不弹记录、置 inCatch 相位——防自捕获循环；
 // 记录弹出纪律：编译码 POP_TRY（try/catch 体尾）+ VM 于 inCatch 再抛与 finally 直入路径弹）。
-// 本帧无可用记录：defers（Task 7 实装，此处恒空表）→ 闭合 upvalue → 弹帧；弹穿 entry = uncaught。
+// 本帧无可用记录：defers（Task 7 实装；失败替换 curExc 续搜）→ 闭合 upvalue → 弹帧；弹穿 entry = uncaught。
 // 每轮顶先物化 nil-curExc（直写槽来源）——物化结果跨轮存活（curExc 非 nil 后不再触发）
 void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t* outStackTop) {
   *resumed = false;
@@ -269,10 +269,27 @@ void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t*
   *resumed = false;  // uncaught：hasError 保持，curExc 交上层（tools/ms.c 后续任务用）
 }
 
-// 帧出口 defer 执行（Task 7 实装；本任务恒无 defers 表——保链接占位）
+// 帧出口 defer 执行（Task 7）：LIFO 逐记录调用（记录 = [callee, a1..argc, argc]，末位定界）。
+// 尽力语义：任一 defer 失败不阻其余（07 §4）——调用前清 hasError 借道，失败值记 outLastErr；
+// 返回 false = 存在失败，outLastErr = 最后失败值（OOM 兜底 nil 由调用方 raiseFromSlot 收口）。
+// hasError 终了还原入口态：unwind 语境（true）续搜/未捕获出口语义不变；错误槽接管归调用方
+//（OP_RETURN raise 路径重置；msVmUnwind 置 curExc 续搜——否则未捕获 defer 异常被静默吞没）。
 bool msRunFrameDefers(MsVM* vm, int32_t frameIdx, MsValue* outLastErr) {
-  (void)vm;
-  (void)frameIdx;
-  (void)outLastErr;
-  return true;
+  MsObjList* ds = vm->frames[frameIdx].defers;  // 表经帧 root 标记（msErrorsMarkRoots）
+  const bool entryErr = vm->hasError;
+  *outLastErr = msValueNil();
+  bool allOk = true;
+  while (ds->count > 0) {
+    int32_t argc = (int32_t)ds->items[ds->count - 1].as.i;  // 末位 argc
+    int32_t start = ds->count - 2 - argc;                   // 本记录 callee 位
+    vm->hasError = false;  // 清槽供调用（callee/argv 调用首压即栈 root，call.c 契约）
+    MsValue r;
+    if (!msVmCallValue(vm, &ds->items[start], &ds->items[start + 1], argc, &r)) {
+      allOk = false;
+      *outLastErr = vm->curExc;  // 最后失败值（raise 路径已置；OOM 兜底 nil 由调用方处理）
+    }
+    ds->count = start;  // 弹本记录（LIFO；count 前移槽复用安全）
+  }
+  vm->hasError = entryErr;
+  return allOk;
 }

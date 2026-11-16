@@ -71,6 +71,7 @@ typedef struct FuncState {
   int32_t trySp, tryCap;
   int32_t retTempSlot;  // T023 Task 6：return 值跨 finally 链暂存槽（-1 未分配，retTempEnsure 惰性取号）
   bool isMethod;  // T020：本帧是否方法直层体（super 限定；嵌套函数/静态方法为 false）
+  bool isModuleFrame;  // T023：模块层帧（defer 限定函数体内，04 §7；root true / compileFuncProto inner false）
 } FuncState;
 
 static void compErr(FuncState* fs, const AstNode* n, int32_t len, const char* msg) {
@@ -1658,7 +1659,7 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
     base = scan + 1;
   }
   FuncState inner = {proto, NULL, 0, 0, NULL, 0, 0, fs->diags, fs->file, 0, base, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
-                     NULL, 0, 0, NULL, 0, 0, -1, isMethod};
+                     NULL, 0, 0, NULL, 0, 0, -1, isMethod, false};
   // T018：宿主捕获表（binder 附着清单 → 本函数 upvalue 表，先于体编译）：
   // isLocal = 直接捕获本帧槽（depth-1 ≤ 定义处推导式深度；伪帧槽经 comprResolveSlot 重映射，
   // tri fresh 目标经 alias 重映射到每轮新鲜槽 W）；间接条目按名取宿主表（binder 透传链保证存在）
@@ -2245,6 +2246,46 @@ static void emitReturn(FuncState* fs, AstNode* n) {
   finPopReg(fs, i0 - 1, n->line);  // JMP 链首 L_fin_pop（其 POP_TRY 弹链首记录）
 }
 
+// T023 Task 7：defer <call> 编译（04 §7）——注册即求值快照。callee + args 依序入栈后
+// PUSH_DEFER argc 收窗入帧调度表（执行归 VM 帧出口：RETURN/unwind LIFO）。
+// s.m(args) 经 GET_ATTR 物化 bound（注册时绑定）；super.m(args) 经 MEMBER→GET_SUPER 同物化；
+// f(args) 任意可调用表达式求值入栈。spread 拒绝（快照无展开时机语义）。
+static void compileDefer(FuncState* fs, AstNode* n) {
+  const int32_t line = n->line;
+  AstNode* call = n->as.exprStmt.expr;
+  if (call == NULL || call->kind != AST_CALL ||
+      (call->as.call.count > 0 && call->as.call.spread[call->as.call.count - 1])) {
+    compErr(fs, n, 5, "defer requires a call expression without spread");
+    return;
+  }
+  if (fs->isModuleFrame) {  // 模块层禁用（04 §7；parser funcDepth 已拦，编译侧防御）
+    compErr(fs, n, 5, "defer is only allowed inside a function");
+    return;
+  }
+  if (call->as.call.count > 254) {  // argc u8 操作数（bound 展开注册 +1 须 ≤255）
+    compErr(fs, n, 1, "too many arguments in defer call");
+    return;
+  }
+  if (call->as.call.callee->kind == AST_MEMBER &&
+      !isSuperRef(call->as.call.callee->as.memberExpr.obj)) {
+    const AstNode* m = call->as.call.callee;
+    compileExpr(fs, m->as.memberExpr.obj);
+    int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
+    emitConstOp(fs, OP_GET_ATTR, k, line);  // 物化 bound（快照：注册时绑定接收者）
+    emitByte(fs, chunkAddIcSlot(fs->chunk));  // 独立 IC 槽（冷路径；PIC 按名盲探不得复用他站槽位）
+    for (int32_t i = 0; i < call->as.call.count; i++) {
+      compileExpr(fs, call->as.call.args[i]);
+    }
+  } else {
+    compileExpr(fs, call->as.call.callee);
+    for (int32_t i = 0; i < call->as.call.count; i++) {
+      compileExpr(fs, call->as.call.args[i]);
+    }
+  }
+  emitOp(fs, OP_PUSH_DEFER, line);
+  emitByte(fs, (ms_u8)call->as.call.count);
+}
+
 static void compileStmt(FuncState* fs, AstNode* n) {
   if (n == NULL) {  // 解析残留部分节点（诊断已发）：跳过
     return;
@@ -2288,6 +2329,9 @@ static void compileStmt(FuncState* fs, AstNode* n) {
       break;
     case AST_TRY:
       compileTry(fs, n);
+      break;
+    case AST_DEFER:  // T023：defer <call>（04 §7 注册即求值快照）
+      compileDefer(fs, n);
       break;
     case AST_BREAK:
       emitBreak(fs, n);
@@ -2333,7 +2377,7 @@ bool compilerCompile(AstNode* module, Chunk* out, const char* file, MsDiagSink* 
   int32_t scan = -1;
   scanMaxLocalSlot(module, &scan);
   FuncState fs = {out, NULL, 0, 0, NULL, 0, 0, diags, file, 0, scan + 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
-                  NULL, 0, 0, NULL, 0, 0, -1, false};
+                  NULL, 0, 0, NULL, 0, 0, -1, false, true};
   for (int32_t i = 0; i < module->as.list.count; i++) {
     compileStmt(&fs, module->as.list.items[i]);
   }

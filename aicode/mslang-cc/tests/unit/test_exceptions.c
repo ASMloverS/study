@@ -5,6 +5,7 @@
 // Task 4：native 层错误宏收口——直写槽起源（bErr 等）同产真实异常（C 面 curExc 钉测）
 // Task 5：compileTry（catch 段）+ MATCH_CATCH + excTemp/catchStack 纪律
 // Task 6：finally 状态机（四入口/return 跨越/覆盖语义）+ 类型子句带绑定语法 + 加固钉测
+// Task 7：defer（04 §7）——PUSH_DEFER 注册快照 + RETURN/unwind 帧出口 LIFO 执行 + bound 展开
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -640,6 +641,111 @@ TEST(finallyUnderHeapPressure) {  // GC 压力（1B 阈值）：finally 状态�
   free(b.out);
 }
 
+TEST(deferLifo) {  // Task 7：注册序 LIFO——体尾执行后 c/b/a（04 §7）
+  RunResult r = runSrc("func f() {\n    defer print(\"a\")\n    defer print(\"b\")\n    defer print(\"c\")\n    print(\"body\")\n}\nf()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "body\nc\nb\na\n", r.out);
+  free(r.out);
+}
+
+TEST(deferRunsBeforeCatch) {  // 07 §4 原例：unwind 帧销毁前 defer 先于外层 catch
+  RunResult r = runSrc("func work() {\n    defer print(\"always\")\n    throw ValueError(\"boom\")\n}\ntry { work() } catch e { print(e.str()) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "always\nValueError: boom\n", r.out);
+  free(r.out);
+}
+
+TEST(deferExceptionChain) {  // defer 内再 throw：后续 defer 仍执行（尽力）；末次失败替换退出值
+  RunResult r = runSrc("func f() {\n    defer print(\"d1\")\n    defer func() { throw ValueError(\"in-defer\") }()\n    defer print(\"d3\")\n}\ntry { f() } catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "d3\nd1\nin-defer\n", r.out);
+  free(r.out);
+}
+
+TEST(deferReplacesReturnValue) {  // defer 异常替换 return 值（04 §7：exit 值被替换）
+  RunResult r = runSrc("func f() {\n    defer func() { throw ValueError(\"ov\") }()\n    return 1\n}\ntry { print(f()) } catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "ov\n", r.out);
+  free(r.out);
+}
+
+TEST(deferBeforeUpvalueClose) {  // 风险点：帧出口 defer 先于弹帧——闭包体读帧局部见终值；返出闭包续算
+  RunResult r = runSrc("func mk() {\n    var x = 41\n    var g = func() { x = x + 1; return x }\n    g()\n    defer func() { print(\"x=\" + str(x)) }()\n    return g\n}\nvar h = mk()\nprint(h())\nprint(h())\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "x=42\n43\n44\n", r.out);
+  free(r.out);
+}
+
+TEST(deferArgSnapshot) {  // 04 §7 快照：注册即求值（i 捕获 1，后继改写不影响）
+  RunResult r = runSrc("func f() {\n    var i = 1\n    defer print(i)\n    i = 2\n    return i\n}\nvar r = f()\nprint(r)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\n2\n", r.out);
+  free(r.out);
+}
+
+TEST(deferMethodCall) {  // s.m(args)：GET_ATTR 物化 bound 快照——exit 调用置位后返回值落地
+  RunResult r = runSrc("class H {\n    var closed = false\n    func close() { this.closed = true; print(\"closed\") }\n}\nfunc use() {\n    var h = H()\n    defer h.close()\n    print(\"using\")\n    return h\n}\nvar h2 = use()\nprint(h2.closed)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "using\nclosed\ntrue\n", r.out);
+  free(r.out);
+}
+
+TEST(deferNativeMethodBound) {  // native 方法 bound（list.append）：注册展开 [fn, recv, args…] 同对象快照
+  RunResult r = runSrc("func f() {\n    var l = [1]\n    defer l.append(99)\n    l.append(2)\n    return l\n}\nvar r = f()\nprint(r)\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "[1, 2, 99]\n", r.out);
+  free(r.out);
+}
+
+TEST(deferModuleLevelRejected) {  // 模块层 defer → 编译错（parser funcDepth + 编译 isModuleFrame 双拦）
+  RunResult r = runSrc("defer print(\"x\")\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(deferNonCallRejected) {  // 非调用形 defer → 编译错（parser 拦截）
+  RunResult r = runSrc("func f() {\n    defer 1 + 1\n}\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(deferWithArgsSnapshotOrder) {  // 多实参各自注册时快照（v 两读皆 "x"，v 后改 "z" 不影响）
+  RunResult r = runSrc("func cat(a, b, c) { print(a + b + c) }\nfunc f() {\n    var v = \"x\"\n    defer cat(v, \"y\", v)\n    v = \"z\"\n}\nf()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "xyx\n", r.out);
+  free(r.out);
+}
+
+TEST(deferUnderHeapPressure) {  // GC 压力（1B 阈值）：defer 调度表经帧 root 标记常驻（Task 1 同款面）
+  RunResult r = runSrcHeapCap("func f() {\n    var s = \"payload\"\n    defer print(s)\n    return 0\n}\nf()\n", "1");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "payload\n", r.out);
+  free(r.out);
+}
+
+TEST(deferFinallyOrder) {  // defer 注册于 try 体：finally 先（try 出口）d 后（函数出口，04 §7）
+  RunResult a = runSrc("func f() {\n    try { defer print(\"d\") } finally { print(\"fin\") }\n    print(\"tail\")\n}\nf()\n");
+  EXPECT(ctx, a.compileOk);
+  EXPECT(ctx, !a.hasError);
+  EXPECT_STREQ(ctx, "fin\ntail\nd\n", a.out);
+  free(a.out);
+  RunResult b = runSrc("func g() {\n    try { defer print(\"d\"); throw ValueError(\"x\") } finally { print(\"fin\") }\n}\ntry { g() } catch e { print(\"c:\" + e.msg) }\n");
+  EXPECT(ctx, b.compileOk);
+  EXPECT(ctx, !b.hasError);
+  EXPECT_STREQ(ctx, "fin\nd\nc:x\n", b.out);  // unwind：finally（try 出口）→ 帧出口 defer → 外层 catch
+  free(b.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -697,6 +803,19 @@ int main(int argc, char** argv) {
       pushTryExtWidenedFinally,
       rethrowErrLinePreserved,
       finallyUnderHeapPressure,
+      deferLifo,
+      deferRunsBeforeCatch,
+      deferExceptionChain,
+      deferReplacesReturnValue,
+      deferBeforeUpvalueClose,
+      deferArgSnapshot,
+      deferMethodCall,
+      deferNativeMethodBound,
+      deferModuleLevelRejected,
+      deferNonCallRejected,
+      deferWithArgsSnapshotOrder,
+      deferUnderHeapPressure,
+      deferFinallyOrder,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

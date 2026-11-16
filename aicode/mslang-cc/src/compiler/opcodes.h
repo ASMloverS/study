@@ -89,8 +89,8 @@ typedef enum MsOpcode {
   OP_POP_TRY,
   OP_THROW,        // 抛出栈顶值
   OP_MATCH_CATCH,  // <const class>：peek 异常 → 类匹配压 bool（异常留栈，T023）
-  OP_PUSH_DEFER,   // <const fn>
-  OP_RUN_DEFERS,   // <u8 n>
+  OP_PUSH_DEFER,   // <u8 argc>：栈窗 [callee, a1..an] 快照入帧调度表（04 §7，T023）
+  OP_RUN_DEFERS,   // <u8 n>（保留：帧出口语义内部化于 RETURN/unwind，无发射方）
   OP_RERAISE,      // 裸 throw 重抛
   // 并发（21 §3.8）
   OP_MAKE_CHAN,  // <u8 cap>

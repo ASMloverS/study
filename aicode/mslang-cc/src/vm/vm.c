@@ -764,6 +764,7 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_THROW);  // 抛出/重抛 + unwind-resume
   SET_HANDLER(OP_RERAISE);
   SET_HANDLER(OP_MATCH_CATCH);  // T023：catch 链类型探测（compileTry 发射）
+  SET_HANDLER(OP_PUSH_DEFER);  // T023：帧出口 defer 注册（compileDefer 发射，Task 7）
 #define OPCODE(opname) LBL(opname):
 #define NEXT()               \
   do {                       \
@@ -2187,6 +2188,23 @@ void msVmRunFrames(MsVM* vm) {
         MsValue ret = pop(vm);
         MsFrame* cur = &vm->frames[vm->frameCount - 1];
         int32_t base = cur->base;
+        // T023 Task 7：帧出口 defer（04 §7 LIFO 尽力）——先于 try 残弹/upvalue 闭合/弹帧执行；
+        // 失败异常替换 return 值（raise + unwind：同帧记录已由编译 POP_TRY 链弹净，unwind 外搜接管）
+        if (cur->defers != NULL && cur->defers->count > 0) {
+          frame->ip = ip;  // trace 语境同步（defer 调用内再抛时本帧行号准确）
+          MsValue lastErr = msValueNil();
+          if (!msRunFrameDefers(vm, vm->frameCount - 1, &lastErr)) {
+            if (msIsNil(&lastErr)) {
+              msVmRaiseFromSlot(vm, chunkLineAt(chunk, instrOff));  // OOM 兜底（curExc nil 直建）
+            } else {
+              msVmRaise(vm, &lastErr);  // defer 异常替换返回值（trace 首抛已挂即保留）
+            }
+            UNWIND_OR_EXIT();
+            NEXT();  // resume：外层捕获续跑（本帧已被 unwind 弹出）
+          }
+          cur = &vm->frames[vm->frameCount - 1];  // defer 调用可嵌套扩 frames（realloc 搬移）：重取
+          base = cur->base;
+        }
         // T023 防御：弹本帧 try 记录（编译器 Task 5/6 发射 POP_TRY 配对；此处兜早退/穿透路径残留
         // ——防 frameBase 复用错配。错误路径不经此（PRE_DISPATCH 已中止），unwind 自行弹帧无双重弹）
         while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase >= cur->base) {
@@ -3047,6 +3065,52 @@ void msVmRunFrames(MsVM* vm) {
         if (vm->tryCount > 0) {
           vm->tryCount--;
         }
+        NEXT();
+      }
+
+      OPCODE(OP_PUSH_DEFER) {  // T023 <u8 argc>：栈窗 [callee, a1..an] 快照入帧调度表（04 §7）。
+        // bound 方法展开为 [fn|native, recv, a1..an]（argc+1，OP_CALL bound 同款栈形）——
+        // 执行侧 msRunFrameDefers 走泛化 msVmCallValue（recv 居实参首的 C 调用面契约）
+        const int32_t argc = code[ip++];
+        MsFrame* cur = &vm->frames[vm->frameCount - 1];
+        if (cur->defers == NULL) {
+          cur->defers = msObjListNew(vm);  // 栈窗即 root（分配窗口安全）
+          if (cur->defers == NULL) {
+            RUNTIME_ERROR("RuntimeError: out of memory");
+          }
+        }
+        if (!msVmPush(vm, msValueObj(&cur->defers->head))) {  // 表落栈 root（拷贝窗口纪律）
+          goto dispatchExit;  // StackOverflow 槽已置
+        }
+        const int32_t win = vm->stackTop - argc - 2;  // 窗口基（表 root 之下的 callee 位）
+        MsValue callee = vm->stack[win];
+        const int32_t recBase = cur->defers->count;  // 本记录基（半推失败回滚基线）
+        int32_t recArgc = argc;  // 表内记录 argc（bound 展开 +1）
+        bool ok = true;
+        if (callee.kind == MS_VAL_OBJ && callee.as.obj->type == MS_OBJ_BOUND_METHOD) {
+          MsObjBoundMethod* bm = (MsObjBoundMethod*)callee.as.obj;  // bm 经栈窗 root
+          MsValue m = bm->method;
+          if (m.kind == MS_VAL_OBJ && m.as.obj->type == MS_OBJ_NATIVE) {
+            m.kind = MS_VAL_NATIVE;  // native 方法值解包 fn（调用面契约，同 OP_CALL bound 路径）
+            m.as.native = ((MsObjNative*)m.as.obj)->fn;
+          }
+          ok = msObjListPush(vm, cur->defers, m) && msObjListPush(vm, cur->defers, bm->receiver);
+          recArgc++;
+        } else {
+          ok = msObjListPush(vm, cur->defers, callee);
+        }
+        for (int32_t i = 0; ok && i < argc; i++) {  // 原实参逐一拷入（源栈槽稳定：listPush 非 GC 点）
+          ok = msObjListPush(vm, cur->defers, vm->stack[win + 1 + i]);
+        }
+        if (ok) {
+          ok = msObjListPush(vm, cur->defers, msValueInt(recArgc));  // 末位 argc（记录定界）
+        }
+        vm->stackTop--;  // 弹表 root
+        if (!ok) {
+          cur->defers->count = recBase;  // 回滚半推记录（无 argc 终结符的残表会坏 msRunFrameDefers 定界）
+          RUNTIME_ERROR("RuntimeError: out of memory");
+        }
+        vm->stackTop -= argc + 1;  // 弹操作数窗口（恒原 argc+1 槽）
         NEXT();
       }
 

@@ -178,7 +178,7 @@ const MsOpndLayout msOpLayouts[OP__COUNT] = {
     OPL_NONE,         // POP_TRY
     OPL_NONE,         // THROW
     OPL_CONST,        // MATCH_CATCH
-    OPL_CONST,        // PUSH_DEFER
+    OPL_U8,           // PUSH_DEFER（argc，T023：注册收窗）
     OPL_U8,           // RUN_DEFERS
     OPL_NONE,         // RERAISE
     OPL_U8,           // MAKE_CHAN

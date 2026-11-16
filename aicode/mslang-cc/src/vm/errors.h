@@ -70,7 +70,7 @@ void msVmRaise(MsVM* vm, const MsValue* excValue);
 void msVmRaiseFromSlot(MsVM* vm, int32_t errLine);
 // unwind 主循环（Task 3 实装）
 void msVmUnwind(MsVM* vm, int32_t entry, bool* resumed, int32_t* outIp, int32_t* outStackTop);
-// 帧出口 defer 执行（Task 7 实装）
+// 帧出口 defer 执行（Task 7 实装）：LIFO 尽力逐记录调用；true = 全过；false + outLastErr = 最后失败值
 bool msRunFrameDefers(MsVM* vm, int32_t frameIdx, MsValue* outLastErr);
 // gc.c markRoots 接入：excClasses 缓存 + curExc + 各帧 defers 表
 void msErrorsMarkRoots(MsVM* vm);
