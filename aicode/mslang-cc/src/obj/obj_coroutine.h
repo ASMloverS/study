@@ -25,6 +25,14 @@ typedef struct MsUpvalLink {
   struct MsObjUpvalue* upv;    // 挂起期间 location=&closed（自包含，无悬垂）
 } MsUpvalLink;
 
+// 挂起帧 try 记录暂存（T023 Task 8，偏移形态）：恢复按新帧 base 还原绝对位
+typedef struct MsTryPark {
+  int32_t catchEntry, finallyEntry;
+  int32_t savedOff;   // savedStackTop - frameBase（挂起时换算）
+  int32_t stateSlot;
+  bool inCatch;
+} MsTryPark;
+
 typedef struct MsObjCoroutine {
   MsObj head;
   const Chunk* chunk;          // 生成器函数原型
@@ -36,6 +44,9 @@ typedef struct MsObjCoroutine {
   ms_u8 state;                 // MsCoroState
   MsUpvalLink* links;          // upvalue 重联表
   int32_t linkCount, linkCap;
+  MsTryPark* parked;           // T023：挂起帧 try 记录暂存（纯整数，GC 无需标记）
+  int32_t parkedCount, parkedCap;
+  struct MsObjList* defers;    // T023：挂起帧 defer 表接管（markChildren 标记；恢复归还帧）
 } MsObjCoroutine;
 
 // 契约：chunk/closure 须由调用方先行落栈 root（msObjAlloc 入口 guard 可触发全量回收）

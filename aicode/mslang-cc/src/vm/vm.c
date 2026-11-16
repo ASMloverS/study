@@ -2651,10 +2651,19 @@ void msVmRunFrames(MsVM* vm) {
             MS_ARRAY_PUSH(co->links, co->linkCount, co->linkCap, link);
           }
         }
-        // T023 防御：弹挂起帧 try 记录（Task 8 换真实迁移——挂起跨 yield 捕获；此前防 frameBase 复用错配）
-        while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase >= cur->base) {
+        // T023 Task 8：本帧 try 记录与 defers 迁入协程（偏移化）；vm->tryStack 相应弹除。
+        // 自顶（内层）迁出 → parked[0]=最内、parked[count-1]=最外；恢复逆序还原 LIFO。
+        // 挂起期间 parked 纯整数免标记；defers 经 markChildren 标记；弃置挂起生成器的 defer
+        // 不执行（04 §7 函数出口语义——耗尽/异常到达才执行；close 类比归 T037）
+        while (vm->tryCount > 0 && vm->tryStack[vm->tryCount - 1].frameBase == cur->base) {
+          MsTryRecord* rec = &vm->tryStack[vm->tryCount - 1];
+          MsTryPark p = {rec->catchEntry, rec->finallyEntry, rec->savedStackTop - cur->base,
+                         rec->stateSlot, rec->inCatch};
+          MS_ARRAY_PUSH(co->parked, co->parkedCount, co->parkedCap, p);
           vm->tryCount--;
         }
+        co->defers = cur->defers;  // 接管（可为 NULL）
+        cur->defers = NULL;        // 帧即弹——指针防双悬
         msVmCloseUpvalues(vm, &vm->stack[cur->base]);
         vm->frameCount--;
         *coroSlot = v;  // 值覆盖协程槽（协程经调用方变量/迭代槽保活；覆盖至退出间无分配点）

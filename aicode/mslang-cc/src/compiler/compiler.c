@@ -1413,6 +1413,16 @@ static bool bodyHasDirectYield(const AstNode* n) {
         }
       }
       return bodyHasDirectYield(n->as.switchCase.body);
+    case AST_TRY:  // T023：try/catch/finally 体可含 yield（漏扫 → 隐式生成器漏判，直跑帧 YIELD 崩）
+      if (bodyHasDirectYield(n->as.tryStmt.tryBlock)) {
+        return true;
+      }
+      for (int32_t i = 0; i < n->as.tryStmt.catchCount; i++) {
+        if (bodyHasDirectYield(n->as.tryStmt.catches[i].block)) {
+          return true;
+        }
+      }
+      return bodyHasDirectYield(n->as.tryStmt.finallyBlock);
     default:  // 表达式/叶子/其余语句形态（yield 为语句，表达式位不可达）
       return false;
   }

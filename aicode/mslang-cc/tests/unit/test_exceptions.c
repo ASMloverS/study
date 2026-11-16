@@ -6,6 +6,7 @@
 // Task 5：compileTry（catch 段）+ MATCH_CATCH + excTemp/catchStack 纪律
 // Task 6：finally 状态机（四入口/return 跨越/覆盖语义）+ 类型子句带绑定语法 + 加固钉测
 // Task 7：defer（04 §7）——PUSH_DEFER 注册快照 + RETURN/unwind 帧出口 LIFO 执行 + bound 展开
+// Task 8：生成器 try 记录与 defers 迁移——YIELD 挂起偏移化入协程、RESUME 逆序还原（跨挂起捕获/finally/defer）
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -766,6 +767,95 @@ TEST(deferInLoopPerIteration) {  // 04 §7：defer 语句每次执行注册一�
   free(r.out);
 }
 
+TEST(deferSuperMethod) {  // M-1：super.m() defer——GET_SUPER 物化基类 bound 快照，帧出口执行
+  RunResult r = runSrc(
+      "class Base {\n"
+      "    func close() { print(\"base-closed\") }\n"
+      "}\n"
+      "class Sub : Base {\n"
+      "    func work() {\n"
+      "        defer super.close()\n"
+      "        print(\"work\")\n"
+      "    }\n"
+      "}\n"
+      "Sub().work()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "work\nbase-closed\n", r.out);
+  free(r.out);
+}
+
+TEST(deferSpreadRejected) {  // M-2：defer f(*xs) → 编译错（快照无展开时机语义，compileDefer 拦截）
+  RunResult r = runSrc("func t(a) {}\nfunc f() {\n    var xs = [1]\n    defer t(*xs)\n}\nf()\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(generatorTryAcrossYield) {  // Task 8：try 记录跨挂起/恢复存活——恢复后 throw 由挂起前 catch 捕获
+  RunResult r = runSrc(
+      "func g() {\n"
+      "    try {\n"
+      "        yield 1\n"
+      "        throw ValueError(\"after\")\n"
+      "    } catch e { yield \"c:\" + e.msg }\n"
+      "}\n"
+      "var it = g()\nprint(next(it))\nprint(next(it))\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\nc:after\n", r.out);
+  free(r.out);
+}
+
+TEST(generatorDeferOnExhaust) {  // Task 7 钉：末次恢复片内注册（defer 后即耗尽）——无跨挂起迁移参与
+  RunResult r = runSrc(
+      "func g() {\n    yield 1\n    yield 2\n    defer print(\"d\")\n}\n"
+      "var it = g()\nprint(next(it))\nprint(next(it))\nprint(next(it))\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\n2\nd\nnil\n", r.out);
+  free(r.out);
+}
+
+TEST(generatorDeferAcrossYield) {  // Task 8：defer 先注册、跨挂起存活（迁移）、耗尽时执行（T017 耗尽 next → nil）
+  RunResult r = runSrc(
+      "func g() {\n    defer print(\"dd\")\n    yield 1\n    yield 2\n}\n"
+      "var it = g()\nprint(next(it))\nprint(next(it))\nprint(next(it))\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\n2\ndd\nnil\n", r.out);
+  free(r.out);
+}
+
+TEST(generatorFinallyAcrossYield) {  // Task 8：finally 跨挂起——恢复后未捕获异常 unwind 时 finally 先跑再外抛
+  RunResult r = runSrc(
+      "func g() {\n    try {\n        yield 1\n        throw ValueError(\"x\")\n    } finally { print(\"fin\") }\n}\n"
+      "var it = g()\nprint(next(it))\ntry { print(next(it)) } catch e { print(\"caught:\" + e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\nfin\ncaught:x\n", r.out);
+  free(r.out);
+}
+
+TEST(generatorUncaughtThroughYield) {  // Task 8：恢复后未捕获异常 → 终止协程 + 穿透 next 外抛（记录已随 unwind 消费）
+  RunResult r = runSrc(
+      "func g() {\n    try { yield 1; throw ValueError(\"boom\") } catch TypeError { yield 9 }\n}\n"
+      "var it = g()\nprint(next(it))\ntry { next(it) } catch e { print(\"out:\" + e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\nout:boom\n", r.out);
+  free(r.out);
+}
+
+TEST(generatorDeferAcrossYieldHeapPressure) {  // GC 压力（1B 阈值）：挂起期 defer 表经协程 markChildren 常驻
+  RunResult r = runSrcHeapCap(
+      "func g() {\n    defer print(\"dd\")\n    yield 1\n    yield 2\n}\n"
+      "var it = g()\nprint(next(it))\nprint(next(it))\nprint(next(it))\n", "1");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "1\n2\ndd\nnil\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -838,6 +928,14 @@ int main(int argc, char** argv) {
       deferFinallyOrder,
       deferReturnValueRooted,
       deferInLoopPerIteration,
+      deferSuperMethod,
+      deferSpreadRejected,
+      generatorTryAcrossYield,
+      generatorDeferOnExhaust,
+      generatorDeferAcrossYield,
+      generatorFinallyAcrossYield,
+      generatorUncaughtThroughYield,
+      generatorDeferAcrossYieldHeapPressure,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
