@@ -523,6 +523,14 @@ TEST(finallyOverridesThrow) {  // finally 体内 throw 替换进行中的异常�
   free(r.out);
 }
 
+TEST(rethrowInCatchRunsFinally) {  // catch 相位再抛 → VM 直入 finally（inCatch→finallyEntry 路径）
+  RunResult r = runSrc("func f() { try { throw ValueError(\"a\") } catch e { throw ValueError(\"b\") } finally { print(\"f\") } }\ntry { f() } catch e2 { print(e2.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "f\nb\n", r.out);
+  free(r.out);
+}
+
 TEST(returnThroughFinally) {  // 双层 finally return 链：内 → 外 → retTemp 返回原值
   RunResult r = runSrc("func f() { try { try { return \"deep\" } finally { print(\"in\") } } finally { print(\"out\") } }\nprint(f())\n");
   EXPECT(ctx, r.compileOk);
@@ -550,6 +558,12 @@ TEST(catchTypedWithBind) {  // Part 1 语法：类型子句带绑定（catch App
 
 TEST(breakAcrossFinallyRejected) {  // break 穿越循环内 finally：编译期拒绝（状态机不支持回跳）
   RunResult r = runSrc("for i in range(3) { try { break } finally { print(\"f\") } }\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(continueAcrossFinallyRejected) {  // continue 穿越循环内 finally：同 break 编译期拒绝
+  RunResult r = runSrc("for i in range(3) { try { continue } finally { print(\"f\") } }\n");
   EXPECT(ctx, !r.compileOk);
   free(r.out);
 }
@@ -671,10 +685,12 @@ int main(int argc, char** argv) {
       finallyRunsOnAllPaths,
       finallyOverridesReturn,
       finallyOverridesThrow,
+      rethrowInCatchRunsFinally,
       returnThroughFinally,
       reraisePreservesTrace,
       catchTypedWithBind,
       breakAcrossFinallyRejected,
+      continueAcrossFinallyRejected,
       finallyNestedTry,
       excNameTableSync,
       pushTryExtWidened,

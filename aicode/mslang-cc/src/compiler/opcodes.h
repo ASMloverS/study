@@ -127,7 +127,8 @@ typedef enum MsOpndLayout {
   OPL_CONST_U8,
   OPL_CONST_CONST,
   OPL_JUMP_JUMP,
-  OPL_JUMP_U8,  // T023：PUSH_TRY（jump catch + u8 stateSlot；EXT 前缀仅作用首操作数）
+  OPL_JUMP_U8,  // T023：PUSH_TRY（jump catch + u8 stateSlot；EXT 前缀仅作用首操作数）。
+                // 尾随操作数字节须计入偏移走查（compiler.c jumpTrailingBytes；新增带尾随字节的跳转布局须同步）
   OPL_CONST_U8_U8,
   OPL_CONST_U8_U8_U8,
   OPL_SPECIAL,

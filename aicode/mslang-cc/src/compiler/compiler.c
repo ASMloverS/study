@@ -1113,6 +1113,17 @@ static void finPopReg(FuncState* fs, int32_t tryIdx, int32_t line) {
   MS_ARRAY_PUSH(tc->finPops, tc->finPopCount, tc->finPopCap, j);
 }
 
+// 自 fromOneBased（1 起下标，含）向外扫描首个活跃 finally（hasFinally && !inFinallyBody；
+// 死 finally 记录已弹，跳过）。返回其 1 起下标；0 = 无。emitReturn 链首 / 出口分发外层目标共用
+static int32_t activeFinallyOutward(const FuncState* fs, int32_t fromOneBased) {
+  for (int32_t i = fromOneBased; i > 0; i--) {
+    if (fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
+      return i;
+    }
+  }
+  return 0;
+}
+
 // break/continue：仅循环体内合法（binder 已拦）；跳转收集到当前循环上下文
 // T023：跳出前补弹循环内进入的 try 记录（仅 catch-only）；finally 跨越编译期拒绝（Task 6：
 // 循环回跳无法接入状态机分发——trySp > loop.tryDepth 的 finally 无论死活均报错）
@@ -2158,9 +2169,8 @@ static void compileTry(FuncState* fs, AstNode* n) {
   }
   free(endJumps);  // 恒空（finally 形态不入 endJumps）——统一释放点
   // ---- L_fin_pop：唯一编译器 POP_TRY 点（体尾/子句尾/链尾/return 链多入口统一回填） ----
-  TryCtx* mine = &fs->tries[myIdx];
-  for (int32_t e = 0; e < mine->finPopCount; e++) {
-    patchJump(fs, mine->finPops[e]);
+  for (int32_t e = 0; e < fs->tries[myIdx].finPopCount; e++) {  // 索引访问：tries 动态数组禁跨编译持指针
+    patchJump(fs, fs->tries[myIdx].finPops[e]);
   }
   emitOp(fs, OP_POP_TRY, n->line);
   // ---- L_fin_body：PUSH_FINALLY 操作数（VM unwind 直入点：已弹记录、压 curExc、state=1） ----
@@ -2185,13 +2195,7 @@ static void compileTry(FuncState* fs, AstNode* n) {
   patchJump(fs, jNotRethrow);     // L_chk3：state=2 → return 链
   emitStateCheck(fs, stateSlot, 2, n->line);
   int32_t jNotRet = emitJump(fs, OP_JMP_IF_FALSE, n->line);
-  int32_t outer = 0;  // 下一目标：最外方向首个活跃 finally（1 起下标；0 = 无 → 直接返回）
-  for (int32_t i = myIdx; i > 0; i--) {
-    if (fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
-      outer = i;
-      break;
-    }
-  }
+  int32_t outer = activeFinallyOutward(fs, myIdx);  // 外层方向首个活跃 finally（0 = 无 → 直接返回）
   for (int32_t i = myIdx; i > outer; i--) {  // 跨越的活 catch-only 逐层弹（死 finally 记录跳过）
     if (!fs->tries[i - 1].hasFinally) {
       emitOp(fs, OP_POP_TRY, n->line);
@@ -2221,13 +2225,7 @@ static void emitReturn(FuncState* fs, AstNode* n) {
   } else {
     emitOp(fs, OP_LOAD_NIL, n->line);
   }
-  int32_t i0 = 0;  // 链首：最内层活跃 finally（1 起下标；0 = 无跨越）
-  for (int32_t i = fs->trySp; i > 0; i--) {
-    if (fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
-      i0 = i;
-      break;
-    }
-  }
+  int32_t i0 = activeFinallyOutward(fs, fs->trySp);  // 链首：最内层活跃 finally（0 = 无跨越）
   if (i0 == 0) {  // 无 finally 跨越：finally 体（含死记录）全跳过，弹活 catch-only 即返
     for (int32_t i = fs->trySp; i > 0; i--) {
       if (!fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
