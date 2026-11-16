@@ -3,6 +3,8 @@
 // Task 2 review：msg 链深度限幅回归 + 形态优先序/实参校验钉测
 // Task 3：throw 编译 + raise/unwind + trace 挂载（uncaught 形态；catch 形态归 Task 5）
 // Task 4：native 层错误宏收口——直写槽起源（bErr 等）同产真实异常（C 面 curExc 钉测）
+// Task 5：compileTry（catch 段）+ MATCH_CATCH + excTemp/catchStack 纪律
+// Task 6：finally 状态机（四入口/return 跨越/覆盖语义）+ 类型子句带绑定语法 + 加固钉测
 #include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
 
 #include "obj/obj_class.h"
@@ -480,6 +482,150 @@ TEST(catchUnderHeapPressure) {  // GC 压力（1B 阈值）：MATCH_CATCH 名解
   free(r.out);
 }
 
+// ---- Task 6：finally 状态机 + 类型子句带绑定 ----
+
+TEST(finallyRunsOnAllPaths) {  // 四入口全走 finally：正常尾/catch 命中/catch 未中再抛/跨帧 unwind
+  RunResult a = runSrc("try { print(\"a\") } finally { print(\"f\") }\nprint(\"after\")\n");
+  EXPECT(ctx, a.compileOk);
+  EXPECT(ctx, !a.hasError);
+  EXPECT_STREQ(ctx, "a\nf\nafter\n", a.out);
+  free(a.out);
+  RunResult b = runSrc("try { throw ValueError(\"x\") } catch e { print(\"c\") } finally { print(\"f\") }\n");
+  EXPECT(ctx, b.compileOk);
+  EXPECT(ctx, !b.hasError);
+  EXPECT_STREQ(ctx, "c\nf\n", b.out);
+  free(b.out);
+  RunResult c = runSrc("try { throw ValueError(\"x\") } catch TypeError { print(\"t\") } finally { print(\"f\") }\n");
+  EXPECT(ctx, c.compileOk);
+  EXPECT(ctx, c.hasError);
+  EXPECT_STREQ(ctx, "f\n", c.out);  // 再抛路径 finally 先行
+  free(c.out);
+  RunResult d = runSrc("func f() { try { throw ValueError(\"x\") } finally { print(\"f\") } }\ntry { f() } catch e { print(\"outer:\" + e.msg) }\n");
+  EXPECT(ctx, d.compileOk);
+  EXPECT(ctx, !d.hasError);
+  EXPECT_STREQ(ctx, "f\nouter:x\n", d.out);
+  free(d.out);
+}
+
+TEST(finallyOverridesReturn) {  // finally 体内 return 覆盖 try 体 return（retTemp 后写者胜）
+  RunResult r = runSrc("func f() { try { return 1 } finally { return 2 } }\nprint(f())\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "2\n", r.out);
+  free(r.out);
+}
+
+TEST(finallyOverridesThrow) {  // finally 体内 throw 替换进行中的异常（记录已弹 → 直达外层）
+  RunResult r = runSrc("func f() { try { throw ValueError(\"a\") } finally { throw ValueError(\"b\") } }\ntry { f() } catch e { print(e.msg) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "b\n", r.out);
+  free(r.out);
+}
+
+TEST(returnThroughFinally) {  // 双层 finally return 链：内 → 外 → retTemp 返回原值
+  RunResult r = runSrc("func f() { try { try { return \"deep\" } finally { print(\"in\") } } finally { print(\"out\") } }\nprint(f())\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "in\nout\ndeep\n", r.out);
+  free(r.out);
+}
+
+TEST(reraisePreservesTrace) {  // 任务书 §5.1 RERAISE：裸 throw 重抛 trace 首帧仍为原抛出点
+  RunResult r = runSrc("func inner() {\n    throw ValueError(\"x\")\n}\nfunc mid() { try { inner() } catch e { throw } }\ntry { mid() } catch e2 { print(e2.trace[0]) }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT(ctx, strstr(r.out, ":2:") != NULL);
+  EXPECT(ctx, strstr(r.out, "inner") != NULL);
+  free(r.out);
+}
+
+TEST(catchTypedWithBind) {  // Part 1 语法：类型子句带绑定（catch AppError e）
+  RunResult r = runSrc("class AppError : Error { func __init__(m) { this.msg = m } }\nfunc fail() { throw AppError(\"app\") }\ntry { fail() } catch AppError e { print(\"t:\" + e.msg) } catch e { print(\"bare\") }\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "t:app\n", r.out);
+  free(r.out);
+}
+
+TEST(breakAcrossFinallyRejected) {  // break 穿越循环内 finally：编译期拒绝（状态机不支持回跳）
+  RunResult r = runSrc("for i in range(3) { try { break } finally { print(\"f\") } }\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+}
+
+TEST(finallyNestedTry) {  // finally 体内嵌套 try/return：外层 return 被内层 finally return 覆盖
+  RunResult r = runSrc("func f() { try { return 0 } finally { try { return 1 } finally { print(\"inner\") } } }\nprint(f())\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "inner\n1\n", r.out);
+  free(r.out);
+}
+
+TEST(excNameTableSync) {  // parser 19 名表 ↔ VM excClasses 同源钉（增类须两侧同步）
+  MsVM vm;
+  msVmInit(&vm);
+  EXPECT(ctx, msExceptionsEnsure(&vm));
+  for (int i = 0; i < MS_EXC__COUNT; i++) {
+    MsObjClass* k = vm.excClasses[i];
+    EXPECT(ctx, k != NULL);
+    if (k != NULL) {
+      EXPECT(ctx, msIsBuiltinExcName(k->name->bytes, (int32_t)k->name->byteLen));
+    }
+  }
+  msVmFree(&vm);
+}
+
+TEST(pushTryExtWidened) {  // catch 目标 >255 字节：EXT 宽操作数物化后 unwind 命中（源级垫长）
+  char src[8192];
+  int len = snprintf(src, sizeof(src), "try {\n    var x = 0\n");
+  for (int i = 0; i < 300 && len < (int)sizeof(src) - 96; i++) {
+    len += snprintf(src + len, sizeof(src) - (size_t)len, "    x = x + 1\n");
+  }
+  snprintf(src + len, sizeof(src) - (size_t)len, "    throw ValueError(\"far\")\n} catch e { print(e.msg) }\n");
+  RunResult r = runSrc(src);
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "far\n", r.out);
+  free(r.out);
+}
+
+TEST(pushTryExtWidenedFinally) {  // 宽 catch 目标 + finally（stateSlot 非零）：finishChunk 跳转走查尾随字节回归
+  char src[8192];
+  int len = snprintf(src, sizeof(src), "func f() {\n    var x = 0\n    try {\n");
+  for (int i = 0; i < 300 && len < (int)sizeof(src) - 128; i++) {
+    len += snprintf(src + len, sizeof(src) - (size_t)len, "        x = x + 1\n");
+  }
+  snprintf(src + len, sizeof(src) - (size_t)len,
+           "        throw ValueError(\"far\")\n    } catch e { print(\"c:\" + e.msg) } finally { print(\"fin\") }\n}\nf()\n");
+  RunResult r = runSrc(src);
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "c:far\nfin\n", r.out);
+  free(r.out);
+}
+
+TEST(rethrowErrLinePreserved) {  // M2 直证：uncaught 链尾重抛 errLine 保持原 throw 行
+  RunResult r = runSrc("func f() {\n    throw ValueError(\"x\")\n}\nfunc g() { try { f() } catch TypeError { print(\"no\") } }\ng()\n");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT_EQ(ctx, 2, r.errLine);
+  free(r.out);
+}
+
+TEST(finallyUnderHeapPressure) {  // GC 压力（1B 阈值）：finally 状态机纯栈操作（无分配窗口）钉
+  RunResult a = runSrcHeapCap("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch e { print(e.msg) } finally { print(\"fin\") }\n", "1");
+  EXPECT(ctx, a.compileOk);
+  EXPECT(ctx, !a.hasError);
+  EXPECT_STREQ(ctx, "x\nfin\n", a.out);
+  free(a.out);
+  RunResult b = runSrcHeapCap("func g() { try { throw ValueError(\"y\") } finally { print(\"fin\") } }\ntry { g() } catch e { print(\"caught:\" + e.msg) }\n", "1");
+  EXPECT(ctx, b.compileOk);
+  EXPECT(ctx, !b.hasError);
+  EXPECT_STREQ(ctx, "fin\ncaught:y\n", b.out);  // VM 直入 L_fin_body：excTemp 存取 + state=1 重抛
+  free(b.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -522,6 +668,19 @@ int main(int argc, char** argv) {
       breakAcrossTry,
       bareThrowReraise,
       catchUnderHeapPressure,
+      finallyRunsOnAllPaths,
+      finallyOverridesReturn,
+      finallyOverridesThrow,
+      returnThroughFinally,
+      reraisePreservesTrace,
+      catchTypedWithBind,
+      breakAcrossFinallyRejected,
+      finallyNestedTry,
+      excNameTableSync,
+      pushTryExtWidened,
+      pushTryExtWidenedFinally,
+      rethrowErrLinePreserved,
+      finallyUnderHeapPressure,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

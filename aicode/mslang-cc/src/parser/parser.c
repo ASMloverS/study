@@ -2095,8 +2095,9 @@ static AstNode* parseSwitchStmt(Parser* p) {
   return node;
 }
 
-// try/catch/finally（07 §1）：类型子句在前、裸绑定兜底最后
+// try/catch/finally（07 §1）：类型子句在前、裸绑定兜底最后；类型子句可带尾随绑定（Task 6：catch T e / catch A, B e）
 // 单 ID 子句按裸绑定解析（内置异常类名除外——排序按类型子句计；binder 复核改写归 T023）
+// 单 ID + 绑定（catch ValueError e）按双 token 消歧为类型子句 + 绑定
 static AstNode* parseTryStmt(Parser* p) {
   int32_t line = p->cur.line, col = p->cur.col;
   advance(p);  // try
@@ -2147,12 +2148,33 @@ static AstNode* parseTryStmt(Parser* p) {
           advance(p);
           MS_ARRAY_PUSH(types, typeCount, typeCap, t);
         }
+        if (check(p, TK_ID)) {  // Task 6：尾随绑定 catch A, B e {（类型表后 IDENT 即绑定名）
+          clause.bindName = p->cur.start;
+          clause.bindLen = p->cur.len;
+          advance(p);
+        }
         clause.typeCount = typeCount;
         clause.types = astNewNodeArray(p->arena, typeCount);
         if (typeCount > 0) {
           memcpy(clause.types, types, sizeof(AstNode*) * (size_t)typeCount);
         }
         free(types);
+      } else if (check(p, TK_ID)) {  // Task 6：类型 + 绑定 catch ValueError e {（双 token 消歧：首 ID 类型、次 ID 绑定）
+        AstNode** types = NULL;
+        int32_t typeCount = 0, typeCap = 0;
+        AstNode* firstType = astNewNode(p->arena, AST_IDENT, nameLine, nameCol);
+        firstType->as.ident.name = firstName;
+        firstType->as.ident.nameLen = firstLen;
+        MS_ARRAY_PUSH(types, typeCount, typeCap, firstType);
+        clause.typeCount = typeCount;
+        clause.types = astNewNodeArray(p->arena, typeCount);
+        if (typeCount > 0) {
+          memcpy(clause.types, types, sizeof(AstNode*) * (size_t)typeCount);
+        }
+        free(types);
+        clause.bindName = p->cur.start;
+        clause.bindLen = p->cur.len;
+        advance(p);
       } else {  // 裸绑定兜底：catch e（名恰为内置异常类名 → 实为类型子句，T023 binder 复核改写）
         clause.bindName = firstName;
         clause.bindLen = firstLen;

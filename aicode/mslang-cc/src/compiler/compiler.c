@@ -14,10 +14,14 @@ typedef struct LoopCtx {
   int32_t tryDepth;    // T023：循环入口 try 嵌套深度（break/continue 补弹跨越的 try 记录）
 } LoopCtx;
 
-// T023：try 编译上下文（compileTry 压/弹；finally 结构信息归 Task 6 启用）
+// T023：try 编译上下文（compileTry 压/弹；Task 6 起 finally 状态机字段生效）
 typedef struct TryCtx {
-  bool hasFinally;     // 本任务恒 false（Task 6 启用）
-  int32_t stateSlot;   // finally 状态槽（Task 6）
+  bool hasFinally;      // 带 finally：状态机布局（L_fin_pop 弹出点 + L_fin_body 分发）
+  int32_t stateSlot;    // finally 状态槽（0=正常 / 1=unwind / 2=return；catch-only 恒 0 占位）
+  int32_t excTempSlot;  // finally 入口暂存栈上异常（state=1 出口重抛源；catch-only 未用）
+  bool inFinallyBody;   // 正在编译 finally 体（记录已死：return 链跳过本层、不再弹出）
+  int32_t* finPops;     // L_fin_pop 跳转登记（jumps 表下标；体尾/子句尾/链尾/return 链多入口统一回填）
+  int32_t finPopCount, finPopCap;
 } TryCtx;
 
 // 推导式内联编译帧（T017 Task 4）：binder COMPR 伪帧槽位 → 真实帧槽位映射（按需物化）
@@ -65,6 +69,7 @@ typedef struct FuncState {
   int32_t catchSp, catchCap;
   TryCtx* tries;     // T023：活动 try 上下文栈（return/break/continue 补弹 POP_TRY 判定）
   int32_t trySp, tryCap;
+  int32_t retTempSlot;  // T023 Task 6：return 值跨 finally 链暂存槽（-1 未分配，retTempEnsure 惰性取号）
   bool isMethod;  // T020：本帧是否方法直层体（super 限定；嵌套函数/静态方法为 false）
 } FuncState;
 
@@ -189,6 +194,14 @@ static int32_t jumpWidthFor(int32_t target) {
 
 // 收束编译单元：peephole → 宽度松弛不动点 → 物化（EXT 前缀回填 + 行号表重建）
 // EXTENDED_ARG 长度变化触发的重定位在 patch 阶段统一处理（任务书 §6）
+
+// 跳转表指令的尾随操作数字节（PUSH_TRY：<catch> 后随 stateSlot u8；纯跳转 0）。
+// 走查若按 2 字节跳转推进会落在尾随字节上（stateSlot 值被误读为 opcode 而脱同步，
+// 物化漏写后续全部跳转操作数）——Task 5 catch-only 恒 0 值恰为 OP_NOP 单字节侥幸对齐
+static int32_t jumpTrailingBytes(ms_u8 op) {
+  return msOpLayouts[op] == OPL_JUMP_U8 ? 1 : 0;
+}
+
 static void finishChunk(FuncState* fs) {
   Chunk* c = fs->chunk;
   c->file = fs->file;  // T023：源文件名回填（fs->file 恒非空——compilerCompile 形参透传；借用 src 缓冲）
@@ -209,8 +222,9 @@ static void finishChunk(FuncState* fs) {
     while (off < c->codeLen) {
       posMap[off] = newOff;
       if (j < fs->jumpCount && fs->jumps[j].instrOffset == off) {
-        newOff += 2 + 2 * widths[j];  // EXT 前缀每级 2 字节（opcode + 高位字节）
-        off += 2;
+        int32_t trail = jumpTrailingBytes(c->code[off]);  // PUSH_TRY 尾随 stateSlot
+        newOff += 2 + 2 * widths[j] + trail;  // EXT 前缀每级 2 字节（opcode + 高位字节）
+        off += 2 + trail;
         j++;
       } else {
         int32_t size = chunkInstrSize(c, off);
@@ -256,7 +270,11 @@ static void finishChunk(FuncState* fs) {
       }
       newCode[newOff++] = c->code[off];
       newCode[newOff++] = (ms_u8)(t & 0xFF);
-      off += 2;
+      int32_t trail = jumpTrailingBytes(c->code[off]);  // 尾随操作数原样拷贝（stateSlot）
+      for (int32_t e = 0; e < trail; e++) {
+        newCode[newOff++] = c->code[off + 2 + e];
+      }
+      off += 2 + trail;
       j++;
     } else {
       int32_t size = chunkInstrSize(c, off);
@@ -1063,13 +1081,58 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
   }
 }
 
+// ---- T023 Task 6：finally 状态机助手 ----
+
+// return 值暂存槽（惰性取号；帧内全部 finally 链共享——后写者胜，finally 体 return 直达不经过）
+static int32_t retTempEnsure(FuncState* fs) {
+  if (fs->retTempSlot < 0) {
+    fs->retTempSlot = fs->nextTemp++;
+  }
+  return fs->retTempSlot;
+}
+
+// 状态槽写入：LOAD_CONST v + STORE_LOCAL slot（I64 常量；VM 直入路径写 msValueInt 同型可比）
+static void emitStateStore(FuncState* fs, int32_t slot, ms_i64 v, int32_t line) {
+  int32_t k = chunkAddConstInt(fs->chunk, v);
+  emitConstOp(fs, OP_LOAD_CONST, k, line);
+  localOp(fs, OP_STORE_LOCAL, slot, line);
+}
+
+// 状态槽比较：LOAD_LOCAL slot + LOAD_CONST v + COMPARE_EQ（bool 压栈，配 JMP_IF_FALSE）
+static void emitStateCheck(FuncState* fs, int32_t slot, ms_i64 v, int32_t line) {
+  localOp(fs, OP_LOAD_LOCAL, slot, line);
+  int32_t k = chunkAddConstInt(fs->chunk, v);
+  emitConstOp(fs, OP_LOAD_CONST, k, line);
+  emitOp(fs, OP_COMPARE_EQ, line);
+}
+
+// JMP 登记进指定 try 上下文的 L_fin_pop 入口表（compileTry 收尾统一回填）
+static void finPopReg(FuncState* fs, int32_t tryIdx, int32_t line) {
+  int32_t j = emitJump(fs, OP_JMP, line);
+  TryCtx* tc = &fs->tries[tryIdx];
+  MS_ARRAY_PUSH(tc->finPops, tc->finPopCount, tc->finPopCap, j);
+}
+
 // break/continue：仅循环体内合法（binder 已拦）；跳转收集到当前循环上下文
-// T023：跳出前补弹循环内进入的 try 记录（catch-only；finally 语义归 Task 6）
+// T023：跳出前补弹循环内进入的 try 记录（仅 catch-only）；finally 跨越编译期拒绝（Task 6：
+// 循环回跳无法接入状态机分发——trySp > loop.tryDepth 的 finally 无论死活均报错）
 static void emitTryPopsForLoopExit(FuncState* fs, const AstNode* n) {
-  int32_t pop = fs->trySp - currentLoop(fs)->tryDepth;
-  if (pop < 0) {  // 防御（tryDepth/trySp 维护错位）
+  LoopCtx* lc = currentLoop(fs);
+  if (fs->trySp - lc->tryDepth < 0) {  // 防御（tryDepth/trySp 维护错位）
     compErr(fs, n, 1, "try depth underflow on loop exit");
     return;
+  }
+  for (int32_t i = fs->trySp; i > lc->tryDepth; i--) {
+    if (fs->tries[i - 1].hasFinally) {
+      compErr(fs, n, n->kind == AST_BREAK ? 5 : 8, "break/continue across finally is not supported yet");
+      break;  // 每语句仅报一次
+    }
+  }
+  int32_t pop = 0;
+  for (int32_t i = fs->trySp; i > lc->tryDepth; i--) {
+    if (!fs->tries[i - 1].hasFinally) {
+      pop++;
+    }
   }
   for (int32_t i = 0; i < pop; i++) {
     emitOp(fs, OP_POP_TRY, n->line);
@@ -1584,7 +1647,7 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
     base = scan + 1;
   }
   FuncState inner = {proto, NULL, 0, 0, NULL, 0, 0, fs->diags, fs->file, 0, base, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
-                     NULL, 0, 0, NULL, 0, 0, isMethod};
+                     NULL, 0, 0, NULL, 0, 0, -1, isMethod};
   // T018：宿主捕获表（binder 附着清单 → 本函数 upvalue 表，先于体编译）：
   // isLocal = 直接捕获本帧槽（depth-1 ≤ 定义处推导式深度；伪帧槽经 comprResolveSlot 重映射，
   // tri fresh 目标经 alias 重映射到每轮新鲜槽 W）；间接条目按名取宿主表（binder 透传链保证存在）
@@ -1974,28 +2037,57 @@ static void compileSwitch(FuncState* fs, AstNode* n) {
   free(pendingTests);
 }
 
-// T023：try/catch 编译（07 §1；catch-only——finally 归 Task 6）。布局：
+// T023：try/catch/finally 编译（07 §1）。catch-only 布局（Task 5）：
 //   PUSH_TRY <catch> <stateSlot=0>；体尾 POP_TRY + JMP end（无异常路径）；
 //   unwind 入 catch（栈 [exc]、记录 inCatch）→ 逐类型 MATCH_CATCH 探测（peek 异常压 bool）→
 //   命中/裸子句：excTemp 暂存异常（裸 throw 重抛源）+ 绑定落盘（bindSlot local / 模块层 global）
 //   → 体（catchStack 压 excTemp）→ POP_TRY（弹 inCatch 记录）→ JMP end；
 //   末子句为类型子句且无裸兜底：链尾 THROW（exc 留栈重抛，外层续搜；errLine 保留原抛出点）
+// Task 6 finally 状态机布局（hasFinally）：
+//   PUSH_TRY <catch|0> <stateSlot> + PUSH_FINALLY <L_fin_body>（修订记录 finallyEntry）；
+//   四类入口：体尾/子句尾（state=0）、链尾未中（state=1，异常留栈）、return 链（emitReturn，state=2）
+//   → JMP L_fin_pop（唯一编译器 POP_TRY 点）→ L_fin_body；VM unwind 直入 L_fin_body
+//   （记录已弹、curExc 压栈、stateSlot 已置 1）。入口存 excTemp 后运行 finally 体，出口按
+//   state 分发：0 续行 / 1 重抛（外搜）/ 2 return 链（交外层活跃 finally 或 LOAD retTemp 返回）
 static void compileTry(FuncState* fs, AstNode* n) {
-  if (n->as.tryStmt.finallyBlock != NULL) {  // Task 6：finally 结构编译（本任务拒绝）
-    compErr(fs, n, 7, "finally is not supported yet");
-    return;
+  bool hasFinally = n->as.tryStmt.finallyBlock != NULL;
+  int32_t stateSlot = 0, excTempSlot = 0;  // catch-only 恒 0 占位（VM 不读）
+  if (hasFinally) {
+    stateSlot = fs->nextTemp++;
+    excTempSlot = fs->nextTemp++;
+    if (stateSlot > 255 || excTempSlot > 255) {  // u8 操作数/槽位域（PUSH_TRY 直发字节）
+      compErrAt(fs, n->line, "too many local variables");
+    }
   }
-  TryCtx tc = {false, 0};
+  TryCtx tc = {hasFinally, stateSlot, excTempSlot, false, NULL, 0, 0};
   MS_ARRAY_PUSH(fs->tries, fs->trySp, fs->tryCap, tc);
-  int32_t jCatch = emitJump(fs, OP_PUSH_TRY, n->line);
-  emitByte(fs, 0);  // stateSlot 操作数（finally 状态槽，Task 6；catch-only 恒 0）
+  int32_t myIdx = fs->trySp - 1;  // 动态数组：嵌套 try 压栈可搬移，禁止跨 compileStmt 持指针
+  int32_t jCatch = -1;
+  if (n->as.tryStmt.catchCount > 0) {
+    jCatch = emitJump(fs, OP_PUSH_TRY, n->line);
+  } else {  // catchless：catch 目标 0 哨兵（VM catchEntry==0 → 异常直入 finally）
+    emitOp(fs, OP_PUSH_TRY, n->line);
+    emitByte(fs, 0);
+  }
+  emitByte(fs, (ms_u8)stateSlot);
+  int32_t jFin = -1;
+  if (hasFinally) {
+    jFin = emitJump(fs, OP_PUSH_FINALLY, n->line);  // 紧随其后：修订本 try 记录 finallyEntry
+  }
   compileStmt(fs, n->as.tryStmt.tryBlock);
-  emitOp(fs, OP_POP_TRY, n->line);
-  int32_t* endJumps = NULL;  // 体尾/各子句 → end（同 compileSwitch 收集回填）
+  int32_t* endJumps = NULL;  // 体尾/各子句 → end（同 compileSwitch 收集回填；finally 形态不用）
   int32_t endCount = 0, endCap = 0;
-  int32_t jBodyEnd = emitJump(fs, OP_JMP, n->line);
-  MS_ARRAY_PUSH(endJumps, endCount, endCap, jBodyEnd);
-  patchJump(fs, jCatch);  // catch 链入口（unwind resume 点：栈 [exc]、记录 inCatch）
+  if (hasFinally) {
+    emitStateStore(fs, stateSlot, 0, n->line);  // 体正常尾：state=正常
+    finPopReg(fs, myIdx, n->line);
+  } else {
+    emitOp(fs, OP_POP_TRY, n->line);
+    int32_t jBodyEnd = emitJump(fs, OP_JMP, n->line);
+    MS_ARRAY_PUSH(endJumps, endCount, endCap, jBodyEnd);
+  }
+  if (jCatch >= 0) {
+    patchJump(fs, jCatch);  // catch 链入口（unwind resume 点：栈 [exc]、记录 inCatch）
+  }
   bool tailTyped = false;  // 末子句为类型子句（无裸兜底 → 链尾重抛）
   for (int32_t i = 0; i < n->as.tryStmt.catchCount; i++) {
     AstCatchClause* c = &n->as.tryStmt.catches[i];
@@ -2035,22 +2127,124 @@ static void compileTry(FuncState* fs, AstNode* n) {
       compileStmt(fs, c->block);
     }
     fs->catchSp--;
-    emitOp(fs, OP_POP_TRY, line);  // 弹 inCatch 记录（本子句消费完毕）
-    int32_t je = emitJump(fs, OP_JMP, line);
-    MS_ARRAY_PUSH(endJumps, endCount, endCap, je);
+    if (hasFinally) {  // 子句体尾：记录仍活（inCatch）——L_fin_pop 统一弹出
+      emitStateStore(fs, stateSlot, 0, line);
+      finPopReg(fs, myIdx, line);
+    } else {
+      emitOp(fs, OP_POP_TRY, line);  // 弹 inCatch 记录（本子句消费完毕）
+      int32_t je = emitJump(fs, OP_JMP, line);
+      MS_ARRAY_PUSH(endJumps, endCount, endCap, je);
+    }
     if (lastTest >= 0) {  // 末类型测试假跳 → 下一子句/链尾
       patchJump(fs, lastTest);
     }
     tailTyped = lastTest >= 0;  // 末子句形态（裸子句兜底则无需链尾重抛）
   }
   if (tailTyped) {
-    emitOp(fs, OP_THROW, n->line);  // exc 留栈：重抛外搜
+    if (hasFinally) {  // 链尾未中：异常留栈（入口存 excTemp），经 L_fin_pop 弹 inCatch 记录
+      emitStateStore(fs, stateSlot, 1, n->line);
+      finPopReg(fs, myIdx, n->line);
+    } else {
+      emitOp(fs, OP_THROW, n->line);  // exc 留栈：重抛外搜
+    }
   }
-  for (int32_t e = 0; e < endCount; e++) {
-    patchJump(fs, endJumps[e]);
+  if (!hasFinally) {
+    for (int32_t e = 0; e < endCount; e++) {
+      patchJump(fs, endJumps[e]);
+    }
+    free(endJumps);
+    fs->trySp--;  // try 上下文出栈（catch 体编译期保持压栈——return/break 穿越需补弹记录）
+    return;
   }
-  free(endJumps);
-  fs->trySp--;  // try 上下文出栈（catch 体编译期保持压栈——return/break 穿越需补弹记录）
+  free(endJumps);  // 恒空（finally 形态不入 endJumps）——统一释放点
+  // ---- L_fin_pop：唯一编译器 POP_TRY 点（体尾/子句尾/链尾/return 链多入口统一回填） ----
+  TryCtx* mine = &fs->tries[myIdx];
+  for (int32_t e = 0; e < mine->finPopCount; e++) {
+    patchJump(fs, mine->finPops[e]);
+  }
+  emitOp(fs, OP_POP_TRY, n->line);
+  // ---- L_fin_body：PUSH_FINALLY 操作数（VM unwind 直入点：已弹记录、压 curExc、state=1） ----
+  patchJump(fs, jFin);
+  emitStateCheck(fs, stateSlot, 1, n->line);  // state=1 → 栈上异常入 excTemp（其余状态栈平衡）
+  int32_t jNoStore = emitJump(fs, OP_JMP_IF_FALSE, n->line);
+  localOp(fs, OP_STORE_LOCAL, excTempSlot, n->line);
+  emitOp(fs, OP_POP, n->line);
+  patchJump(fs, jNoStore);
+  fs->tries[myIdx].inFinallyBody = true;  // 记录已死：期间 return 链跳过本层
+  compileStmt(fs, n->as.tryStmt.finallyBlock);
+  fs->tries[myIdx].inFinallyBody = false;
+  // ---- 出口分发：state 0 续行 / 1 重抛 / 2 return 链 ----
+  emitStateCheck(fs, stateSlot, 0, n->line);
+  int32_t jNotNormal = emitJump(fs, OP_JMP_IF_FALSE, n->line);
+  int32_t jEnd = emitJump(fs, OP_JMP, n->line);
+  patchJump(fs, jNotNormal);  // L_chk2
+  emitStateCheck(fs, stateSlot, 1, n->line);
+  int32_t jNotRethrow = emitJump(fs, OP_JMP_IF_FALSE, n->line);
+  localOp(fs, OP_LOAD_LOCAL, excTempSlot, n->line);
+  emitOp(fs, OP_THROW, n->line);  // state=1：重抛外搜（记录已弹，无自捕获环）
+  patchJump(fs, jNotRethrow);     // L_chk3：state=2 → return 链
+  emitStateCheck(fs, stateSlot, 2, n->line);
+  int32_t jNotRet = emitJump(fs, OP_JMP_IF_FALSE, n->line);
+  int32_t outer = 0;  // 下一目标：最外方向首个活跃 finally（1 起下标；0 = 无 → 直接返回）
+  for (int32_t i = myIdx; i > 0; i--) {
+    if (fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
+      outer = i;
+      break;
+    }
+  }
+  for (int32_t i = myIdx; i > outer; i--) {  // 跨越的活 catch-only 逐层弹（死 finally 记录跳过）
+    if (!fs->tries[i - 1].hasFinally) {
+      emitOp(fs, OP_POP_TRY, n->line);
+    }
+  }
+  if (outer > 0) {  // 有外层活跃 finally：state=2 移交，retTemp 原值续传
+    emitStateStore(fs, fs->tries[outer - 1].stateSlot, 2, n->line);
+    finPopReg(fs, outer - 1, n->line);
+  } else {
+    localOp(fs, OP_LOAD_LOCAL, retTempEnsure(fs), n->line);
+    emitOp(fs, OP_RETURN, n->line);
+  }
+  patchJump(fs, jNotRet);  // state 异常值防御（不可达：state ∈ {0,1,2}）
+  emitOp(fs, OP_LOAD_NIL, n->line);
+  emitOp(fs, OP_RETURN, n->line);
+  patchJump(fs, jEnd);  // Lend：state=0 正常续行
+  free(fs->tries[myIdx].finPops);
+  fs->trySp--;  // try 上下文出栈（finally 体编译期保持压栈——return 状态机需要层号）
+}
+
+// T023 Task 6：return 编译——finally 状态机接驳。求值后取链首（最内层活跃 finally）：
+// 无 → 弹全部活 catch-only 直接返回；有 → 值入 retTemp、链首 state=2、JMP 其 L_fin_pop
+// （内侧活 catch-only 逐层弹；死 finally 记录跳过——其 POP_TRY 已在 L_fin_pop 执行）
+static void emitReturn(FuncState* fs, AstNode* n) {
+  if (n->as.exprStmt.expr != NULL) {
+    compileExpr(fs, n->as.exprStmt.expr);
+  } else {
+    emitOp(fs, OP_LOAD_NIL, n->line);
+  }
+  int32_t i0 = 0;  // 链首：最内层活跃 finally（1 起下标；0 = 无跨越）
+  for (int32_t i = fs->trySp; i > 0; i--) {
+    if (fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
+      i0 = i;
+      break;
+    }
+  }
+  if (i0 == 0) {  // 无 finally 跨越：finally 体（含死记录）全跳过，弹活 catch-only 即返
+    for (int32_t i = fs->trySp; i > 0; i--) {
+      if (!fs->tries[i - 1].hasFinally && !fs->tries[i - 1].inFinallyBody) {
+        emitOp(fs, OP_POP_TRY, n->line);
+      }
+    }
+    emitOp(fs, OP_RETURN, n->line);
+    return;
+  }
+  for (int32_t i = fs->trySp; i > i0; i--) {  // 链首内侧活 catch-only 逐层弹（i0 为首故无活跃 finally）
+    if (!fs->tries[i - 1].hasFinally) {
+      emitOp(fs, OP_POP_TRY, n->line);
+    }
+  }
+  localOp(fs, OP_STORE_LOCAL, retTempEnsure(fs), n->line);
+  emitStateStore(fs, fs->tries[i0 - 1].stateSlot, 2, n->line);
+  finPopReg(fs, i0 - 1, n->line);  // JMP 链首 L_fin_pop（其 POP_TRY 弹链首记录）
 }
 
 static void compileStmt(FuncState* fs, AstNode* n) {
@@ -2104,17 +2298,7 @@ static void compileStmt(FuncState* fs, AstNode* n) {
       emitContinue(fs, n);
       break;
     case AST_RETURN:
-      if (n->as.exprStmt.expr != NULL) {
-        compileExpr(fs, n->as.exprStmt.expr);
-      } else {
-        emitOp(fs, OP_LOAD_NIL, n->line);
-      }
-      for (int32_t i = fs->trySp; i > 0; i--) {  // T023：return 穿越 try 记录弹出（finally 归 Task 6）
-        if (!fs->tries[i - 1].hasFinally) {
-          emitOp(fs, OP_POP_TRY, n->line);
-        }
-      }
-      emitOp(fs, OP_RETURN, n->line);
+      emitReturn(fs, n);
       break;
     case AST_YIELD:  // 生成器挂起（05 §4）：值可省（缺省 nil）
       if (n->as.exprStmt.expr != NULL) {
@@ -2151,7 +2335,7 @@ bool compilerCompile(AstNode* module, Chunk* out, const char* file, MsDiagSink* 
   int32_t scan = -1;
   scanMaxLocalSlot(module, &scan);
   FuncState fs = {out, NULL, 0, 0, NULL, 0, 0, diags, file, 0, scan + 1, NULL, 0, 0, NULL, 0, 0, NULL, 0, 0,
-                  NULL, 0, 0, NULL, 0, 0, false};
+                  NULL, 0, 0, NULL, 0, 0, -1, false};
   for (int32_t i = 0; i < module->as.list.count; i++) {
     compileStmt(&fs, module->as.list.items[i]);
   }
