@@ -150,7 +150,11 @@ def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]
         if not base.is_dir():
             continue
         for path in sorted(base.rglob("*.ms")):
-            rel = path.relative_to(tests).with_suffix("").as_posix()
+            rel_path = path.relative_to(tests)
+            # T024 目录型用例：tests/fixtures/modules/** 仅 main.ms 注册为用例，其余为被导入 helper
+            if group == "fixtures" and len(rel_path.parts) > 2 and rel_path.parts[1] == "modules" and path.name != "main.ms":
+                continue
+            rel = rel_path.with_suffix("").as_posix()
             case = Case(rel=rel, path=path)
             load_sidecars(case, timeout_default)
             cases.append(case)

@@ -1064,8 +1064,13 @@ void msVmRunFrames(MsVM* vm) {
         fromFile[fl] = '\0';
         MsValue m;
         if (!msModuleImport(vm, e->as.text.start, e->as.text.len, fromFile, &m)) {
+          if (strncmp(vm->errMsg, "SyntaxError:", 12) == 0) {  // 09 §4：被导入模块语法错 = 编译错等价
+            vm->errLine = chunkLineAt(chunk, instrOff);        // （不可 catch；ms.c:338 路由退出码 3，
+            vm->hasError = true;                               // 先例 OP_INHERIT_INIT MRO 冲突）
+            goto dispatchExit;
+          }
           if (!vm->hasError) {
-            RUNTIME_ERROR("%s", vm->errMsg);  // 加载失败（not found/SyntaxError）：raise + unwind
+            RUNTIME_ERROR("%s", vm->errMsg);  // 加载失败（not found）：raise + unwind
           }
           frame = &vm->frames[vm->frameCount - 1];  // 嵌套 run 可扩 frames（realloc 搬移）：unwind 后重取
           frame->ip = ip;                          // 顶帧行号同步（trace 语境，同 RUNTIME_ERROR 纪律）
