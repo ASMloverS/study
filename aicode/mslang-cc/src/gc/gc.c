@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "common/common.h"
+#include "module/module.h"
 #include "obj/obj_func.h"
 #include "obj/obj_map.h"
 #include "obj/slab.h"
@@ -123,6 +124,7 @@ static void markRoots(MsVM* vm) {
   msIcMarkRoots(vm);  // T022：IC 缓存值（Shape/Class/方法值）；ms_gc→ms_vm 符号依赖系有意——
   // 静态库符号在最终链接统一解析（上方 msValueObj 同款跨库调用），无需库间接线
   msErrorsMarkRoots(vm);  // T023：异常类缓存 + curExc + 各帧 defers 表（vm/errors.h 同款跨库）
+  msModuleRegistryMarkRoots(vm);  // T024：模块注册表（module/module.h 同款跨库；ns 经 markFn 展开）
 }
 
 void gcCollectAll(MsVM* vm) {

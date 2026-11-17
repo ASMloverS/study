@@ -1,0 +1,67 @@
+// T024：模块系统单测（Task 1）：模块对象类型/形态 + 注册表缓存与 GC 常驻
+// Task 2：入口 __name__/__file__（chunk 级命名空间）
+// Task 3：import 四形式端到端（加载/缓存/循环导入）
+// Task 4：五级解析补全（MS_PATH/ms_packages/内置标准库遮蔽）
+// Task 5：可见性（_ 私有两形式）与命名空间只读
+#include "run_src_drive.h"  // 须首入：内含 _POSIX_C_SOURCE 与执行驱动（后续任务用例共用）
+
+#include <string.h>
+
+#include "module/module.h"
+#include "gc/gc.h"
+#include "obj/obj_string.h"
+#include "test_harness.h"
+#include "vm/vm.h"
+
+TEST(moduleObjBasics) {  // 对象基线：ns 就绪、类型名 module、str 形态（file NULL = 内置）
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjString* name = msInternBytes(&vm, "strutil", 7);
+  MsObjModule* mod = msObjModuleNew(&vm, name, NULL);
+  EXPECT(ctx, mod != NULL);
+  EXPECT(ctx, mod->ns != NULL);
+  EXPECT(ctx, mod->loading == false);
+  MsValue v = msValueObj(&mod->head);
+  EXPECT_STREQ(ctx, msValueTypeName(&v), "module");
+  MsObjString* form = msValueStrForm(&vm, &v);
+  EXPECT(ctx, form != NULL);
+  EXPECT(ctx, form->byteLen >= 20);
+  EXPECT(ctx, memcmp(form->bytes, "<module 'strutil' (builtin)>", form->byteLen) == 0);
+  msVmFree(&vm);
+}
+
+TEST(moduleRegistryRoundtrip) {  // 注册表：键查往返 + GC 全量回收后常驻（永久代 + root 双保险）
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjString* name = msInternBytes(&vm, "m", 1);
+  MsObjModule* mod = msObjModuleNew(&vm, name, NULL);
+  EXPECT(ctx, mod != NULL);
+  EXPECT(ctx, msModuleRegistryAdd(&vm, "C:/abs/m.ms", mod));
+  EXPECT(ctx, msModuleRegistryFind(&vm, "C:/abs/m.ms") == mod);
+  EXPECT(ctx, msModuleRegistryFind(&vm, "C:/abs/other.ms") == NULL);
+  gcCollectAll(&vm);  // 无 root 引用仅注册表持有：必须存活（23 §7 运行期不卸载）
+  EXPECT(ctx, msModuleRegistryFind(&vm, "C:/abs/m.ms") == mod);
+  MsValue mv2 = msValueObj(&mod->head);  // GC 后对象头仍可判别（非悬垂）
+  EXPECT(ctx, msIsModule(&mv2));
+  msVmFree(&vm);
+}
+
+int main(int argc, char** argv) {
+  TestCtx ctx = {0};
+  int only = argc > 1 ? atoi(argv[1]) : -1;
+  typedef void (*TestFn)(TestCtx*);
+  const TestFn tests[] = {
+      moduleObjBasics,
+      moduleRegistryRoundtrip,
+  };
+  int total = (int)(sizeof(tests) / sizeof(tests[0]));
+  for (int i = 0; i < total; i++) {
+    if (only < 0 || only == i) {
+      tests[i](&ctx);
+    }
+  }
+  if (ctx.failures == 0) {
+    printf("all tests passed\n");
+  }
+  return ctx.failures == 0 ? 0 : 1;
+}

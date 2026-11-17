@@ -86,6 +86,8 @@ target_link_libraries(ms_obj PRIVATE ms_gc)
 target_link_libraries(ms_vm PRIVATE ms_gc)
 # T013：vm 持有 intern 表（intern.c 归 ms_obj）；静态库 PRIVATE 依赖仍传递至链接消费者
 target_link_libraries(ms_vm PRIVATE ms_obj)
+# T024：vm 持有模块注册表生命周期 + dispatch 调用加载器（module.c 归 ms_module）；PUBLIC 传递至单测链接面
+target_link_libraries(ms_vm PUBLIC ms_module)
 
 # T013：string 对象核心（FNV-1a 哈希 + UTF-8 扫描；rune/slice/iter/intern 归后续任务）
 target_sources(ms_obj PRIVATE src/obj/obj_string.c)

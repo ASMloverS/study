@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "module/module.h"
 #include "obj/obj_bigint.h"
 #include "obj/obj_class.h"
 #include "obj/obj_func.h"
@@ -523,6 +524,8 @@ const char* msValueTypeName(const MsValue* v) {
         case MS_OBJ_FUNCTION:  // T018：函数对象（closure 同名）
         case MS_OBJ_CLOSURE:
           return "function";
+        case MS_OBJ_MODULE:  // T024
+          return "module";
         default:
           return "object";
       }
@@ -706,6 +709,22 @@ static MsObjString* instanceForm(MsVM* vm, const MsObjInstance* inst) {
   const MsObjClass* c = inst->klass;
   int len = snprintf(buf, sizeof(buf), "<%.*s instance at 0x%llx>", (int)c->name->byteLen, c->name->bytes,
                      (unsigned long long)(uintptr_t)inst);
+  if (len < 0 || len >= (int)sizeof(buf)) {
+    len = (int)sizeof(buf) - 1;
+  }
+  return msObjStringNew(vm, buf, len);
+}
+
+// 模块形态（T024，09 §7）：<module 'name' from 'file'>；内置（file NULL）<module 'name' (builtin)>；截断钳制同 classForm
+static MsObjString* moduleForm(MsVM* vm, const MsObjModule* m) {
+  char buf[MS_MODULE_MAX_PATH + 64];
+  int len;
+  if (m->file != NULL) {
+    len = snprintf(buf, sizeof(buf), "<module '%.*s' from '%.*s'>", (int)m->name->byteLen, m->name->bytes,
+                   (int)m->file->byteLen, m->file->bytes);
+  } else {
+    len = snprintf(buf, sizeof(buf), "<module '%.*s' (builtin)>", (int)m->name->byteLen, m->name->bytes);
+  }
   if (len < 0 || len >= (int)sizeof(buf)) {
     len = (int)sizeof(buf) - 1;
   }
@@ -965,6 +984,9 @@ static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
         return classForm(vm, c);
       }
     }
+    if (v->as.obj->type == MS_OBJ_MODULE) {  // T024：模块形态（09 §7）
+      return moduleForm(vm, (const MsObjModule*)v->as.obj);
+    }
     if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：__str__ → 异常形态 → __repr__ → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;
       if (inst->klass != NULL && inst->klass->name != NULL) {
@@ -1015,6 +1037,9 @@ static MsObjString* reprFormDepth(MsVM* vm, const MsValue* v, int32_t depth) {
       if (c->name != NULL) {  // C 直构可无名：回落兜底形态
         return classForm(vm, c);
       }
+    }
+    if (v->as.obj->type == MS_OBJ_MODULE) {  // T024：模块形态（09 §7；repr 同形）
+      return moduleForm(vm, (const MsObjModule*)v->as.obj);
     }
     if (v->as.obj->type == MS_OBJ_INSTANCE) {  // T021/T023：repr 侧不走 __str__（06 §5）→ 异常形态 → 默认
       const MsObjInstance* inst = (const MsObjInstance*)v->as.obj;

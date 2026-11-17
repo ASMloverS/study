@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "module/module.h"
 #include "obj/obj_bigint.h"
 #include "obj/obj_class.h"
 #include "obj/obj_coroutine.h"
@@ -86,6 +87,8 @@ void msVmInit(MsVM* vm) {
   vm->frameCount = vm->frameCap = 0;
   vm->callDepth = 0;
   vm->globals = NULL;  // 全局表 msVmRun 首入分配（T015 map 承载；保持 init 后零堆基线）
+  vm->modules = NULL;  // T024：模块注册表（下方 msModuleRegistryInit 分配）
+  vm->entryFile = NULL;  // T024：入口绝对路径 msVmRun 首入登记
   vm->icReg = NULL;  // T022：IC 注册表首块惰性分配（ic.c）
   vm->heap = malloc(sizeof(GcHeap));
   MS_ASSERT(vm->heap != NULL);
@@ -106,6 +109,8 @@ void msVmInit(MsVM* vm) {
   gcSetMarkFn(MS_OBJ_UPVALUE, msObjUpvalueMarkChildren);  // T018：开放栈槽/闭合值
   gcSetMarkFn(MS_OBJ_COROUTINE, msObjCoroutineMarkChildren);  // T019：闭包/挂起栈/重联表 upvalue
   gcSetFreeFn(MS_OBJ_COROUTINE, msObjCoroutineFreeData);      // stack 与 links 数组随对象释放
+  gcSetMarkFn(MS_OBJ_MODULE, msObjModuleMarkChildren);  // T024：name/file/ns（对象本体永久代 + 注册表 root）
+  msModuleRegistryInit(vm);  // T024：注册表（calloc；零 GC 基线不受扰）
   vm->openUpvalues = NULL;  // 开放链空（捕获归 Task 4）
   vm->intern = malloc(sizeof(MsInternTable));
   MS_ASSERT(vm->intern != NULL);
@@ -163,6 +168,8 @@ void msVmFree(MsVM* vm) {
   free(vm->stack);
   free(vm->frames);
   free(vm->tryStack);  // T023：try 记录栈（纯整数无子对象）
+  free(vm->entryFile);  // T024：入口绝对路径（纯 C 缓冲）
+  msModuleRegistryFree(vm);  // T024：模块源/chunk/键（此后无 GC 触发——ic.h 契约）
   // globals map 归堆所有：随上方 gcHeapFree 释放（T015）
   memset(vm, 0, sizeof(*vm));  // 零态收尾：不重建堆（避免每周期泄漏一个 GcHeap）；复用需再 msVmInit
 }
