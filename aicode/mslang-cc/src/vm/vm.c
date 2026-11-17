@@ -2498,6 +2498,10 @@ void msVmRunFrames(MsVM* vm) {
           vm->stackTop -= 2;
           NEXT();
         }
+        if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_MODULE) {  // T024（09 §7）：命名空间只读
+          // （模块体内写自身全局走 STORE_GLOBAL 直写 ns，不经本指令——外部写一律拒绝）
+          RUNTIME_ERROR("AttributeError: module namespace is read-only");
+        }
         RUNTIME_ERROR("TypeError: '%s' does not support attribute assignment", msValueTypeName(&obj));
       }
 

@@ -175,6 +175,90 @@ TEST(importRelativeParent) {  // 09 §4 第 1 级：../ 上跳相对（嵌套目
   testRmtree(dir);
 }
 
+TEST(privacyNamedImportRejected) {  // 09 §3：from-import 具名取 _ 名 → ImportError
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var _hidden = 1\nvar shown = 2\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "try { from \"m\" import { _hidden } } catch ImportError { print(\"ImportError\") }\n"
+                            "from \"m\" import { shown }\n"
+                            "print(shown)\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "ImportError\n2\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(privacyWholeAccessAttrError) {  // 09 §3：整体访问 m._hidden → AttributeError（dunder 豁免）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var _hidden = 1\nvar shown = 2\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "import \"m\" as m\n"
+                            "try { print(m._hidden) } catch AttributeError { print(\"AttributeError\") }\n"
+                            "print(m.shown)\n"
+                            "print(m.__name__)\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "AttributeError\n2\nm\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(moduleNamespaceReadonly) {  // 09 §7：外部写命名空间 → AttributeError（模块体内写自身走 STORE_GLOBAL 合法）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var x = 1\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "import \"m\" as m\n"
+                            "try { m.x = 2 } catch AttributeError { print(\"AttributeError\") }\n"
+                            "print(m.x)\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "AttributeError\n1\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(moduleFuncSeesOwnGlobals) {  // chunk-ns 设计关键不变量：模块函数晚调用仍解析自身命名空间（同名不串味）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms",
+                            "var secret = 42\n"
+                            "var shown = 1\n"
+                            "func reveal() { return secret }\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "import \"m\" as m\n"
+                            "var secret = \"main-secret\"\n"  // 入口同名全局：不得遮蔽模块内解析
+                            "print(m.reveal())\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "42\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(importStarRuntimeAllowed) {  // 09 §2：import * 运行时放行（脚本侧限制归 fmt/linter T038）；_ 前缀跳过
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var a = 1\nvar _b = 2\nvar c = 3\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "from \"m\" import *\n"
+                            "print(a + c)\n"
+                            "try { print(_b) } catch Error { print(\"no-_b\") }\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "4\nno-_b\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -190,6 +274,11 @@ int main(int argc, char** argv) {
       importFromMsPackages,
       stdlibShadowWins,
       importRelativeParent,
+      privacyNamedImportRejected,
+      privacyWholeAccessAttrError,
+      moduleNamespaceReadonly,
+      moduleFuncSeesOwnGlobals,
+      importStarRuntimeAllowed,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
