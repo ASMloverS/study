@@ -1,6 +1,7 @@
 build/
 __mscache__/
 ms_packages/
+!tests/fixtures/modules/pkgpath/ms_packages/
 .vs/
 Testing/
 *.obj
