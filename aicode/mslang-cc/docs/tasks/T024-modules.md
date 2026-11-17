@@ -3,7 +3,7 @@
 - 阶段: P6 异常/模块（roadmap 期 6）
 - 依赖: T018
 - 规模: L
-- 状态: 未开始
+- 状态: ✅
 - 设计文档: `docs/language/09-modules.md` 全文
 
 ## 1. 目标与范围
@@ -31,12 +31,12 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] 09 §2/§7/§8 全部示例运行正确
-- [ ] 五级解析顺序各有命中用例（MS_PATH/ms_packages 用临时目录注入）
-- [ ] 循环导入 a⇄b：部分符号可用、未定义符号 AttributeError
-- [ ] `_` 私有：具名导入拒绝、整体访问 AttributeError
-- [ ] 模块只读：外部写命名空间 AttributeError
-- [ ] `__name__` 守卫：直接运行执行 / 被导入不执行
+- [x] 09 §2/§7/§8 全部示例运行正确（fixture `modules/basic`：四形式 + `type(su)`/`__name__` + 守卫；`modules/readonly`）
+- [x] 五级解析顺序各有命中用例（MS_PATH/ms_packages 用临时目录注入：单测 `importFromMsPath`/`importFromMsPackages`；第 1/2/5 级：`importRelativeParent`/`importBasicOnceAliasGuard`/`stdlibShadowWins` + fixture `modules/pkgpath`、`modules/stdlib-shadow`）
+- [x] 循环导入 a⇄b：部分符号可用、未定义符号 AttributeError（单测 `importCyclePartialNs` + fixture `modules/cycle`）
+- [x] `_` 私有：具名导入拒绝、整体访问 AttributeError（单测 `privacyNamedImportRejected`/`privacyWholeAccessAttrError` + fixture `modules/privacy`）
+- [x] 模块只读：外部写命名空间 AttributeError（单测 `moduleNamespaceReadonly` + fixture `modules/readonly`）
+- [x] `__name__` 守卫：直接运行执行 / 被导入不执行（单测 `importBasicOnceAliasGuard`（strutil 守卫空跑）+ fixture `modules/basic`）
 
 ## 5. 测试计划
 
@@ -74,4 +74,11 @@ if __name__ == "__main__" { print("main guard") }
 ## 6. 风险与备注
 
 - 多文件 fixture 需要跑器隔离：每个 fixture 目录复制到临时目录运行（防 `__mscache__` 与相对路径互染）——T002 跑器本任务扩展"目录型用例"。
+  - 落地注记：T024 采用**入口文件相对解析 + in-place 执行**（`modules/<case>/` 仅 `main.ms` 注册用例，helper 由 import 按入口目录解析；cmake/Tests.cmake 与 run_tests.py 同规则跳过）。临时目录复制隔离推迟至 T025——.msc 缓存（`__mscache__`）落地时一并处理，当前无缓存产物无互染面。
 - import 编译期 vs 运行期：v1 采用运行期加载（import 语句执行到才加载），与 09 §1"首次被 import 时执行"一致；编译器不预解析依赖。
+- 实现补充（与任务书 §2 的差异裁定）：
+  - 命名空间采用 **chunk 级归属**（`Chunk.ns`，`LOAD/STORE/DEF_GLOBAL` 按 `frame->chunk->ns` 解析；函数 chunk 经 `MAKE_FUNCTION`/`CLOSURE` 传播宿主 ns）——模块函数晚调用仍解析自身命名空间（单测 `moduleFuncSeesOwnGlobals` 钉死），IC 块随 chunk 归属恒探测同一 map、版本校验语义不变。
+  - 私有判定：单 `_` 前缀且非 `__` 开头（dunder 豁免，否则 `su.__name__` 与 09 §7 矛盾）。
+  - bare `import "net/addr"` 绑定路径基名 `addr`（09 §2 明示 bare 绑定模块名；嵌套路径建议配 `as`）。
+  - `__name__` = 导入书写路径去前导 `./`；注册表缓存键 = 归一化绝对路径（内置模块 `builtin:<name>`）。
+  - `import *` 运行时放行并入当前 chunk 命名空间（脚本侧限制归 fmt/linter T038；单测 `importStarRuntimeAllowed`）。
