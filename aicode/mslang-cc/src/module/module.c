@@ -20,6 +20,22 @@ static char* msStrDup(const char* s) {
   return d;
 }
 
+// 绝对化（Win _fullpath / POSIX realpath）；失败/超长返回 NULL（调用方按未命中/降级处理）
+static char* absPathDup(const char* p) {
+  char buf[MS_MODULE_MAX_PATH];
+#if defined(_WIN32)
+  char* r = _fullpath(buf, p, sizeof(buf));
+  if (r == NULL) {
+    return NULL;
+  }
+#else
+  if (realpath(p, buf) == NULL) {
+    return NULL;  // 不存在/超长：解析层已先行 fileExists 探测，此路径罕见
+  }
+#endif
+  return msStrDup(buf);
+}
+
 MsObjModule* msObjModuleNew(MsVM* vm, MsObjString* name, MsObjString* file) {
   MsObjModule* m = (MsObjModule*)msObjAlloc(vm, MS_OBJ_MODULE, sizeof(MsObjModule));
   if (m == NULL) {
@@ -118,9 +134,14 @@ MsObjModule* msModuleRegistryFind(MsVM* vm, const char* key) {
 }
 
 // ---- 以下加载器接口由后续任务实现（当前无调用方） ----
+// 入口脚本绝对化登记（第 2 级解析根 + ms_packages/ 定位根）；重复调用保留首次（msVmRun 复跑同 chunk 幂等）
+static char* absPathDup(const char* p);
+
 void msModuleSetEntryFile(MsVM* vm, const char* file) {
-  (void)vm;
-  (void)file;
+  if (vm->entryFile != NULL) {
+    return;
+  }
+  vm->entryFile = absPathDup(file);  // NULL（超长/失败）容忍：解析第 2 级降级跳过
 }
 
 bool msModuleImport(MsVM* vm, const char* path, int32_t pathLen, const char* fromFile, MsValue* out) {

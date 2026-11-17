@@ -22,7 +22,7 @@ TEST(moduleObjBasics) {  // 对象基线：ns 就绪、类型名 module、str �
   EXPECT(ctx, mod->ns != NULL);
   EXPECT(ctx, mod->loading == false);
   MsValue v = msValueObj(&mod->head);
-  EXPECT_STREQ(ctx, msValueTypeName(&v), "module");
+  EXPECT_STREQ(ctx, "module", msValueTypeName(&v));
   MsObjString* form = msValueStrForm(&vm, &v);
   EXPECT(ctx, form != NULL);
   EXPECT(ctx, form->byteLen >= 20);
@@ -46,6 +46,14 @@ TEST(moduleRegistryRoundtrip) {  // 注册表：键查往返 + GC 全量回收�
   msVmFree(&vm);
 }
 
+TEST(entryDunderNameFile) {  // 09 §8：入口 __name__ = "__main__"；__file__ = 入口书写路径（Task 2 新面）
+  RunResult r = runSrc("print(__name__)\nprint(__file__)");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "__main__\nt.ms\n", r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -53,6 +61,7 @@ int main(int argc, char** argv) {
   const TestFn tests[] = {
       moduleObjBasics,
       moduleRegistryRoundtrip,
+      entryDunderNameFile,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

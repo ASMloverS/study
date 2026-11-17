@@ -574,9 +574,41 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
   if (vm->hasError) {
     return;
   }
-  if (vm->globals == NULL) {  // 全局表首入落堆（T015）：值栈此时为空，分配窗口无未根对象
+  bool freshGlobals = vm->globals == NULL;  // T024：入口 __name__/__file__ 仅首建命名空间时定义（复跑不重置）
+  if (freshGlobals) {  // 全局表首入落堆（T015）：值栈此时为空，分配窗口无未根对象
     vm->globals = msObjMapNew(vm);
     if (vm->globals == NULL) {
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+      vm->errLine = -1;
+      vm->hasError = true;
+      return;
+    }
+  }
+  chunkBindNs(chunk, vm->globals);  // T024：入口 chunk 归属入口命名空间（set-once）
+  if (freshGlobals && chunk->file != NULL) {
+    // 09 §8：入口 __name__ = "__main__"、__file__ = 入口书写路径（被导入模块在加载器内另置其名）
+    msModuleSetEntryFile(vm, chunk->file);  // 第 2 级解析根（内部绝对化；纯 C 缓冲，失败容忍降级）
+    MsObjString* kName = msInternBytes(vm, "__name__", 8);
+    MsObjString* vMain = msInternBytes(vm, "__main__", 8);
+    MsObjString* kFile = msInternBytes(vm, "__file__", 8);
+    // GC 纪律：vFile 为非 intern 新串，put 再哈希窗口内须在栈 root（intern 键/值属永久代免 root）
+    bool ok = kName != NULL && vMain != NULL && kFile != NULL && msVmPush(vm, msValueNil());  // 占位槽
+    MsObjString* vFile = ok ? msObjStringNew(vm, chunk->file, chunk->fileLen) : NULL;
+    if (vFile != NULL) {
+      vm->stack[vm->stackTop - 1] = msValueObj(&vFile->head);  // 占位槽即刻回填（root）
+    } else {
+      ok = false;
+    }
+    if (ok) {
+      MsValue kv = msValueObj(&kName->head);
+      MsValue vv = msValueObj(&vMain->head);
+      ok = msObjMapPut(vm, vm->globals, &kv, &vv) != MS_MAP_OOM;
+      kv = msValueObj(&kFile->head);
+      ok = ok && msObjMapPut(vm, vm->globals, &kv, &vm->stack[vm->stackTop - 1]) != MS_MAP_OOM;
+      vm->stackTop--;  // put 成功后弹净入口栈（帧装配要求零基线）
+    }
+    if (!ok) {
+      vm->stackTop = 0;  // 失败路径同样清栈（保持"入口栈空"不变量）
       snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
       vm->errLine = -1;
       vm->hasError = true;
@@ -893,13 +925,14 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_LOAD_GLOBAL) {  // T022：LOAD_GLOBAL_IC 哨兵慢路径逐字对齐本块（改动须两侧同步）
         READ_OPERAND(k);
         const ConstEntry* name = &consts[k];
+        MsObjMap* g = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;  // T024：chunk 归属命名空间
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
         if (key == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
         MsValue kv = msValueObj(&key->head);
         MsValue v;
-        if (msObjMapGet(vm->globals, &kv, &v) == MS_MAP_OK) {
+        if (msObjMapGet(g, &kv, &v) == MS_MAP_OK) {
           msVmPush(vm, v);
           NEXT();
         }
@@ -915,10 +948,12 @@ void msVmRunFrames(MsVM* vm) {
         READ_OPERAND(k);
         ms_u8 ics = code[ip++];
         const ConstEntry* name = &consts[k];
+        MsObjMap* g = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;  // T024：chunk 归属命名空间（IC 块属
+        // chunk → 探测恒同 map，版本校验语义不变）
         MsIcSlot* is = ics != MS_ICSentinel && frame->ic != NULL ? &frame->ic[ics] : NULL;
         if (is != NULL && !is->mega) {
           MsIcEntry* e = &is->e[0];  // GLOBAL 单态：站点名唯一（非 PIC；失败仅重填）
-          if (e->kind == MS_IC_GLOBAL && e->gver == vm->globals->version) {
+          if (e->kind == MS_IC_GLOBAL && e->gver == g->version) {
             const MsMapSlot* gslot = (const MsMapSlot*)e->gslot;
             if (gslot->state == MS_MSS_ACTIVE && gslot->key.as.obj == e->key) {
               MS_STATS_IC_HIT(vm);  // 命中：槽值现读（不缓存值）
@@ -935,13 +970,13 @@ void msVmRunFrames(MsVM* vm) {
           }
           MsValue kv = msValueObj(&key->head);
           MsMapSlot* slot = NULL;
-          if (msObjMapGetSlot(vm->globals, &kv, &slot) == MS_MAP_OK) {
+          if (msObjMapGetSlot(g, &kv, &slot) == MS_MAP_OK) {
             e->key = &key->head;  // 填充/重填：intern 名 + 槽指针 + 当前版本
             e->kind = (ms_u8)MS_IC_GLOBAL;
             e->idx = 0;
             e->val = msValueNil();
             e->gslot = slot;
-            e->gver = vm->globals->version;
+            e->gver = g->version;
             if (!msVmPush(vm, slot->value)) {
               goto dispatchExit;
             }
@@ -963,7 +998,7 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsValue kv = msValueObj(&key->head);
         MsValue v;
-        if (msObjMapGet(vm->globals, &kv, &v) == MS_MAP_OK) {
+        if (msObjMapGet(g, &kv, &v) == MS_MAP_OK) {
           msVmPush(vm, v);
           NEXT();
         }
@@ -978,6 +1013,7 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_STORE_GLOBAL) {
         READ_OPERAND(k);
         const ConstEntry* name = &consts[k];
+        MsObjMap* g = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;  // T024：chunk 归属命名空间
         // GC 纪律（T015 关键序）：先建键、值留栈——intern miss 分配窗口内若值已弹入 C 局部即失根，
         // GC 触发则被收后再写入即悬垂；故 pop 推迟到 put 成功之后
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
@@ -986,11 +1022,11 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsValue kv = msValueObj(&key->head);
         MsValue cur;
-        if (msObjMapGet(vm->globals, &kv, &cur) != MS_MAP_OK) {  // 键在而值 nil 亦 OK（按槽态非值判存）
+        if (msObjMapGet(g, &kv, &cur) != MS_MAP_OK) {  // 键在而值 nil 亦 OK（按槽态非值判存）
           RUNTIME_ERROR("RuntimeError: assignment to undefined name '%.*s'", (int)name->as.text.len,
                         name->as.text.start);
         }
-        if (msObjMapPut(vm, vm->globals, &kv, &vm->stack[vm->stackTop - 1]) == MS_MAP_OOM) {
+        if (msObjMapPut(vm, g, &kv, &vm->stack[vm->stackTop - 1]) == MS_MAP_OOM) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
         vm->stackTop--;  // put 成功后才弹：put 再哈希分配窗口内值仍在栈 root
@@ -1002,13 +1038,14 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_DEF_GLOBAL) {
         READ_OPERAND(k);
         const ConstEntry* name = &consts[k];
+        MsObjMap* g = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;  // T024：chunk 归属命名空间
         // GC 纪律：peek 不弹——intern miss 与 put 再哈希的分配窗口内值均在栈 root
         MsObjString* key = globalKey(vm, name->as.text.start, name->as.text.len);
         if (key == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
         MsValue kv = msValueObj(&key->head);
-        if (msObjMapPut(vm, vm->globals, &kv, &vm->stack[vm->stackTop - 1]) == MS_MAP_OOM) {
+        if (msObjMapPut(vm, g, &kv, &vm->stack[vm->stackTop - 1]) == MS_MAP_OOM) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
         NEXT();
@@ -1607,6 +1644,7 @@ void msVmRunFrames(MsVM* vm) {
         if (fn == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
+        chunkBindNs(fn->chunk, frame->chunk->ns);  // T024：proto 归属命名空间随创建帧传播（set-once 幂等）
         vm->stack[vm->stackTop - nDef - 1] = msValueObj(&fn->head);  // fn 覆盖 proto 槽（即刻 root）
         vm->stackTop -= nDef;  // 弹默认值源（fn 已拷贝）
         NEXT();
@@ -1615,6 +1653,7 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_CLOSURE) {  // <const proto>（T018）：栈形 [d1..dn] → 闭包；fn/closure 依次落栈 root
         READ_OPERAND(k);
         const Chunk* proto = consts[k].as.proto;
+        chunkBindNs(proto, frame->chunk->ns);  // T024：proto 归属命名空间随创建帧传播（set-once 幂等）
         int32_t nDef = proto->defaultParamCount;  // 默认参元数据在 proto（编译器填充）
         MsObjFunction* fn =
             msObjFunctionNew(vm, proto, nDef, nDef > 0 ? &vm->stack[vm->stackTop - nDef] : NULL);
@@ -3060,7 +3099,8 @@ void msVmRunFrames(MsVM* vm) {
           if (key != NULL) {  // globals 优先：用户类覆盖同频（映射自 catch 子句类型名）
             MsValue kv = msValueObj(&key->head);
             MsValue cv;
-            if (msObjMapGet(vm->globals, &kv, &cv) == MS_MAP_OK && msIsClass(&cv)) {
+            MsObjMap* g = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;  // T024：chunk 归属命名空间
+            if (msObjMapGet(g, &kv, &cv) == MS_MAP_OK && msIsClass(&cv)) {
               klass = (MsObjClass*)cv.as.obj;
             }
           }

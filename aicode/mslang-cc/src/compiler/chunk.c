@@ -222,6 +222,13 @@ void chunkInit(Chunk* c, const char* name, int32_t nameLen) {
   c->nameLen = nameLen;
   c->file = NULL;   // T023：finishChunk 自 FuncState 回填（借用 src 缓冲）
   c->fileLen = 0;
+  c->ns = NULL;  // T024：首帧执行前 chunkBindNs 绑定（入口 msVmRun / 模块加载 / proto 传播）
+}
+
+void chunkBindNs(const Chunk* c, struct MsObjMap* ns) {
+  if (c->ns == NULL) {  // set-once：proto 多次 MAKE_FUNCTION 幂等；已定宿主不重绑
+    ((Chunk*)c)->ns = ns;
+  }
 }
 
 void chunkFree(Chunk* c) {

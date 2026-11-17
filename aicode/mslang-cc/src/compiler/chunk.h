@@ -98,6 +98,7 @@ struct Chunk {
   int32_t nameLen;
   const char* file;      // T023：源文件名（traceback "file:line:fn" 用；借用 src 缓冲，同 name 生命周期纪律）
   int32_t fileLen;       // 0 = 未落（chunkInit 零态；finishChunk 自 FuncState 回填）
+  struct MsObjMap* ns;   // T024：归属命名空间（入口 globals / 模块 ns）；首帧执行前 chunkBindNs 绑定，执行期只读
 };
 
 // 跳转回填记录：编译期最小宽占位（opcode + u8）期间的 patch 表（任务书 §6）
@@ -126,6 +127,10 @@ void chunkPeephole(Chunk* c, ChunkJump* jumps, int32_t jumpCount);
 
 // IC 槽分配（T022，21 §5）：0..254 递增；耗尽返回 0xFF 哨兵（恒慢路径，不消耗计数）
 ms_u8 chunkAddIcSlot(Chunk* c);
+
+// T024 命名空间绑定：const 面便利（调用方多持 const Chunk*）——set-once 契约：
+// 仅允许首次进帧前绑定（msVmRun 入口 / 模块加载 / MAKE_FUNCTION·CLOSURE proto 传播），此后执行期只读
+void chunkBindNs(const Chunk* c, struct MsObjMap* ns);
 
 // 指令元数据（定义于 chunk.c）：EXTENDED_ARG 布局为 OPL_U8，由解码器作前缀处理
 extern const char* const msOpNames[OP__COUNT];
