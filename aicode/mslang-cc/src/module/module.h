@@ -50,6 +50,10 @@ void msModuleSetEntryFile(struct MsVM* vm, const char* file);
 // 09 §3 私有判定：单下划线前缀且非 "__" 开头（dunder 豁免——否则 __name__/__file__ 不可见，与 09 §7 矛盾）
 bool msModuleIsPrivate(const char* name, int32_t len);
 
+// ---- 内置标准库注册表（builtin_libs.c；09 §9：非相对名标准库优先 + 遮蔽告警） ----
+bool msBuiltinLibLookup(const char* name, int32_t len);  // 名字命中查询
+MsObjModule* msBuiltinLibBuild(struct MsVM* vm, const char* name, int32_t len);  // 构造（ns 填充 + __name__）
+
 // ns 成员读取（09 §2）：intern 名直查命名空间；未定义返回 false（IMPORT_FROM / GET_ATTR 共用）
 bool msModuleGetExport(struct MsVM* vm, MsObjModule* mod, const char* name, int32_t len, MsValue* out);
 // 非 _ 前缀符号并入目标命名空间（09 §2 import *；插入序遍历；OOM 返回 false）

@@ -113,6 +113,68 @@ TEST(importCyclePartialNs) {  // 09 §5：循环导入返回未完成命名空�
   testRmtree(dir);
 }
 
+TEST(importFromMsPath) {  // 09 §4 第 3 级：MS_PATH 环境变量各目录（分隔符平台自适应）
+  char libDir[MS_TEST_DIR_MAX], runDir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(libDir, sizeof(libDir)));
+  EXPECT(ctx, testMkTempDir(runDir, sizeof(runDir)));
+  EXPECT(ctx, testWriteFile(libDir, "pathmod.ms", "var tag = \"from-mspath\"\n"));
+  EXPECT(ctx, testWriteFile(runDir, "main.ms", "import \"pathmod\" as pm\nprint(pm.tag)\n"));
+  EXPECT(ctx, testSetEnv("MS_PATH", libDir));
+  RunResult r = runMainFile(runDir, "main.ms");
+  EXPECT(ctx, testUnsetEnv("MS_PATH"));
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "from-mspath\n", r.out);
+  free(r.out);
+  testRmtree(libDir);
+  testRmtree(runDir);
+}
+
+TEST(importFromMsPackages) {  // 09 §4 第 4 级：入口目录下 ms_packages/（ms pkg 安装产物占位）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "ms_packages/depmod.ms", "var tag = \"from-pkg\"\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"depmod\" as d\nprint(d.tag)\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "from-pkg\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(stdlibShadowWins) {  // 09 §9：非相对名与标准库同名 → 标准库优先（用户文件被遮蔽；stderr 告警由 fixture 钉）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "math.ms", "var pi = 999\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"math\" as m\nprint(m.pi > 3 and m.pi < 4)\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "true\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(importRelativeParent) {  // 09 §4 第 1 级：../ 上跳相对（嵌套目录 net/addr.ms → ../base.ms）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "base.ms", "func join(a, b) { return a + \"/\" + b }\n"));
+  EXPECT(ctx, testWriteFile(dir, "net/addr.ms",
+                            "from \"../base\" import { join }\n"
+                            "func describe() { return join(\"h\", \"p\") }\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "import \"net/addr\" as na\n"
+                            "print(na.__name__)\n"
+                            "print(na.describe())\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "net/addr\nh/p\n", r.out);
+  free(r.out);
+  testRmtree(dir);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -124,6 +186,10 @@ int main(int argc, char** argv) {
       importBasicOnceAliasGuard,
       importNotFound,
       importCyclePartialNs,
+      importFromMsPath,
+      importFromMsPackages,
+      stdlibShadowWins,
+      importRelativeParent,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

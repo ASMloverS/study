@@ -405,7 +405,7 @@ bool msModuleMergeExports(MsVM* vm, MsObjModule* mod, MsObjMap* dst) {
   return true;
 }
 
-// ---- 加载器入口（09 §4 五级解析；本任务先落第 1/2 级，3-5 级随后任务补） ----
+// ---- 加载器入口（09 §4 五级解析 + 09 §9 标准库优先） ----
 
 // 入口脚本绝对化登记（第 2 级解析根 + ms_packages/ 定位根）；重复调用保留首次（msVmRun 复跑同 chunk 幂等）
 void msModuleSetEntryFile(MsVM* vm, const char* file) {
@@ -413,6 +413,48 @@ void msModuleSetEntryFile(MsVM* vm, const char* file) {
     return;
   }
   vm->entryFile = absPathDup(file);  // NULL（超长/失败）容忍：解析第 2 级降级跳过
+}
+
+static char pathListSep(void) {  // MS_PATH 分隔符平台自适应（09 §4）
+#if defined(_WIN32)
+  return ';';
+#else
+  return ':';
+#endif
+}
+
+// 第 2-4 级顺序探测（非相对、非标准库名）：入口目录 → MS_PATH 各目录 → 入口目录/ms_packages/
+static bool resolveUserLevels(MsVM* vm, const char* pbuf, const char* fromFile, char* abs, size_t cap) {
+  char dir[MS_MODULE_MAX_PATH];
+  const char* anchor = vm->entryFile != NULL ? vm->entryFile : fromFile;  // 第 2 级
+  if (dirnameOf(dir, sizeof(dir), anchor) && resolveAbsPath(abs, cap, dir, pbuf)) {
+    return true;
+  }
+  const char* mp = getenv("MS_PATH");  // 第 3 级
+  if (mp != NULL && mp[0] != '\0') {
+    char env[MS_MODULE_MAX_PATH];
+    snprintf(env, sizeof(env), "%s", mp);  // 分割改写需可写副本
+    char* cursor = env;
+    while (cursor != NULL) {
+      char* nxt = strchr(cursor, pathListSep());
+      if (nxt != NULL) {
+        *nxt = '\0';
+        nxt++;
+      }
+      if (cursor[0] != '\0' && resolveAbsPath(abs, cap, cursor, pbuf)) {
+        return true;
+      }
+      cursor = nxt;
+    }
+  }
+  if (vm->entryFile != NULL && dirnameOf(dir, sizeof(dir), vm->entryFile)) {  // 第 4 级
+    char pkg[MS_MODULE_MAX_PATH];
+    if (snprintf(pkg, sizeof(pkg), "%s/ms_packages", dir) > 0 && strlen(pkg) < sizeof(pkg) &&
+        resolveAbsPath(abs, cap, pkg, pbuf)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool msModuleImport(MsVM* vm, const char* path, int32_t pathLen, const char* fromFile, MsValue* out) {
@@ -425,21 +467,34 @@ bool msModuleImport(MsVM* vm, const char* path, int32_t pathLen, const char* fro
 
   char abs[MS_MODULE_MAX_PATH];
   bool hit = false;
-  if (pbuf[0] == '.' && pbuf[1] == '/') {  // 第 1 级：显式相对仅锚当前文件目录（不走后续级）
+  if (pbuf[0] == '.' && pbuf[1] == '/') {  // 第 1 级：显式相对仅锚当前文件目录（不走后续级，09 §4）
     char dir[MS_MODULE_MAX_PATH];
     hit = dirnameOf(dir, sizeof(dir), fromFile) && resolveAbsPath(abs, sizeof(abs), dir, pbuf + 2);
   } else if (pbuf[0] == '.' && pbuf[1] == '.' && pbuf[2] == '/') {
     char dir[MS_MODULE_MAX_PATH];
     hit = dirnameOf(dir, sizeof(dir), fromFile) && resolveAbsPath(abs, sizeof(abs), dir, pbuf);
-  }
-  if (!hit) {  // 第 2 级：入口脚本目录（单树部署便利，09 §4）
-    const char* anchor = vm->entryFile != NULL ? vm->entryFile : fromFile;
-    char dir[MS_MODULE_MAX_PATH];
-    if (dirnameOf(dir, sizeof(dir), anchor)) {
-      hit = resolveAbsPath(abs, sizeof(abs), dir, pbuf);
+  } else if (msBuiltinLibLookup(pbuf, pathLen)) {  // 第 5 级（09 §9：标准库优先，非相对名先查）
+    char shadow[MS_MODULE_MAX_PATH];
+    if (resolveUserLevels(vm, pbuf, fromFile, shadow, sizeof(shadow))) {  // 2-4 级同命中 → 遮蔽告警
+      fprintf(stderr, "ms: warning: module \"%s\" is shadowed by the standard library\n", modNameBuf);
     }
+    char bkey[MS_MODULE_MAX_PATH];
+    snprintf(bkey, sizeof(bkey), "builtin:%s", modNameBuf);
+    MsObjModule* bm = msModuleRegistryFind(vm, bkey);  // 内置模块缓存（键 builtin:<name>）
+    if (bm == NULL) {
+      bm = msBuiltinLibBuild(vm, modNameBuf, nameLen);
+      if (bm == NULL || !msModuleRegistryAdd(vm, bkey, bm, NULL, NULL)) {
+        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+        return false;
+      }
+    }
+    *out = msValueObj(&bm->head);
+    return true;
   }
-  if (!hit) {  // TODO(T024 Task 4)：第 3 级 MS_PATH / 第 4 级 ms_packages / 第 5 级内置标准库
+  if (!hit) {
+    hit = resolveUserLevels(vm, pbuf, fromFile, abs, sizeof(abs));
+  }
+  if (!hit) {
     snprintf(vm->errMsg, sizeof(vm->errMsg), "ImportError: module not found: %s", modNameBuf);
     return false;
   }

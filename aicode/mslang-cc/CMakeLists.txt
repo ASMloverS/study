@@ -134,6 +134,8 @@ target_sources(ms_vm PRIVATE src/vm/num_methods.c)
 # T023：异常系统公共面 + 内置异常类树（07 §2）
 target_sources(ms_vm PRIVATE src/vm/errors.c)
 target_sources(ms_vm PRIVATE src/vm/exceptions_data.c)
+# T024：内置标准库注册表占位（math：pi/e/tau；完整 C 模块归 T034+）
+target_sources(ms_module PRIVATE src/module/builtin_libs.c)
 
 # T006：parser 逐 token 拉取，依赖 scanner
 target_link_libraries(ms_parser PUBLIC ms_scanner)
