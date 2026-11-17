@@ -1070,7 +1070,9 @@ void msVmRunFrames(MsVM* vm) {
             goto dispatchExit;
           }
           if (!vm->hasError) {
-            RUNTIME_ERROR("%s", vm->errMsg);  // 加载失败（not found）：raise + unwind
+            char msg[240];  // 栈副本规避 snprintf(dst, n, "%s", dst) 自拷贝 UB（评审 M4；先例 1133 待清理）
+            snprintf(msg, sizeof(msg), "%s", vm->errMsg);
+            RUNTIME_ERROR("%s", msg);  // 加载失败（not found）：raise + unwind
           }
           frame = &vm->frames[vm->frameCount - 1];  // 嵌套 run 可扩 frames（realloc 搬移）：unwind 后重取
           frame->ip = ip;                          // 顶帧行号同步（trace 语境，同 RUNTIME_ERROR 纪律）

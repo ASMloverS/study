@@ -38,6 +38,8 @@ void msModuleRegistryMarkRoots(struct MsVM* vm);  // gc markRoots 增量（模�
 bool msModuleRegistryAdd(struct MsVM* vm, const char* key, MsObjModule* mod, char* source,
                          struct Chunk* chunk);  // 登记并转移 source/chunk 所有权（NULL = 内置模块）
 MsObjModule* msModuleRegistryFind(struct MsVM* vm, const char* key);
+// 移除条目（模块体失败路径；source/chunk 孤儿化不释放——循环方函数引用 chunk，见 module.c 注释）
+bool msModuleRegistryRemove(struct MsVM* vm, const char* key);
 
 // ---- 加载器（09 §1 §4 §5） ----
 // import 执行点调用（fromFile = 当前 chunk 源文件，相对路径第 1 级锚点）。

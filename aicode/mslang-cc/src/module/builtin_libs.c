@@ -55,16 +55,20 @@ MsObjModule* msBuiltinLibBuild(MsVM* vm, const char* name, int32_t len) {
       if (mod == NULL) {
         return NULL;
       }
+      // GC 纪律（评审 I2）：mod 虽永久代但 children（ns）不随免扫——ctor 的 put 再哈希窗口内
+      // 须栈 root（登记在调用方返回后，此间注册表不持 mod）
+      if (!msVmPush(vm, msValueObj(&mod->head))) {
+        return NULL;  // StackOverflow 槽已置
+      }
       MsObjString* kName = msInternBytes(vm, "__name__", 8);
-      if (kName == NULL || !kBuiltinLibs[i].ctor(vm, mod)) {
-        return NULL;  // OOM：对象已注册表外——永久代悬挂由堆终局回收（简化：调用侧视为失败）
+      bool ok = kName != NULL && kBuiltinLibs[i].ctor(vm, mod);
+      if (ok) {
+        MsValue kv = msValueObj(&kName->head);
+        MsValue vv = msValueObj(&nameStr->head);
+        ok = msObjMapPut(vm, mod->ns, &kv, &vv) != MS_MAP_OOM;
       }
-      MsValue kv = msValueObj(&kName->head);
-      MsValue vv = msValueObj(&nameStr->head);
-      if (msObjMapPut(vm, mod->ns, &kv, &vv) == MS_MAP_OOM) {
-        return NULL;
-      }
-      return mod;
+      vm->stackTop--;  // 弹 root（成功路径调用方即刻登记注册表）
+      return ok ? mod : NULL;
     }
   }
   return NULL;

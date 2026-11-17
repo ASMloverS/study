@@ -126,8 +126,11 @@ bool msModuleRegistryAdd(MsVM* vm, const char* key, MsObjModule* mod, char* sour
   }
   MsModuleEntry e = {NULL, source, chunk, mod};
   e.key = msStrDup(key);
+  if (e.key == NULL) {
+    return false;  // OOM 不入表：NULL 键条目会使 Find strcmp 崩溃 + 所有权双重释放（评审 M5）
+  }
   MS_ARRAY_PUSH(r->items, r->count, r->cap, e);
-  return e.key != NULL;
+  return true;
 }
 
 MsObjModule* msModuleRegistryFind(MsVM* vm, const char* key) {
@@ -141,6 +144,25 @@ MsObjModule* msModuleRegistryFind(MsVM* vm, const char* key) {
     }
   }
   return NULL;
+}
+
+// 移除条目（模块体执行失败：下轮 import 全新执行，非静默得部分命名空间——评审 M6）。
+// source/chunk 故意不释放仅孤儿化：循环导入方可能持该模块函数（引用 chunk 借用文本），
+// 释放即 UAF；孤儿块随进程终局（错误路径罕见，量有界）
+bool msModuleRegistryRemove(MsVM* vm, const char* key) {
+  MsModuleRegistry* r = (MsModuleRegistry*)vm->modules;
+  if (r == NULL) {
+    return false;
+  }
+  for (int32_t i = 0; i < r->count; i++) {
+    if (strcmp(r->items[i].key, key) == 0) {
+      free(r->items[i].key);
+      r->items[i] = r->items[r->count - 1];  // 尾部置换（无序表）
+      r->count--;
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---- 路径助手（static；分隔符统一 '/'，Win32 CRT/API 均接受） ----
@@ -276,7 +298,15 @@ static void setImportSyntaxErr(MsVM* vm, const char* abs, const MsDiagSink* diag
 // 模块帧执行（对齐 msVmSetupCall/msVmRun 装配纪律；chunk->ns 已绑模块命名空间）
 // 栈形：占位槽（OP_RETURN 写 stack[base-1]）+ base 起帧局部区——base 必须取当前栈顶（嵌套场景
 // 外层帧占低区，base=0 会覆写；msVmCallValue 的 callee 槽即同款占位）
+// callDepth 计入（评审 M9）：深线性导入链每层一个 msVmRunFrames C 帧须纳入重入预算
 static bool runModuleBody(MsVM* vm, Chunk* chunk) {
+  if (vm->callDepth >= MS_VM_MAX_CALL_DEPTH) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "StackOverflowError: call nesting limit exceeded (%d)",
+             MS_VM_MAX_CALL_DEPTH);
+    vm->errLine = -1;
+    vm->hasError = true;
+    return false;
+  }
   if (!msVmPush(vm, msValueNil())) {
     return false;  // StackOverflow 槽已置
   }
@@ -289,7 +319,9 @@ static bool runModuleBody(MsVM* vm, Chunk* chunk) {
       return false;  // StackOverflow 槽已置
     }
   }
+  vm->callDepth++;
   msVmRunFrames(vm);  // 嵌套执行：模块帧 RETURN 收口（返回值已落占位槽，stackTop = base）
+  vm->callDepth--;
   if (!vm->hasError) {
     vm->stackTop--;  // 弹占位（错误路径整栈经外层 unwind 废弃，不修复）
   }
@@ -336,38 +368,61 @@ static bool loadModuleFile(MsVM* vm, const char* abs, const char* modName, int32
       snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
     } else if (!compilerCompile(mod, chunk, abs, &diags)) {
       setImportSyntaxErr(vm, abs, &diags);
+      chunkFree(chunk);
       free(chunk);
     } else {
-      MsObjString* nameStr = msInternBytes(vm, modName, modNameLen);
-      MsObjString* fileStr = nameStr != NULL ? msObjStringNew(vm, abs, (int32_t)strlen(abs)) : NULL;
-      MsObjModule* m = fileStr != NULL ? msObjModuleNew(vm, nameStr, fileStr) : NULL;
-      if (m == NULL) {
+      MsObjString* nameStr = msInternBytes(vm, modName, modNameLen);  // intern → 永久代，免 root
+      if (nameStr == NULL) {
         snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+        chunkFree(chunk);
         free(chunk);
-      } else if (!msModuleRegistryAdd(vm, abs, m, src, chunk)) {  // 先登记：循环导入窗口自此开始
-        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
-        free(chunk);
+      } else if (!msVmPush(vm, msValueNil())) {  // GC 纪律（评审 C1）：fileStr 为普通新串，分配窗口内
+        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");  // 须在栈 root——
+        chunkFree(chunk);  // msObjModuleNew 内 msObjAlloc/msObjMapNew、dunder put 再哈希均可触发 GC
+        free(chunk);       // （idiom 对齐 msVmRun 入口注入 vm.c:594-608）
       } else {
-        src = NULL;  // 所有权已转移注册表（失败路径不再 free）
-        chunkBindNs(chunk, m->ns);  // 模块体 chunk 归属模块命名空间（函数 proto 随 MAKE_FUNCTION 传播）
-        m->loading = true;
-        // 09 §7 §8：__name__/__file__ 预置进 ns（先于体执行——守卫/自引用即取模块名）
-        MsObjString* kName = msInternBytes(vm, "__name__", 8);
-        MsObjString* kFile = msInternBytes(vm, "__file__", 8);
-        bool putOk = kName != NULL && kFile != NULL;
-        if (putOk) {
-          MsValue kv = msValueObj(&kName->head);
-          MsValue vv = msValueObj(&nameStr->head);
-          putOk = msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
-          kv = msValueObj(&kFile->head);
-          vv = msValueObj(&fileStr->head);
-          putOk = putOk && msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+        MsObjString* fileStr = msObjStringNew(vm, abs, (int32_t)strlen(abs));
+        MsObjModule* m = NULL;
+        if (fileStr != NULL) {
+          vm->stack[vm->stackTop - 1] = msValueObj(&fileStr->head);  // 占位槽即刻回填（root 生效）
+          m = msObjModuleNew(vm, nameStr, fileStr);
         }
-        if (putOk && runModuleBody(vm, chunk)) {
-          ok = true;
-          *out = m;
+        if (m == NULL) {
+          snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+          vm->stackTop--;  // 弹占位/fileStr root
+          chunkFree(chunk);
+          free(chunk);
+        } else if (!msModuleRegistryAdd(vm, abs, m, src, chunk)) {  // 先登记：循环导入窗口自此开始
+          snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+          vm->stackTop--;  // 弹 root
+          chunkFree(chunk);
+          free(chunk);
+        } else {
+          src = NULL;           // 所有权已转移注册表（失败路径不再 free）
+          vm->stackTop--;       // 弹 root：注册表 markRoots 接管（children 经 markFn 展开）
+          chunkBindNs(chunk, m->ns);  // 模块体 chunk 归属模块命名空间（函数 proto 随 MAKE_FUNCTION 传播）
+          m->loading = true;
+          // 09 §7 §8：__name__/__file__ 预置进 ns（先于体执行——守卫/自引用即取模块名）
+          MsObjString* kName = msInternBytes(vm, "__name__", 8);
+          MsObjString* kFile = msInternBytes(vm, "__file__", 8);
+          bool putOk = kName != NULL && kFile != NULL;
+          if (putOk) {
+            MsValue kv = msValueObj(&kName->head);
+            MsValue vv = msValueObj(&nameStr->head);
+            putOk = msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+            kv = msValueObj(&kFile->head);
+            vv = msValueObj(&fileStr->head);
+            putOk = putOk && msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+          }
+          if (putOk && runModuleBody(vm, chunk)) {
+            ok = true;
+            *out = m;
+          }
+          m->loading = false;
+          if (!ok && !msModuleRegistryRemove(vm, abs)) {  // 体执行失败：移除缓存（下轮 import 全新执行，
+            MS_ASSERT(false);                             // 非"静默得部分命名空间"；评审 M6）
+          }
         }
-        m->loading = false;  // 加载完成/失败均收尾（09 §5：此后 import 得完整命名空间或复现错误）
       }
     }
   } else {
@@ -474,14 +529,14 @@ bool msModuleImport(MsVM* vm, const char* path, int32_t pathLen, const char* fro
     char dir[MS_MODULE_MAX_PATH];
     hit = dirnameOf(dir, sizeof(dir), fromFile) && resolveAbsPath(abs, sizeof(abs), dir, pbuf);
   } else if (msBuiltinLibLookup(pbuf, pathLen)) {  // 第 5 级（09 §9：标准库优先，非相对名先查）
-    char shadow[MS_MODULE_MAX_PATH];
-    if (resolveUserLevels(vm, pbuf, fromFile, shadow, sizeof(shadow))) {  // 2-4 级同命中 → 遮蔽告警
-      fprintf(stderr, "ms: warning: module \"%s\" is shadowed by the standard library\n", modNameBuf);
-    }
     char bkey[MS_MODULE_MAX_PATH];
     snprintf(bkey, sizeof(bkey), "builtin:%s", modNameBuf);
     MsObjModule* bm = msModuleRegistryFind(vm, bkey);  // 内置模块缓存（键 builtin:<name>）
     if (bm == NULL) {
+      char shadow[MS_MODULE_MAX_PATH];  // 告警仅首次构建（评审 M7：缓存命中不重复探测/打印）
+      if (resolveUserLevels(vm, pbuf, fromFile, shadow, sizeof(shadow))) {  // 2-4 级同命中 → 遮蔽告警
+        fprintf(stderr, "ms: warning: module \"%s\" is shadowed by the standard library\n", modNameBuf);
+      }
       bm = msBuiltinLibBuild(vm, modNameBuf, nameLen);
       if (bm == NULL || !msModuleRegistryAdd(vm, bkey, bm, NULL, NULL)) {
         snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");

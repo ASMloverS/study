@@ -259,6 +259,48 @@ TEST(importStarRuntimeAllowed) {  // 09 §2：import * 运行时放行（脚本�
   testRmtree(dir);
 }
 
+TEST(moduleLoadUnderHeapPressure) {  // 评审 C1 回归：模块加载分配窗口 GC 纪律（fileStr 须落栈 root）
+  char dir[MS_TEST_DIR_MAX];        // 40 模块顺序导入 + 成员读取，低堆压逼出标记窗口
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  char mainSrc[4096];
+  int off = snprintf(mainSrc, sizeof(mainSrc), "var total = 0\n");
+  for (int i = 0; i < 40; i++) {
+    char name[16];
+    char body[64];
+    snprintf(name, sizeof(name), "m%d.ms", i);
+    snprintf(body, sizeof(body), "var v = %d\nfunc get() { return v }\n", i + 1);
+    EXPECT(ctx, testWriteFile(dir, name, body));
+    off += snprintf(mainSrc + off, sizeof(mainSrc) - (size_t)off, "import \"m%d\" as mi%d\ntotal = total + mi%d.get()\n",
+                    i, i, i);
+  }
+  off += snprintf(mainSrc + off, sizeof(mainSrc) - (size_t)off, "print(total)\n");
+  EXPECT(ctx, off > 0 && (size_t)off < sizeof(mainSrc));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", mainSrc));
+  EXPECT(ctx, testSetEnv("MS_GC_HEAP_MAX", "8192"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, testUnsetEnv("MS_GC_HEAP_MAX"));
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "820\n", r.out);  // 1+2+...+40
+  free(r.out);
+  testRmtree(dir);
+}
+
+TEST(failedModuleRetriedOnNextImport) {  // 评审 M6：体执行失败不滞留缓存——下轮 import 全新执行
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "bad.ms", "print(\"m-load\")\nthrow ValueError(\"boom\")\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms",
+                            "try { import \"bad\" } catch Error { print(\"caught\") }\n"
+                            "try { import \"bad\" } catch Error { print(\"caught2\") }\n"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, !r.hasError);
+  EXPECT_STREQ(ctx, "m-load\ncaught\nm-load\ncaught2\n", r.out);  // 两次加载（非缓存部分命名空间）
+  free(r.out);
+  testRmtree(dir);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -279,6 +321,8 @@ int main(int argc, char** argv) {
       moduleNamespaceReadonly,
       moduleFuncSeesOwnGlobals,
       importStarRuntimeAllowed,
+      moduleLoadUnderHeapPressure,
+      failedModuleRetriedOnNextImport,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

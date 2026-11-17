@@ -151,9 +151,11 @@ def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]
             continue
         for path in sorted(base.rglob("*.ms")):
             rel_path = path.relative_to(tests)
-            # T024 目录型用例：tests/fixtures/modules/** 仅 main.ms 注册为用例，其余为被导入 helper
-            if group == "fixtures" and len(rel_path.parts) > 2 and rel_path.parts[1] == "modules" and path.name != "main.ms":
-                continue
+            # T024 目录型用例：与 cmake/Tests.cmake 同规则——仅 fixtures/modules/<case>/main.ms 注册，
+            # 其余（含更深嵌套与 helper）为被导入文件
+            if group == "fixtures" and len(rel_path.parts) > 1 and rel_path.parts[1] == "modules":
+                if len(rel_path.parts) != 4 or rel_path.parts[3] != "main.ms":
+                    continue
             rel = rel_path.with_suffix("").as_posix()
             case = Case(rel=rel, path=path)
             load_sidecars(case, timeout_default)
