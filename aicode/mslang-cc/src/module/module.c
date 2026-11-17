@@ -6,8 +6,14 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "binder/binder.h"
+#include "compiler/compiler.h"
 #include "obj/obj_map.h"
 #include "obj/obj_string.h"
+#include "parser/parser.h"
+#include "scanner/scanner.h"
+#include "vm/call.h"
+#include "vm/ic.h"
 #include "vm/vm.h"
 
 // 自写 strdup（MSVC 无 strdup；跨平台一致行为）
@@ -91,6 +97,10 @@ void msModuleRegistryFree(MsVM* vm) {
   for (int32_t i = 0; i < r->count; i++) {  // 仅 C 内存：此后不得再触发 GC（ic.h chunk 生命周期契约）
     free(r->items[i].key);
     free(r->items[i].source);
+    if (r->items[i].chunk != NULL) {
+      chunkFree(r->items[i].chunk);  // proto 链递归释放（chunk 自身为栈/堆分配由加载器统一 malloc）
+      free(r->items[i].chunk);
+    }
   }
   free(r->items);
   free(r);
@@ -109,12 +119,12 @@ void msModuleRegistryMarkRoots(MsVM* vm) {
   }
 }
 
-bool msModuleRegistryAdd(MsVM* vm, const char* key, MsObjModule* mod) {
+bool msModuleRegistryAdd(MsVM* vm, const char* key, MsObjModule* mod, char* source, Chunk* chunk) {
   MsModuleRegistry* r = (MsModuleRegistry*)vm->modules;
   if (r == NULL || msModuleRegistryFind(vm, key) != NULL) {
     return false;
   }
-  MsModuleEntry e = {NULL, NULL, NULL, mod};
+  MsModuleEntry e = {NULL, source, chunk, mod};
   e.key = msStrDup(key);
   MS_ARRAY_PUSH(r->items, r->count, r->cap, e);
   return e.key != NULL;
@@ -133,10 +143,271 @@ MsObjModule* msModuleRegistryFind(MsVM* vm, const char* key) {
   return NULL;
 }
 
-// ---- 以下加载器接口由后续任务实现（当前无调用方） ----
-// 入口脚本绝对化登记（第 2 级解析根 + ms_packages/ 定位根）；重复调用保留首次（msVmRun 复跑同 chunk 幂等）
-static char* absPathDup(const char* p);
+// ---- 路径助手（static；分隔符统一 '/'，Win32 CRT/API 均接受） ----
 
+// 目录段（最后一个 '/' 或 '\\' 前；无分隔符 → "."）；输出截断返回 false
+static bool dirnameOf(char* out, size_t cap, const char* path) {
+  const char* end = path + strlen(path);
+  const char* cut = NULL;
+  for (const char* p = end; p > path; p--) {
+    if (p[-1] == '/' || p[-1] == '\\') {
+      cut = p - 1;
+      break;
+    }
+  }
+  if (cut == NULL || cut == path) {
+    return snprintf(out, cap, ".") > 0;
+  }
+  size_t n = (size_t)(cut - path);
+  if (n >= cap) {
+    return false;
+  }
+  memcpy(out, path, n);
+  out[n] = '\0';
+  return true;
+}
+
+// dir + "/" + rel（rel 可含子路径；不拼后缀——.ms 由调用方随 rel 传入）；输出截断返回 false
+static bool joinDirRel(char* out, size_t cap, const char* dir, const char* rel) {
+  int n = snprintf(out, cap, "%s/%s", dir, rel);
+  return n > 0 && (size_t)n < cap;
+}
+
+// 候选 → 绝对化完整路径（含 .ms 后缀补拼；不存在/超长返回 false）
+static bool resolveAbsPath(char* out, size_t cap, const char* dir, const char* rel) {
+  char joined[MS_MODULE_MAX_PATH];
+  if (!joinDirRel(joined, sizeof(joined), dir, rel)) {
+    return false;
+  }
+  size_t n = strlen(joined);
+  bool hasExt = n > 3 && strcmp(joined + n - 3, ".ms") == 0;
+  const char* exts[2] = {"", ".ms"};
+  for (int i = 0; i < 2; i++) {
+    if (i == 1 && hasExt) {
+      continue;  // 已带 .ms：仅原样一形态
+    }
+    char withExt[MS_MODULE_MAX_PATH];
+    if (snprintf(withExt, sizeof(withExt), "%s%s", joined, exts[i]) <= 0 ||
+        strlen(withExt) >= sizeof(withExt)) {
+      continue;
+    }
+    char* abs = absPathDup(withExt);
+    if (abs == NULL) {
+      continue;
+    }
+    FILE* f = fopen(withExt, "rb");
+    bool hit = f != NULL;
+    if (f != NULL) {
+      fclose(f);
+    }
+    bool ok = false;
+    if (hit && strlen(abs) < cap) {
+      memcpy(out, abs, strlen(abs) + 1);
+      ok = true;
+    }
+    free(abs);
+    if (hit) {
+      return ok;
+    }
+  }
+  return false;
+}
+
+// 借用文本 → NUL（截断钳制）
+static void toCStr(char* out, size_t cap, const char* text, int32_t len) {
+  size_t n = (size_t)len < cap - 1 ? (size_t)len : cap - 1;
+  memcpy(out, text, n);
+  out[n] = '\0';
+}
+
+// 书写路径去前导 "./"（__name__ 语义裁定 3；"../" 保留）
+static const char* stripDotSlash(const char* p, int32_t* len) {
+  while (*len >= 2 && p[0] == '.' && p[1] == '/') {
+    p += 2;
+    *len -= 2;
+  }
+  return p;
+}
+
+// 文件读取（ms.c slurpFile 同形态；模块源为注册表持有的长命缓冲）
+static char* slurpModuleSource(const char* path, size_t* outLen) {
+  FILE* f = fopen(path, "rb");
+  if (f == NULL) {
+    return NULL;
+  }
+  size_t cap = 4096, len = 0;
+  char* buf = (char*)malloc(cap);
+  if (buf == NULL) {
+    fclose(f);
+    return NULL;
+  }
+  for (;;) {
+    if (len + 1 >= cap) {
+      cap *= 2;
+      char* nb = (char*)realloc(buf, cap);
+      if (nb == NULL) {
+        free(buf);
+        fclose(f);
+        return NULL;
+      }
+      buf = nb;
+    }
+    size_t got = fread(buf + len, 1, cap - len - 1, f);
+    if (got == 0) {
+      break;
+    }
+    len += got;
+  }
+  fclose(f);
+  buf[len] = '\0';
+  *outLen = len;
+  return buf;
+}
+
+// 前端/编译失败 → 错误槽（09 §4 命中错误文件照常编译错；SyntaxError 前缀由 ms.c 路由退出码 3）
+static void setImportSyntaxErr(MsVM* vm, const char* abs, const MsDiagSink* diags) {
+  const MsDiagnostic* d = diags->count > 0 ? &diags->items[diags->count - 1] : NULL;
+  snprintf(vm->errMsg, sizeof(vm->errMsg), "SyntaxError: %s:%d: %s", abs, d != NULL ? d->line : 0,
+           d != NULL ? d->message : "error in imported module");
+}
+
+// ---- 模块体加载与执行 ----
+
+// 模块帧执行（对齐 msVmSetupCall/msVmRun 装配纪律；chunk->ns 已绑模块命名空间）
+// 栈形：占位槽（OP_RETURN 写 stack[base-1]）+ base 起帧局部区——base 必须取当前栈顶（嵌套场景
+// 外层帧占低区，base=0 会覆写；msVmCallValue 的 callee 槽即同款占位）
+static bool runModuleBody(MsVM* vm, Chunk* chunk) {
+  if (!msVmPush(vm, msValueNil())) {
+    return false;  // StackOverflow 槽已置
+  }
+  int32_t base = vm->stackTop;
+  MsFrame initFrame = {chunk, 0, base, NULL, msIcBlockFor(vm, chunk), NULL};  // 模块帧
+  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
+  for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区入帧即 GC root（同 msVmRun 纪律）
+    if (!msVmPush(vm, msValueNil())) {
+      vm->frameCount--;
+      return false;  // StackOverflow 槽已置
+    }
+  }
+  msVmRunFrames(vm);  // 嵌套执行：模块帧 RETURN 收口（返回值已落占位槽，stackTop = base）
+  if (!vm->hasError) {
+    vm->stackTop--;  // 弹占位（错误路径整栈经外层 unwind 废弃，不修复）
+  }
+  return !vm->hasError;
+}
+
+// 加载 .ms 文件为模块（09 §1：前端 → 编译 → 对象 → 注册（含 loading 态登记）→ 预置 dunder → 执行）
+// modName：__name__（书写路径去前导 "./"）；失败置 vm->errMsg 并返回 false
+static bool loadModuleFile(MsVM* vm, const char* abs, const char* modName, int32_t modNameLen,
+                           MsObjModule** out) {
+  *out = NULL;
+  size_t len = 0;
+  char* src = slurpModuleSource(abs, &len);
+  if (src == NULL) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "ImportError: module not found: %.*s", (int)modNameLen,
+             modName);
+    return false;
+  }
+  {  // CRLF 归一（ms.c normalizeLf 同语义）
+    size_t w = 0;
+    for (size_t i = 0; i < len; i++) {
+      if (src[i] == '\r' && i + 1 < len && src[i + 1] == '\n') {
+        continue;
+      }
+      src[w++] = src[i];
+    }
+    src[w] = '\0';
+    len = w;
+  }
+  MsDiagSink diags = {0};
+  AstArena arena;
+  astArenaInit(&arena);
+  Parser p;
+  parserInit(&p, src, (int32_t)len, abs, &arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  bool ok = false;
+  if (mod != NULL) {
+    Binder b;
+    binderInit(&b, &arena, abs, &diags);
+    binderBind(&b, mod);
+    binderDestroy(&b);
+    Chunk* chunk = (Chunk*)malloc(sizeof(Chunk));
+    if (chunk == NULL) {
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+    } else if (!compilerCompile(mod, chunk, abs, &diags)) {
+      setImportSyntaxErr(vm, abs, &diags);
+      free(chunk);
+    } else {
+      MsObjString* nameStr = msInternBytes(vm, modName, modNameLen);
+      MsObjString* fileStr = nameStr != NULL ? msObjStringNew(vm, abs, (int32_t)strlen(abs)) : NULL;
+      MsObjModule* m = fileStr != NULL ? msObjModuleNew(vm, nameStr, fileStr) : NULL;
+      if (m == NULL) {
+        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+        free(chunk);
+      } else if (!msModuleRegistryAdd(vm, abs, m, src, chunk)) {  // 先登记：循环导入窗口自此开始
+        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+        free(chunk);
+      } else {
+        src = NULL;  // 所有权已转移注册表（失败路径不再 free）
+        chunkBindNs(chunk, m->ns);  // 模块体 chunk 归属模块命名空间（函数 proto 随 MAKE_FUNCTION 传播）
+        m->loading = true;
+        // 09 §7 §8：__name__/__file__ 预置进 ns（先于体执行——守卫/自引用即取模块名）
+        MsObjString* kName = msInternBytes(vm, "__name__", 8);
+        MsObjString* kFile = msInternBytes(vm, "__file__", 8);
+        bool putOk = kName != NULL && kFile != NULL;
+        if (putOk) {
+          MsValue kv = msValueObj(&kName->head);
+          MsValue vv = msValueObj(&nameStr->head);
+          putOk = msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+          kv = msValueObj(&kFile->head);
+          vv = msValueObj(&fileStr->head);
+          putOk = putOk && msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+        }
+        if (putOk && runModuleBody(vm, chunk)) {
+          ok = true;
+          *out = m;
+        }
+        m->loading = false;  // 加载完成/失败均收尾（09 §5：此后 import 得完整命名空间或复现错误）
+      }
+    }
+  } else {
+    setImportSyntaxErr(vm, abs, &diags);
+  }
+  astArenaDestroy(&arena);
+  free(src);  // NULL 安全：成功/已注册路径已置空
+  return ok;
+}
+
+bool msModuleIsPrivate(const char* name, int32_t len) {
+  return len > 0 && name[0] == '_' && !(len >= 2 && name[1] == '_');
+}
+
+bool msModuleGetExport(MsVM* vm, MsObjModule* mod, const char* name, int32_t len, MsValue* out) {
+  MsObjString* key = msInternBytes(vm, name, len);  // intern 名（09 常量名 intern 纪律；永久代免 root）
+  if (key == NULL) {
+    return false;
+  }
+  MsValue kv = msValueObj(&key->head);
+  return msObjMapGet(mod->ns, &kv, out) == MS_MAP_OK;
+}
+
+bool msModuleMergeExports(MsVM* vm, MsObjModule* mod, MsObjMap* dst) {
+  for (ms_i64 s = msObjMapFirst(mod->ns); s >= 0; s = msObjMapNext(mod->ns, s)) {
+    const MsValue* k = msObjMapKeyAt(mod->ns, s);
+    const MsObjString* ks = (const MsObjString*)k->as.obj;  // ns 键恒 intern string
+    if (msModuleIsPrivate(ks->bytes, (int32_t)ks->byteLen)) {
+      continue;  // 09 §2：* 不引入 _ 开头符号
+    }
+    if (msObjMapPut(vm, dst, k, msObjMapValueAt(mod->ns, s)) == MS_MAP_OOM) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ---- 加载器入口（09 §4 五级解析；本任务先落第 1/2 级，3-5 级随后任务补） ----
+
+// 入口脚本绝对化登记（第 2 级解析根 + ms_packages/ 定位根）；重复调用保留首次（msVmRun 复跑同 chunk 幂等）
 void msModuleSetEntryFile(MsVM* vm, const char* file) {
   if (vm->entryFile != NULL) {
     return;
@@ -145,12 +416,37 @@ void msModuleSetEntryFile(MsVM* vm, const char* file) {
 }
 
 bool msModuleImport(MsVM* vm, const char* path, int32_t pathLen, const char* fromFile, MsValue* out) {
-  (void)fromFile;
-  snprintf(vm->errMsg, sizeof(vm->errMsg), "ImportError: module not found: %.*s", (int)pathLen, path);
-  (void)out;
-  return false;
-}
+  char pbuf[MS_MODULE_MAX_PATH];
+  toCStr(pbuf, sizeof(pbuf), path, pathLen);
+  int32_t nameLen = pathLen;
+  const char* modName = stripDotSlash(path, &nameLen);  // __name__（语义裁定 3）
+  char modNameBuf[MS_MODULE_MAX_PATH];
+  toCStr(modNameBuf, sizeof(modNameBuf), modName, nameLen);
 
-bool msModuleIsPrivate(const char* name, int32_t len) {
-  return len > 0 && name[0] == '_' && !(len >= 2 && name[1] == '_');
+  char abs[MS_MODULE_MAX_PATH];
+  bool hit = false;
+  if (pbuf[0] == '.' && pbuf[1] == '/') {  // 第 1 级：显式相对仅锚当前文件目录（不走后续级）
+    char dir[MS_MODULE_MAX_PATH];
+    hit = dirnameOf(dir, sizeof(dir), fromFile) && resolveAbsPath(abs, sizeof(abs), dir, pbuf + 2);
+  } else if (pbuf[0] == '.' && pbuf[1] == '.' && pbuf[2] == '/') {
+    char dir[MS_MODULE_MAX_PATH];
+    hit = dirnameOf(dir, sizeof(dir), fromFile) && resolveAbsPath(abs, sizeof(abs), dir, pbuf);
+  }
+  if (!hit) {  // 第 2 级：入口脚本目录（单树部署便利，09 §4）
+    const char* anchor = vm->entryFile != NULL ? vm->entryFile : fromFile;
+    char dir[MS_MODULE_MAX_PATH];
+    if (dirnameOf(dir, sizeof(dir), anchor)) {
+      hit = resolveAbsPath(abs, sizeof(abs), dir, pbuf);
+    }
+  }
+  if (!hit) {  // TODO(T024 Task 4)：第 3 级 MS_PATH / 第 4 级 ms_packages / 第 5 级内置标准库
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "ImportError: module not found: %s", modNameBuf);
+    return false;
+  }
+  MsObjModule* mod = msModuleRegistryFind(vm, abs);  // 首次执行缓存（09 §1；loading 中 = 循环导入未完成 ns）
+  if (mod == NULL && !loadModuleFile(vm, abs, modNameBuf, nameLen, &mod)) {
+    return false;  // errMsg 已置（SyntaxError 前缀路由退出码 3）
+  }
+  *out = msValueObj(&mod->head);
+  return true;
 }

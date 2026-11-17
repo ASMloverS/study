@@ -804,6 +804,9 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_RERAISE);
   SET_HANDLER(OP_MATCH_CATCH);  // T023：catch 链类型探测（compileTry 发射）
   SET_HANDLER(OP_PUSH_DEFER);  // T023：帧出口 defer 注册（compileDefer 发射，Task 7）
+  SET_HANDLER(OP_IMPORT);       // T024：运行期模块加载（compileImportStmt 发射）
+  SET_HANDLER(OP_IMPORT_FROM);  // T024：from-import 具名成员
+  SET_HANDLER(OP_IMPORT_STAR);  // T024：from-import * 并入命名空间
 #define OPCODE(opname) LBL(opname):
 #define NEXT()               \
   do {                       \
@@ -1046,6 +1049,68 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsValue kv = msValueObj(&key->head);
         if (msObjMapPut(vm, g, &kv, &vm->stack[vm->stackTop - 1]) == MS_MAP_OOM) {
+          RUNTIME_ERROR("RuntimeError: out of memory");
+        }
+        NEXT();
+      }
+
+      OPCODE(OP_IMPORT) {  // <const path>（T024，09 §1：import 执行点运行期加载；编译器不预解析依赖）
+        READ_OPERAND(k);
+        const ConstEntry* e = &consts[k];
+        char fromFile[MS_MODULE_MAX_PATH];  // chunk->file 借用非 NUL → 栈缓冲（相对路径第 1 级锚点）
+        size_t fl = frame->chunk->fileLen < sizeof(fromFile) - 1 ? (size_t)frame->chunk->fileLen
+                                                                 : sizeof(fromFile) - 1;
+        memcpy(fromFile, frame->chunk->file != NULL ? frame->chunk->file : "", fl);
+        fromFile[fl] = '\0';
+        MsValue m;
+        if (!msModuleImport(vm, e->as.text.start, e->as.text.len, fromFile, &m)) {
+          if (!vm->hasError) {
+            RUNTIME_ERROR("%s", vm->errMsg);  // 加载失败（not found/SyntaxError）：raise + unwind
+          }
+          frame = &vm->frames[vm->frameCount - 1];  // 嵌套 run 可扩 frames（realloc 搬移）：unwind 后重取
+          frame->ip = ip;                          // 顶帧行号同步（trace 语境，同 RUNTIME_ERROR 纪律）
+          UNWIND_OR_EXIT();  // 模块体运行错误已在嵌套 run 内 raise：仅续行外层 unwind 搜索（先例方法内置槽）
+          NEXT();  // resume：外层 catch 命中（import 值不压栈）
+        }
+        if (!msVmPush(vm, m)) {
+          goto dispatchExit;  // StackOverflow 槽已置
+        }
+        frame = &vm->frames[vm->frameCount - 1];  // 嵌套执行可搬移 frames：重取缓存（先例 vm.c CALL_METHOD）
+        NEXT();
+      }
+
+      OPCODE(OP_IMPORT_FROM) {  // <const name>（T024，09 §2 §3）：peek 模块压导出成员；不弹模块
+        READ_OPERAND(k);
+        const ConstEntry* e = &consts[k];
+        MsValue mv = vm->stack[vm->stackTop - 1];
+        if (!msIsModule(&mv)) {  // 防御：编译器发射序保证模块在栈顶
+          RUNTIME_ERROR("RuntimeError: import target is not a module");
+        }
+        MsObjModule* mod = (MsObjModule*)mv.as.obj;
+        const char* nm = e->as.text.start;
+        int32_t nlen = e->as.text.len;
+        if (msModuleIsPrivate(nm, nlen)) {  // 09 §3：单 _ 前缀模块私有（dunder 豁免）
+          RUNTIME_ERROR("ImportError: cannot import private name '%.*s'", (int)nlen, nm);
+        }
+        MsValue v;
+        if (!msModuleGetExport(vm, mod, nm, nlen, &v)) {  // 缺名（含加载中未完成命名空间）
+          RUNTIME_ERROR("ImportError: cannot import name '%.*s' from '%.*s'", (int)nlen, nm,
+                        (int)mod->name->byteLen, mod->name->bytes);
+        }
+        if (!msVmPush(vm, v)) {
+          goto dispatchExit;  // StackOverflow 槽已置
+        }
+        NEXT();
+      }
+
+      OPCODE(OP_IMPORT_STAR) {  // T024（09 §2）：弹模块，非 _ 前缀符号并入当前命名空间（REPL 语义；
+        // 脚本侧限制归 fmt/linter T038；函数内 import * 亦落模块 ns——局部槽为编译期概念）
+        MsValue mv = pop(vm);
+        if (!msIsModule(&mv)) {
+          RUNTIME_ERROR("RuntimeError: import target is not a module");
+        }
+        MsObjMap* dst = frame->chunk->ns != NULL ? frame->chunk->ns : vm->globals;
+        if (!msModuleMergeExports(vm, (MsObjModule*)mv.as.obj, dst)) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
         NEXT();
@@ -2214,6 +2279,57 @@ void msVmRunFrames(MsVM* vm) {
           RUNTIME_ERROR("AttributeError: class '%.*s' has no attribute '%.*s'", klen, kname,
                         (int)consts[k].as.text.len, consts[k].as.text.start);
         }
+        if (args[0].kind == MS_VAL_OBJ && args[0].as.obj->type == MS_OBJ_MODULE) {  // T024：模块导出直调
+          MsObjModule* mod = (MsObjModule*)args[0].as.obj;
+          const char* mn = consts[k].as.text.start;
+          int32_t ml = consts[k].as.text.len;
+          MsValue mval = msValueNil();
+          if (msModuleIsPrivate(mn, ml) || !msModuleGetExport(vm, mod, mn, ml, &mval)) {  // 09 §3 §7
+            RUNTIME_ERROR("AttributeError: module '%.*s' has no attribute '%.*s'",
+                          (int)mod->name->byteLen, mod->name->bytes, (int)ml, mn);
+          }
+          if (msIsCallableObj(&mval)) {  // 脚本函数值：recv 槽 ← fn（类静态同款，无 this 注入）
+            vm->stack[vm->stackTop - argc - 1] = mval;
+            frame->ip = ip;
+            if (!msVmSetupCall(vm, argc)) {
+              vm->errLine = chunkLineAt(chunk, instrOff);
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
+            if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
+              msVmGeneratorSuspendEntry(vm);  // T019：生成器 → 入口即挂起（协程即调用结果）
+              if (vm->hasError) {
+                goto dispatchExit;
+              }
+              frame = &vm->frames[vm->frameCount - 1];
+              chunk = frame->chunk;
+              code = chunk->code;
+              consts = chunk->consts;
+              ip = frame->ip;
+              NEXT();
+            }
+            frame = &vm->frames[vm->frameCount - 1];
+            chunk = frame->chunk;
+            code = chunk->code;
+            consts = chunk->consts;
+            ip = frame->ip;
+            NEXT();
+          }
+          if (mval.kind == MS_VAL_NATIVE) {  // native 值直调（实参原位 root；类静态同款）
+            vm->stack[vm->stackTop - argc - 1] = mval;
+            MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
+            if (vm->hasError) {
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
+            vm->stackTop -= argc + 1;
+            msVmPush(vm, r);
+            frame = &vm->frames[vm->frameCount - 1];
+            NEXT();
+          }
+          RUNTIME_ERROR("TypeError: module '%.*s' attribute '%.*s' is not callable",
+                        (int)mod->name->byteLen, mod->name->bytes, (int)ml, mn);
+        }
         MsMethodRef ref;
         if (methodRefLookup(&args[0], consts[k].as.text.start, consts[k].as.text.len, &ref) == 0) {
           MsValue r = ref.fn(vm, argc + 1, args);
@@ -2502,6 +2618,16 @@ void msVmRunFrames(MsVM* vm) {
                         (int)consts[k].as.text.len, consts[k].as.text.start);
         }
         MsMethodRef ref;
+        if (recv.kind == MS_VAL_OBJ && recv.as.obj->type == MS_OBJ_MODULE) {  // T024（09 §3 §7）：
+          MsObjModule* mod = (MsObjModule*)recv.as.obj;  // __name__/__file__/导出名经 ns 直查；单 _ 私有
+          const char* mn = consts[k].as.text.start;      // 不可见（dunder 豁免）；不设 IC（冷路径同函数属性）
+          int32_t ml = consts[k].as.text.len;
+          if (msModuleIsPrivate(mn, ml) || !msModuleGetExport(vm, mod, mn, ml, &vm->stack[vm->stackTop - 1])) {
+            RUNTIME_ERROR("AttributeError: module '%.*s' has no attribute '%.*s'",
+                          (int)mod->name->byteLen, mod->name->bytes, (int)ml, mn);
+          }
+          NEXT();
+        }
         if (methodRefLookup(&recv, consts[k].as.text.start, consts[k].as.text.len, &ref) == 0) {
           MsObjNative* native = msObjNativeNew(vm, ref.fn, ref.name, ref.nameLen);
           if (native == NULL) {

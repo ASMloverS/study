@@ -1212,6 +1212,58 @@ static void storeDeclIdent(FuncState* fs, const AstNode* t) {
   }
 }
 
+// T024：import 绑定落盘——值在栈顶；local → STORE_LOCAL 弹栈入槽；global → DEF_GLOBAL peek 定义 + POP 弹栈
+// （与 finishDeclStore 的差异：import 名非"先声明后赋值"二段式，DEF 单发即定，POP 收栈）
+static void bindImportedName(FuncState* fs, ms_u8 bindKind, int32_t slot, const char* name, int32_t len,
+                             int32_t line) {
+  if (bindKind == AST_BIND_LOCAL) {
+    localOp(fs, OP_STORE_LOCAL, slot, line);
+  } else {
+    int32_t gk = nameConst(fs, name, len);
+    emitConstOp(fs, OP_DEF_GLOBAL, gk, line);
+    emitOp(fs, OP_POP, line);
+  }
+}
+
+// T024（09 §1 §2）：import 编译为运行期模块加载调用（执行到才加载；编译器不预解析依赖）
+static void compileImportStmt(FuncState* fs, AstNode* n) {
+  int32_t k = nameConst(fs, n->as.importStmt.path, n->as.importStmt.pathLen);
+  emitConstOp(fs, OP_IMPORT, k, n->line);  // [] → [module]
+  if (n->as.importStmt.star) {
+    emitOp(fs, OP_IMPORT_STAR, n->line);  // []（非 _ 前缀并入当前命名空间）
+    return;
+  }
+  if (n->as.importStmt.names != NULL) {  // from-import 具名：逐名 peek 取值 + 落盘，末弹模块
+    for (int32_t i = 0; i < n->as.importStmt.nameCount; i++) {
+      const AstImportName* nm = &n->as.importStmt.names[i];
+      int32_t vk = nameConst(fs, nm->name, nm->nameLen);
+      emitConstOp(fs, OP_IMPORT_FROM, vk, n->line);  // [module] → [module, v]
+      if (nm->asName != NULL) {
+        bindImportedName(fs, nm->bindKind, nm->bindSlot, nm->asName, nm->asLen, n->line);
+      } else {
+        bindImportedName(fs, nm->bindKind, nm->bindSlot, nm->name, nm->nameLen, n->line);
+      }
+    }
+    emitOp(fs, OP_POP, n->line);  // 弹模块
+    return;
+  }
+  if (n->as.importStmt.alias != NULL) {  // 别名：模块值直接落绑定名
+    bindImportedName(fs, n->bindKind, n->bindSlot, n->as.importStmt.alias, n->as.importStmt.aliasLen, n->line);
+    return;
+  }
+  // bare：绑定路径基名（与 binder 基名裁定一致——编译期重算，AST 不加字段）
+  const char* base = n->as.importStmt.path;
+  int32_t baseLen = n->as.importStmt.pathLen;
+  for (int32_t i = baseLen - 1; i >= 0; i--) {
+    if (base[i] == '/') {
+      base += i + 1;
+      baseLen -= i + 1;
+      break;
+    }
+  }
+  bindImportedName(fs, n->bindKind, n->bindSlot, base, baseLen, n->line);
+}
+
 // 解构落盘：值在栈顶（逆序消费）——IDENT 按声明/引用语义直存；INDEX 先 obj/idx 再 ROT 对齐
 // SET_INDEX 弹序（v obj idx → obj idx v）；MEMBER 先 obj 再 SWAP 对齐 SET_ATTR 弹尽（v obj → obj v，T020）
 static void storeUnpackTarget(FuncState* fs, AstNode* t, bool declare) {
@@ -2342,6 +2394,9 @@ static void compileStmt(FuncState* fs, AstNode* n) {
       break;
     case AST_DEFER:  // T023：defer <call>（04 §7 注册即求值快照）
       compileDefer(fs, n);
+      break;
+    case AST_IMPORT:  // T024：import 四形式（09 §1 §2）
+      compileImportStmt(fs, n);
       break;
     case AST_BREAK:
       emitBreak(fs, n);

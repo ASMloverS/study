@@ -35,7 +35,8 @@ static inline bool msIsModule(const MsValue* v) {
 void msModuleRegistryInit(struct MsVM* vm);
 void msModuleRegistryFree(struct MsVM* vm);       // msVmFree 末尾：仅释放 C 内存，此后不得再触发 GC
 void msModuleRegistryMarkRoots(struct MsVM* vm);  // gc markRoots 增量（模块对象 + 经 markFn 展开 children）
-bool msModuleRegistryAdd(struct MsVM* vm, const char* key, MsObjModule* mod);
+bool msModuleRegistryAdd(struct MsVM* vm, const char* key, MsObjModule* mod, char* source,
+                         struct Chunk* chunk);  // 登记并转移 source/chunk 所有权（NULL = 内置模块）
 MsObjModule* msModuleRegistryFind(struct MsVM* vm, const char* key);
 
 // ---- 加载器（09 §1 §4 §5） ----
@@ -48,5 +49,10 @@ void msModuleSetEntryFile(struct MsVM* vm, const char* file);
 
 // 09 §3 私有判定：单下划线前缀且非 "__" 开头（dunder 豁免——否则 __name__/__file__ 不可见，与 09 §7 矛盾）
 bool msModuleIsPrivate(const char* name, int32_t len);
+
+// ns 成员读取（09 §2）：intern 名直查命名空间；未定义返回 false（IMPORT_FROM / GET_ATTR 共用）
+bool msModuleGetExport(struct MsVM* vm, MsObjModule* mod, const char* name, int32_t len, MsValue* out);
+// 非 _ 前缀符号并入目标命名空间（09 §2 import *；插入序遍历；OOM 返回 false）
+bool msModuleMergeExports(struct MsVM* vm, MsObjModule* mod, struct MsObjMap* dst);
 
 #endif  // INCLUDE_MS_MODULE_MODULE_H_

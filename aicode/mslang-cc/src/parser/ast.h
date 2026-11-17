@@ -192,6 +192,8 @@ typedef struct AstImportName {
   int32_t nameLen;
   const char* asName;  // b as c 本地名；NULL = name
   int32_t asLen;
+  ms_u8 bindKind;   // T024：binder 注解（AST_BIND_LOCAL/GLOBAL；0 = NONE 未注解）
+  int32_t bindSlot; // LOCAL 帧槽（bindKind LOCAL 时有效）
 } AstImportName;
 
 struct AstNode {

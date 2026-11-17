@@ -472,15 +472,44 @@ static void bindStmt(Binder* b, AstNode* n) {
       }
       break;
     }
-    case AST_IMPORT: {
-      if (n->as.importStmt.alias != NULL) {
-        declareStrict(b, n->as.importStmt.alias, n->as.importStmt.aliasLen, false, n);
-      } else if (!n->as.importStmt.star && n->as.importStmt.names != NULL) {
+    case AST_IMPORT: {  // T024：绑定名声明 + 注解（bare = 路径基名，09 §2；具名逐名注解在名字上）
+      if (n->as.importStmt.names != NULL) {
         for (int32_t i = 0; i < n->as.importStmt.nameCount; i++) {
-          const AstImportName* nm = &n->as.importStmt.names[i];
+          AstImportName* nm = &n->as.importStmt.names[i];
           const char* name = nm->asName != NULL ? nm->asName : nm->name;
           int32_t len = nm->asName != NULL ? nm->asLen : nm->nameLen;
-          declareStrict(b, name, len, false, n);
+          Sym* sym = declareStrict(b, name, len, false, n);
+          if (sym != NULL) {  // 注解判定同 annotateDeclNode（载荷在名字条目上，节点级助手不可直用）
+            if (b->top->owner->kind == SCOPE_FUNC || b->top->owner->kind == SCOPE_COMPR || sym->slot >= 0) {
+              nm->bindKind = AST_BIND_LOCAL;
+              nm->bindSlot = sym->slot;
+            } else {
+              nm->bindKind = AST_BIND_GLOBAL;
+            }
+          }
+        }
+        break;
+      }
+      const char* bindName = NULL;
+      int32_t bindLen = 0;
+      if (n->as.importStmt.alias != NULL) {  // 别名绑定
+        bindName = n->as.importStmt.alias;
+        bindLen = n->as.importStmt.aliasLen;
+      } else if (!n->as.importStmt.star) {  // bare import：绑定路径基名（最后一段；09 §2 "import "strutil" // 绑定模块名 strutil"）
+        bindName = n->as.importStmt.path;
+        bindLen = n->as.importStmt.pathLen;
+        for (int32_t i = bindLen - 1; i >= 0; i--) {  // 自尾找 '/'（MSVC 无 memrchr）
+          if (bindName[i] == '/') {
+            bindName += i + 1;
+            bindLen -= i + 1;
+            break;
+          }
+        }
+      }
+      if (bindName != NULL && bindLen > 0) {
+        Sym* sym = declareStrict(b, bindName, bindLen, false, n);
+        if (sym != NULL) {
+          annotateDeclNode(n, b->top, sym, false);  // bare/alias 单绑定：节点级注解
         }
       }
       break;

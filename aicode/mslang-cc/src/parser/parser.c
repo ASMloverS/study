@@ -2405,7 +2405,7 @@ static AstNode* parseImportStmt(Parser* p) {
           free(names);
           return NULL;
         }
-        AstImportName name = {p->cur.start, p->cur.len, NULL, 0};
+        AstImportName name = {p->cur.start, p->cur.len, NULL, 0, 0, -1};  // T024：bindKind/bindSlot 零态
         advance(p);
         if (match(p, TK_AS)) {
           if (!check(p, TK_ID)) {

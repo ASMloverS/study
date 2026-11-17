@@ -113,6 +113,10 @@ typedef enum MsOpcode {
   OP_FORMAT_STRING,    // <const k-interp>
   OP_CHECK_SAFEPOINT,  // 回边预算：抢占 + GC safepoint（21 §6）
   OP_ASSERT,           // 变长：可选 <const msg>
+  // 模块（T024，09 §1-§3）
+  OP_IMPORT,       // <const path>：运行期模块加载（执行到才加载；编译器不预解析依赖）栈 [] → [module]
+  OP_IMPORT_FROM,  // <const name>：peek 模块压导出成员（缺名/私有 → ImportError）栈 [module] → [module, v]
+  OP_IMPORT_STAR,  // 弹模块：非 _ 前缀符号并入当前命名空间（09 §2；脚本侧限制归 fmt/linter T038）
   OP__COUNT
 } MsOpcode;
 

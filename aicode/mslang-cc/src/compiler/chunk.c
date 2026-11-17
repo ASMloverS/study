@@ -101,6 +101,9 @@ const char* const msOpNames[OP__COUNT] = {
     "FORMAT_STRING",
     "CHECK_SAFEPOINT",
     "ASSERT",
+    "IMPORT",
+    "IMPORT_FROM",
+    "IMPORT_STAR",
 };
 
 const MsOpndLayout msOpLayouts[OP__COUNT] = {
@@ -200,6 +203,9 @@ const MsOpndLayout msOpLayouts[OP__COUNT] = {
     OPL_CONST,        // FORMAT_STRING
     OPL_NONE,         // CHECK_SAFEPOINT
     OPL_SPECIAL,      // ASSERT
+    OPL_CONST,        // IMPORT
+    OPL_CONST,        // IMPORT_FROM
+    OPL_NONE,         // IMPORT_STAR
 };
 
 void chunkInit(Chunk* c, const char* name, int32_t nameLen) {
