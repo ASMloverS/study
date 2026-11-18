@@ -20,14 +20,14 @@ typedef enum {
   MS_SLAB_COUNT,
 } MsSlabPool;
 
-struct GcBlock;  // old/perm bump block（T026 定义于 gc_old.c；堆内仅需不完整类型）
+struct GcBlock;  // old/perm bump block（T026 定义于 gc/gc_old.h；堆内仅需不完整类型）
 typedef enum { GC_MARK, GC_FORWARD } GcMode;  // 追踪模式（T026）：标记清除 / 复制转发
 
 typedef struct GcHeap {
   MsObj* objects;    // 全堆链表头（头插）
   size_t bytes;      // 在堆字节数（分配量 - 回收量）
   int32_t count;     // 在堆对象数
-  size_t threshold;  // 触发全量回收阈值（MS_GC_HEAP_MAX 或默认 8MB）
+  size_t threshold;  // 触发全量回收阈值（MS_GC_HEAP_MAX 或缺省 4G，23-gc §9）
   MsObj** gray;      // 标记 worklist（容量跨次复用；23-gc §4 灰队列方向）
   int32_t grayCount, grayCap;
   bool collecting;   // gcCollectAll 进行中：嵌套重入守卫

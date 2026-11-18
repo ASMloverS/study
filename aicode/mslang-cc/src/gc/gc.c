@@ -4,10 +4,12 @@
 #include "gc/gc.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/common.h"
+#include "gc/gc_old.h"
 #include "module/module.h"
 #include "obj/obj_func.h"
 #include "obj/obj_map.h"
@@ -62,8 +64,8 @@ void gcHeapInit(GcHeap* heap) {
     char* end = NULL;
     errno = 0;
     unsigned long long kb = strtoull(youngEnv, &end, 10);
-    if (errno == 0 && end != youngEnv && *end == '\0' && kb > 0) {
-      youngKb = kb < 4 ? 4 : kb;  // 下限 4KB
+    if (errno == 0 && end != youngEnv && *end == '\0' && kb > 0 && kb <= SIZE_MAX / 1024) {
+      youngKb = kb < 4 ? 4 : kb;  // 下限 4KB；kb 上限防 *1024 回绕（超限回落缺省）
     }
   }
   heap->youngSize = youngKb * 1024;
@@ -93,7 +95,8 @@ void gcHeapInit(GcHeap* heap) {
     char* end = NULL;
     errno = 0;
     double goal = strtod(goalEnv, &end);
-    if (errno == 0 && end != goalEnv && *end == '\0' && goal > 0) {  // 非法/负/零回落缺省
+    if (errno == 0 && end != goalEnv && *end == '\0' && goal > 0.0 && goal < HUGE_VAL) {
+      // 非法/负/零/inf 回落缺省（"1e999" 溢出置 ERANGE 亦拒收）
       heap->goalRatio = goal;
     }
   }
@@ -127,13 +130,15 @@ void gcHeapFree(GcHeap* heap) {
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
-  // ---- T026：young 缓冲释放与分代字段复位（old/perm block 链归后续任务接管）----
+  // ---- T026：young 缓冲释放与分代字段复位 ----
   free(heap->youngA);
   free(heap->youngB);
   heap->youngA = heap->youngB = NULL;
   heap->youngFrom = heap->youngBump = heap->youngLimit = NULL;
   heap->youngSize = heap->youngBytes = 0;
   heap->youngCount = 0;
+  gcBlocksFree(heap->oldBlocks);  // old/perm 块链整链释放（块内对象暂无外部数据；freeFn 遍历归 Task 6）
+  gcBlocksFree(heap->permBlocks);
   heap->oldBlocks = heap->oldTail = heap->permBlocks = heap->permTail = NULL;
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
   heap->oldCount = heap->permCount = 0;

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "gc/gc_old.h"
 #include "test_harness.h"
 
 static void setEnv(const char* k, const char* v) {
@@ -16,11 +17,13 @@ static void setEnv(const char* k, const char* v) {
 #endif
 }
 
-TEST(envParams) {  // MS_GC_YOUNG_KB 解析与回落（GOAL/HEAP_MAX 位宽断言）
+TEST(envParams) {  // MS_GC_YOUNG_KB/MS_GC_GOAL/MS_GC_HEAP_MAX 解析、缺省与回落
   MsVM vm;
   msVmInit(&vm);
   EXPECT_EQ(ctx, 256 * 1024, (long long)vm.heap->youngSize);  // 默认 256KB
   EXPECT_EQ(ctx, 0, (long long)vm.heap->minorCount);           // 统计零基
+  EXPECT_F64_EQ(ctx, 2.0, vm.heap->goalRatio);                 // MS_GC_GOAL 缺省
+  EXPECT_EQ(ctx, 4ll * 1024 * 1024 * 1024, (long long)vm.heap->threshold);  // HEAP_MAX 缺省 4G
   msVmFree(&vm);
   setEnv("MS_GC_YOUNG_KB", "16");
   msVmInit(&vm);
@@ -30,7 +33,68 @@ TEST(envParams) {  // MS_GC_YOUNG_KB 解析与回落（GOAL/HEAP_MAX 位宽断�
   msVmInit(&vm);
   EXPECT_EQ(ctx, 256 * 1024, (long long)vm.heap->youngSize);  // 非法回落
   msVmFree(&vm);
+  setEnv("MS_GC_YOUNG_KB", "18014398509481984");  // 2^54 > SIZE_MAX/1024：防 *1024 回绕回落
+  msVmInit(&vm);
+  EXPECT_EQ(ctx, 256 * 1024, (long long)vm.heap->youngSize);
+  msVmFree(&vm);
   setEnv("MS_GC_YOUNG_KB", "");
+  setEnv("MS_GC_GOAL", "1.5");
+  msVmInit(&vm);
+  EXPECT_F64_EQ(ctx, 1.5, vm.heap->goalRatio);  // MS_GC_GOAL 往返
+  msVmFree(&vm);
+  setEnv("MS_GC_GOAL", "inf");
+  msVmInit(&vm);
+  EXPECT_F64_EQ(ctx, 2.0, vm.heap->goalRatio);  // inf 拒收回落
+  msVmFree(&vm);
+  setEnv("MS_GC_GOAL", "");
+}
+
+TEST(oldBlockBump) {  // block 内 bump 递增、链式扩块、perm 分离、块可按 size 步进枚举
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* a = gcPermAlloc(&vm, MS_OBJ_SHAPE, 64);
+  MsObj* b = gcPermAlloc(&vm, MS_OBJ_SHAPE, 64);
+  EXPECT(ctx, (char*)b > (char*)a);  // 同块内指针递增
+  EXPECT(ctx, a->type == MS_OBJ_SHAPE && (a->flags & MS_OBJ_PERMANENT) != 0);  // perm 头部位
+  EXPECT(ctx, gcObjInBlocks(h->permBlocks, a) && gcObjInBlocks(h->permBlocks, b));
+  EXPECT_EQ(ctx, 2, (long long)h->permCount);
+  EXPECT_EQ(ctx, 2, (long long)h->permBlocks->objCount);
+  EXPECT(ctx, h->oldBlocks == NULL);  // old 链未被 perm 分配扰动
+  // 块步进枚举协议：base 起按 size（对齐尺寸）步进至 bump
+  int walked = 0;
+  for (MsObj* o = (MsObj*)h->permBlocks->base; (ms_u8*)o < h->permBlocks->bump;
+       o = (MsObj*)((ms_u8*)o + o->size)) {
+    walked++;
+  }
+  EXPECT_EQ(ctx, 2, (long long)walked);
+  // 填满首块（128KB 数据区）触发扩块：4096×32 恰满，下次分配链入第二块
+  int guard = 0;
+  while (h->permBlocks->next == NULL && guard++ < 10000) {
+    gcPermAlloc(&vm, MS_OBJ_SHAPE, 4096);
+  }
+  EXPECT(ctx, h->permBlocks->next != NULL);         // 链式新块
+  EXPECT(ctx, h->permTail == h->permBlocks->next);  // 尾指针随链推进
+  // old 链独立 bump：16 对齐尺寸入账，不扰动 perm 链
+  MsObj* oldObj = gcOldAlloc(&vm, 100);
+  EXPECT(ctx, gcObjInBlocks(h->oldBlocks, oldObj));
+  EXPECT_EQ(ctx, 112, (long long)oldObj->size);
+  EXPECT_EQ(ctx, 1, (long long)h->oldCount);
+  EXPECT_EQ(ctx, 1, (long long)h->oldBlocks->objCount);
+  msVmFree(&vm);
+}
+
+TEST(largeBlockAlloc) {  // 大对象独立块：单对象成块、挂 old 链、地址不落 young 半空间
+  MsVM vm;
+  msVmInit(&vm);
+  MsObj* big = gcLargeAlloc(&vm, 40 * 1024);  // 40KB > MS_LARGE_OBJ
+  EXPECT(ctx, big != NULL);
+  EXPECT(ctx, gcObjInBlocks(vm.heap->oldBlocks, big));
+  EXPECT(ctx, vm.heap->oldTail != NULL && vm.heap->oldTail->large);
+  EXPECT(ctx, big->size >= 40 * 1024);
+  EXPECT_EQ(ctx, 1, (long long)vm.heap->oldCount);
+  EXPECT(ctx, !((ms_u8*)big >= vm.heap->youngFrom && (ms_u8*)big < vm.heap->youngLimit));
+  msVmFree(&vm);
 }
 
 int main(int argc, char** argv) {
@@ -39,6 +103,8 @@ int main(int argc, char** argv) {
   typedef void (*TestFn)(TestCtx*);
   const TestFn tests[] = {
       envParams,
+      oldBlockBump,
+      largeBlockAlloc,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
