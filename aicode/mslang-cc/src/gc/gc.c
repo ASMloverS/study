@@ -15,7 +15,7 @@
 #include "vm/errors.h"
 #include "vm/ic.h"
 
-#define MS_GC_HEAP_MAX_DEFAULT (8u * 1024u * 1024u)  // 任务书 T012 §2：默认 8MB
+#define MS_GC_HEAP_MAX_DEFAULT (4ull * 1024ull * 1024ull * 1024ull)  // 23-gc §9 缺省 4G（T026 §2）
 
 static MarkChildrenFn g_markFns[MS_OBJ_COUNT];  // 未注册 = 无 children
 static FreeDataFn g_freeFns[MS_OBJ_COUNT];      // 未注册 = 无独立分配数据
@@ -55,6 +55,48 @@ void gcHeapInit(GcHeap* heap) {
     heap->slabMalloc[p] = 0;
     heap->slabRecycle[p] = 0;
   }
+  // ---- T026 分代布局：young 双半空间 + old/perm 记账 + 统计 ----
+  size_t youngKb = 256;  // 缺省 256KB（23-gc §1 起步值）
+  const char* youngEnv = getenv("MS_GC_YOUNG_KB");  // 十进制 KB；非法/0/溢出一律回落缺省
+  if (youngEnv != NULL && youngEnv[0] != '-') {
+    char* end = NULL;
+    errno = 0;
+    unsigned long long kb = strtoull(youngEnv, &end, 10);
+    if (errno == 0 && end != youngEnv && *end == '\0' && kb > 0) {
+      youngKb = kb < 4 ? 4 : kb;  // 下限 4KB
+    }
+  }
+  heap->youngSize = youngKb * 1024;
+  heap->youngA = malloc(heap->youngSize);
+  heap->youngB = malloc(heap->youngSize);
+  MS_ASSERT(heap->youngA != NULL && heap->youngB != NULL);
+  heap->youngFrom = heap->youngA;  // 起步活跃侧 = A
+  heap->youngBump = heap->youngA;
+  heap->youngLimit = heap->youngA + heap->youngSize;
+  heap->youngBytes = 0;
+  heap->youngCount = 0;
+  heap->oldBlocks = heap->oldTail = NULL;
+  heap->permBlocks = heap->permTail = NULL;
+  heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
+  heap->oldCount = heap->permCount = 0;
+  heap->mode = GC_MARK;  // 分代机制接管前维持标记清除（T026 后续任务切换）
+  heap->fullEvac = false;
+  heap->pins = NULL;
+  heap->pinCount = heap->pinCap = 0;
+  heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
+  memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
+  heap->minorNsCount = 0;
+  heap->heapGoal = SIZE_MAX;  // 首轮 full 前无存活基线
+  heap->goalRatio = 2.0;      // MS_GC_GOAL 缺省（23-gc §9）
+  const char* goalEnv = getenv("MS_GC_GOAL");
+  if (goalEnv != NULL) {
+    char* end = NULL;
+    errno = 0;
+    double goal = strtod(goalEnv, &end);
+    if (errno == 0 && end != goalEnv && *end == '\0' && goal > 0) {  // 非法/负/零回落缺省
+      heap->goalRatio = goal;
+    }
+  }
 }
 
 void gcHeapFree(GcHeap* heap) {
@@ -85,6 +127,23 @@ void gcHeapFree(GcHeap* heap) {
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
+  // ---- T026：young 缓冲释放与分代字段复位（old/perm block 链归后续任务接管）----
+  free(heap->youngA);
+  free(heap->youngB);
+  heap->youngA = heap->youngB = NULL;
+  heap->youngFrom = heap->youngBump = heap->youngLimit = NULL;
+  heap->youngSize = heap->youngBytes = 0;
+  heap->youngCount = 0;
+  heap->oldBlocks = heap->oldTail = heap->permBlocks = heap->permTail = NULL;
+  heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
+  heap->oldCount = heap->permCount = 0;
+  heap->mode = GC_MARK;
+  heap->fullEvac = false;
+  free(heap->pins);  // 本任务恒 NULL；后续任务动态分配
+  heap->pins = NULL;
+  heap->pinCount = heap->pinCap = 0;
+  heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
+  heap->minorNsCount = 0;
 }
 
 size_t gcHeapBytes(const MsVM* vm) { return vm->heap->bytes; }

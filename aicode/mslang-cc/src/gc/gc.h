@@ -20,6 +20,9 @@ typedef enum {
   MS_SLAB_COUNT,
 } MsSlabPool;
 
+struct GcBlock;  // old/perm bump block（T026 定义于 gc_old.c；堆内仅需不完整类型）
+typedef enum { GC_MARK, GC_FORWARD } GcMode;  // 追踪模式（T026）：标记清除 / 复制转发
+
 typedef struct GcHeap {
   MsObj* objects;    // 全堆链表头（头插）
   size_t bytes;      // 在堆字节数（分配量 - 回收量）
@@ -34,6 +37,28 @@ typedef struct GcHeap {
   ms_u64 slabMalloc[MS_SLAB_COUNT];   // 池空新块
   ms_u64 slabRecycle[MS_SLAB_COUNT];  // sweep 入池
   bool slabOff;  // T022 调试开关：env MS_SLAB_OFF 非空置位——sweep 不入池（真 free 语义，ASan 跑批用）
+
+  // ---- T026 分代布局 ----
+  // young 双半空间（23-gc §1：per-worker 起步 256KB；当前 per-VM）
+  ms_u8 *youngA, *youngB;      // 两侧缓冲
+  ms_u8 *youngFrom, *youngBump, *youngLimit;  // 活跃侧指针（From=当前分配侧）
+  size_t youngSize;            // 单侧字节
+  size_t youngBytes;           // 活跃侧已分配字节
+  int32_t youngCount;          // 活跃侧对象数
+  struct GcBlock *oldBlocks, *oldTail;    // old bump block 链（晋升/large）
+  struct GcBlock *permBlocks, *permTail;  // 永久 block 链（Shape/Class/Module/intern 串）
+  size_t oldBytes, permBytes;
+  int32_t oldCount, permCount;
+  size_t slabBytes;            // slab arena 已占字节（oldActive 组成）
+  GcMode mode;                 // 追踪模式（gcMarkSlot 分派；MARK=标记清除）
+  bool fullEvac;               // FORWARD 模式下是否疏散 old（full GC）
+  MsObj*** pins;               // pin 修正表（native/测试跨 GC 持引用重定向）
+  int32_t pinCount, pinCap;
+  ms_u64 minorCount, majorCount, promotedBytes;
+  ms_u64 minorNs[64];          // minor 耗时样本环（µs）
+  int minorNsCount;
+  size_t heapGoal;             // full 触发目标（上轮存活 × goalRatio）
+  double goalRatio;            // MS_GC_GOAL（缺省 2.0）
 } GcHeap;
 
 typedef void (*MarkChildrenFn)(MsVM* vm, MsObj* obj);
@@ -53,7 +78,7 @@ void gcCollectAll(MsVM* vm);
 // 分配点 guard：bytes >= threshold → gcCollectAll（msObjAlloc 调用）
 void msVmAllocGuard(MsVM* vm);
 
-void gcHeapInit(GcHeap* heap);  // 阈值解析 MS_GC_HEAP_MAX（十进制字节），缺省 8MB
+void gcHeapInit(GcHeap* heap);  // 阈值解析 MS_GC_HEAP_MAX（十进制字节），缺省 4G（23-gc §9）；MS_GC_YOUNG_KB/MS_GC_GOAL 见 gc.c
 void gcHeapFree(GcHeap* heap);  // 释放全部对象（含 permanent）与 worklist
 size_t gcHeapBytes(const MsVM* vm);
 int32_t gcHeapObjCount(const MsVM* vm);

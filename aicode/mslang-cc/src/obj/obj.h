@@ -34,6 +34,11 @@ typedef enum MsObjType {
 
 #define MS_OBJ_MARK ((ms_u8)(1u << 0))       // 标记清除黑位
 #define MS_OBJ_PERMANENT ((ms_u8)(1u << 1))  // 永久代（intern/常量池雏形）：跳过回收；仅保对象自身——持有子引用的永久对象必须同时为 root（T013 intern 表），否则 children 可能被回收
+#define MS_OBJ_AGE0 ((ms_u8)(1u << 2))          // 年龄位 0（T026，22 §2：存活 2 次晋升 old）
+#define MS_OBJ_AGE1 ((ms_u8)(1u << 3))          // 年龄位 1
+#define MS_OBJ_FORWARDED ((ms_u8)(1u << 4))     // from-space 副本已转发（next 字段复用为目标地址）
+#define MS_OBJ_AGE(x) ((ms_u8)(((x) & 3) << 2))
+#define MS_OBJ_AGE_OF(f) ((int)(((f) >> 2) & 3))
 
 typedef struct MsObj {
   ms_u8 type;          // MsObjType
