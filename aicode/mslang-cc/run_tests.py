@@ -20,8 +20,10 @@ import argparse
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,6 +50,8 @@ class Case:
     expect_code: int = 0  # .code 侧文件
     expect_out: str | None = None  # .out（LF 归一）；ast/bc 模式取 .ast/.bc
     err_needle: str | None = None  # .err 首行子串针
+    msc_mode: bool = False  # T025：<case>.mscache 双跑缓存模式
+    msc_min_hits: int = 0  # .mscache 首行：run2 最少命中数
 
 
 @dataclass
@@ -137,6 +141,14 @@ def load_sidecars(case: Case, timeout_default: float) -> None:
     if err_file.exists():
         needle = normalize_lf(err_file.read_text(encoding="utf-8")).split("\n", 1)[0]
         case.err_needle = needle if needle else None
+    msc_file = case.path.with_suffix(".mscache")
+    if msc_file.exists():  # T025：双跑缓存模式（阈值取首行整数，缺省 0）
+        case.msc_mode = True
+        first = msc_file.read_text(encoding="utf-8").split("\n", 1)[0].strip()
+        try:
+            case.msc_min_hits = int(first)
+        except ValueError:
+            case.msc_min_hits = 0
 
 
 def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]:
@@ -151,9 +163,9 @@ def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]
             continue
         for path in sorted(base.rglob("*.ms")):
             rel_path = path.relative_to(tests)
-            # T024 目录型用例：与 cmake/Tests.cmake 同规则——仅 fixtures/modules/<case>/main.ms 注册，
-            # 其余（含更深嵌套与 helper）为被导入文件
-            if group == "fixtures" and len(rel_path.parts) > 1 and rel_path.parts[1] == "modules":
+            # T024/T025 目录型用例：与 cmake/Tests.cmake 同规则——仅 fixtures/modules|cache/<case>/main.ms
+            # 注册，其余（含更深嵌套与 helper）为被导入文件
+            if group == "fixtures" and len(rel_path.parts) > 1 and rel_path.parts[1] in ("modules", "cache"):
                 if len(rel_path.parts) != 4 or rel_path.parts[3] != "main.ms":
                     continue
             rel = rel_path.with_suffix("").as_posix()
@@ -301,6 +313,8 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     """顺序执行单用例：构造命令 → subprocess.run（timeout）→ 截断 → 归一 → 比对。"""
     # 参数顺序与 test_runner.c 相异（模式旗标先于 .args，C 版在后）：语料无 .ast/.bc+.args 组合，
     # 且 ms.c 仅识别位于 argv[1] 的模式旗标，现有语料下两种顺序等价。
+    if case.msc_mode:  # T025：双跑缓存模式独立流程（对齐 test_runner.c runCaseMscache）
+        return run_case_cache(ms_exe, case)
     cmd = [str(ms_exe)]
     if case.mode == "ast":
         cmd.append("--dump-ast")
@@ -308,9 +322,11 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
         cmd.append("dump")
     cmd.extend(case.args)
     cmd.append(str(case.path))
+    env = dict(os.environ)
+    env["MS_CACHE_OFF"] = "1"  # T025：golden 默认禁缓存（确定性；.mscache 用例走独立流程）
     start = time.monotonic()
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False)
+        proc = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
         elapsed = int((time.monotonic() - start) * 1000)
         return CaseResult(case=case, status="timeout", reason=f"timed out after {case.timeout:g}s",
@@ -342,6 +358,98 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     if case.err_needle is not None and not needle_hit(case.err_needle, stderr):
         result.status = "fail"
         result.reason = f'stderr missing "{case.err_needle}"'
+        return result
+    return result
+
+
+def run_case_cache(ms_exe: Path, case: Case) -> CaseResult:
+    """T025 .mscache 模式：临时缓存目录双跑，第二跑开 MS_VM_STATS 断言命中数。
+
+    非 stale 用例两跑输出均须等于 golden（缓存零语义影响，09 §6）；
+    .mscache.stale = 首行目标文件 + 余下新内容：两跑之间改写、跑后恢复（工作树零污染）。
+    """
+    cmd = [str(ms_exe)]
+    cmd.extend(case.args)
+    cmd.append(str(case.path))
+    env = dict(os.environ)
+    env.pop("MS_CACHE_OFF", None)
+    cache_tmp = tempfile.mkdtemp(prefix="mscache_")
+    env["MS_CACHE_DIR"] = cache_tmp
+    start = time.monotonic()
+    backup: bytes | None = None
+    stale_target: Path | None = None
+    try:
+        try:
+            proc1 = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False, env=env)
+        except subprocess.TimeoutExpired:
+            elapsed = int((time.monotonic() - start) * 1000)
+            return CaseResult(case=case, status="timeout", reason=f"timed out after {case.timeout:g}s",
+                              duration_ms=elapsed)
+        stale_spec = case.path.with_suffix(".mscache.stale")
+        if stale_spec.exists():
+            text = stale_spec.read_text(encoding="utf-8")
+            head, _, rest = text.partition("\n")
+            stale_target = case.path.parent / head
+            backup = stale_target.read_bytes()
+            stale_target.write_text(rest, encoding="utf-8", newline="\n")
+        env["MS_VM_STATS"] = "1"
+        try:
+            proc2 = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False, env=env)
+        finally:
+            if backup is not None and stale_target is not None:
+                stale_target.write_bytes(backup)
+        duration_ms = int((time.monotonic() - start) * 1000)
+    except subprocess.TimeoutExpired:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return CaseResult(case=case, status="timeout", reason=f"timed out after {case.timeout:g}s",
+                          duration_ms=elapsed)
+    finally:
+        shutil.rmtree(cache_tmp, ignore_errors=True)
+    stdout1 = normalize_lf(proc1.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
+    stdout2 = normalize_lf(proc2.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace"))
+    stderr2 = normalize_lf(proc2.stderr[:OUTPUT_CAP].decode("utf-8", errors="replace"))
+    result = CaseResult(case=case, status="pass", duration_ms=duration_ms,
+                        exit_code=proc2.returncode, raw_stdout=stdout2, raw_stderr=stderr2,
+                        raw_exit=proc2.returncode)
+    if case.expect_out is None:
+        result.status = "fail"
+        result.reason = "missing golden (.out)"
+        return result
+    if backup is None and stdout1 != case.expect_out:  # 非 stale：两跑同 golden
+        result.status = "fail"
+        result.reason = "run1 stdout mismatch (cache must not change semantics)"
+        result.diff = DiffInfo(line=first_diff_line(case.expect_out, stdout1)[0],
+                               expected=first_diff_line(case.expect_out, stdout1)[1],
+                               actual=first_diff_line(case.expect_out, stdout1)[2])
+        return result
+    if stdout2 != case.expect_out:
+        result.status = "fail"
+        result.reason = "run2 stdout mismatch"
+        diff = first_diff_line(case.expect_out, stdout2)
+        result.diff = DiffInfo(line=diff[0], expected=diff[1], actual=diff[2])
+        return result
+    if proc2.returncode != case.expect_code:
+        result.status = "fail"
+        result.reason = f"exit code expected {case.expect_code} got {proc2.returncode}"
+        return result
+    if case.err_needle is not None and not needle_hit(case.err_needle, stderr2):
+        result.status = "fail"
+        result.reason = f'stderr missing "{case.err_needle}"'
+        return result
+    hits: int | None = None
+    for line in stderr2.split("\n"):
+        if line.startswith("vm: cache hit="):
+            digits = line.partition("=")[2].split()[0] if line.partition("=")[2].split() else ""
+            if digits.isdigit():
+                hits = int(digits)
+            break
+    if hits is None:
+        result.status = "fail"
+        result.reason = "run2 stderr missing cache stats line"
+        return result
+    if hits < case.msc_min_hits:
+        result.status = "fail"
+        result.reason = f"cache hits {hits} < required {case.msc_min_hits}"
         return result
     return result
 

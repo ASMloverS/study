@@ -2,7 +2,13 @@
 // 契约见 docs/tasks/T002-test-infra.md §2：<case>.ms + 同名 .out（比对前 LF 归一化）；
 // 可选 .code（期望退出码，缺省 0）、.err（期望 stderr 子串：取 .err 首行，在 stderr 任意位置命中即通过）、
 // .timeout（秒，缺省 10）、.args（空白分隔参数，插在 ms 与脚本之间，如 --dump-tokens）
+// T025：<case>.mscache 侧文件 → 双跑缓存模式（临时缓存目录 + 第二跑 MS_VM_STATS 命中数断言，
+// 阈值取 .mscache 首行整数；可选 .mscache.stale = 首行目标文件 + 余下新内容，两跑之间改写、跑后恢复）；
+// 其余用例默认注入 MS_CACHE_OFF=1（确定性——缓存对 fixture 零语义影响，任务 T025 §6）
 // 自测（tests/unit/test_runner_selftest.c）以 MS_TEST_RUNNER_NO_MAIN 屏蔽驱动段后包含本文件
+#if !defined(_MSC_VER)
+#define _POSIX_C_SOURCE 200809L  // setenv/unsetenv/mkdtemp（严格 c11 下需显式暴露）
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -180,16 +186,150 @@ static int splitArgs(char* text, const char* argvOut[], int maxArgs) {
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #endif
 
 #define RUNNER_MAX_PATH 4096
+
+// ---- T025 环境助手（子进程继承父环境；注入/移除后由调用方按需恢复） ----
+
+static void setEnvVar(const char* name, const char* value) {
+#if defined(_WIN32)
+  SetEnvironmentVariableA(name, value);  // value NULL = 移除
+#else
+  if (value != NULL) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+static void removeEnvVar(const char* name) {
+#if defined(_WIN32)
+  SetEnvironmentVariableA(name, NULL);
+#else
+  unsetenv(name);
+#endif
+}
+
+static char* dupCStr(const char* s) {
+  size_t n = strlen(s) + 1;
+  char* d = malloc(n);
+  if (d != NULL) {
+    memcpy(d, s, n);
+  }
+  return d;
+}
+
+// 环境槽保存/还原（prior NULL = 原不存在）
+typedef struct EnvSlot {
+  char name[32];
+  char* prior;
+} EnvSlot;
+
+static void envSaveAndSet(const char* name, const char* value, EnvSlot* slot) {
+  snprintf(slot->name, sizeof(slot->name), "%s", name);
+  const char* cur = getenv(name);
+  slot->prior = cur != NULL ? dupCStr(cur) : NULL;
+  setEnvVar(name, value);
+}
+
+static void envRestore(EnvSlot* slot) {
+  if (slot->prior != NULL) {
+    setEnvVar(slot->name, slot->prior);
+    free(slot->prior);
+    slot->prior = NULL;
+  } else {
+    removeEnvVar(slot->name);
+  }
+}
+
+// ---- T025 临时缓存目录（进程唯一；用后递归删除） ----
+
+static bool makeTempCacheDir(char* out, size_t cap) {
+#if defined(_WIN32)
+  char base[RUNNER_MAX_PATH];
+  if (GetTempPathA((DWORD)sizeof(base), base) == 0) {
+    return false;
+  }
+  for (int attempt = 0; attempt < 64; attempt++) {
+    char name[32];
+    snprintf(name, sizeof(name), "mscache_%lx_%d", (unsigned long)GetCurrentProcessId(), attempt);
+    int n = snprintf(out, cap, "%s%s", base, name);
+    if (n <= 0 || (size_t)n >= cap) {
+      return false;
+    }
+    if (CreateDirectoryA(out, NULL)) {
+      return true;  // ERROR_ALREADY_EXISTS → 换号重试
+    }
+  }
+  return false;
+#else
+  if (cap < 32) {
+    return false;
+  }
+  snprintf(out, cap, "/tmp/mscache_%lx_XXXXXX", (unsigned long)getpid());
+  return mkdtemp(out) != NULL;
+#endif
+}
+
+static bool rmTreeRecur(const char* dir) {
+#if defined(_WIN32)
+  char pat[RUNNER_MAX_PATH];
+  snprintf(pat, sizeof(pat), "%s\\*", dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool ok = true;
+  do {
+    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+      continue;
+    }
+    char sub[RUNNER_MAX_PATH];
+    snprintf(sub, sizeof(sub), "%s\\%s", dir, fd.cFileName);
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      ok = rmTreeRecur(sub) && ok;
+    } else {
+      ok = DeleteFileA(sub) && ok;
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  return RemoveDirectoryA(dir) && ok;
+#else
+  DIR* d = opendir(dir);
+  if (d == NULL) {
+    return false;
+  }
+  bool ok = true;
+  struct dirent* e;
+  while ((e = readdir(d)) != NULL) {
+    if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+      continue;
+    }
+    char sub[RUNNER_MAX_PATH];
+    snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name);
+    struct stat st;
+    if (stat(sub, &st) == 0 && S_ISDIR(st.st_mode)) {
+      ok = rmTreeRecur(sub) && ok;
+    } else {
+      ok = unlink(sub) == 0 && ok;
+    }
+  }
+  closedir(d);
+  return rmdir(dir) == 0 && ok;
+#endif
+}
 
 typedef struct Buffer {
   char* data;
@@ -435,6 +575,163 @@ static bool joinPath(char* out, size_t outCap, const char* base, const char* suf
   return true;
 }
 
+// 用例目录（最后 '/' 或 '\\' 前；无分隔符 → "."；截断返回 false）
+static bool dirnameOfCase(char* out, size_t cap, const char* path) {
+  const char* end = path + strlen(path);
+  const char* cut = NULL;
+  for (const char* p = end; p > path; p--) {
+    if (p[-1] == '/' || p[-1] == '\\') {
+      cut = p - 1;
+      break;
+    }
+  }
+  if (cut == NULL || cut == path) {
+    return snprintf(out, cap, ".") > 0;
+  }
+  size_t n = (size_t)(cut - path);
+  if (n >= cap) {
+    return false;
+  }
+  memcpy(out, path, n);
+  out[n] = '\0';
+  return true;
+}
+
+// .mscache 双跑模式主体（T025）：run1 铺缓存（可选 stale 改写）→ run2 开 MS_VM_STATS 断言命中数
+// 非 stale 用例两跑输出均须等于 golden（缓存零语义影响，09 §6）；stale 用例只验 run2（新结果）
+static int runCaseMscache(const char* casePath, const char* base, char* const* spawnArgv,
+                          int timeoutSec, char* expectedOut, int expectedCode, char* expectedErr,
+                          const char* mscSide) {
+  long minHits = strtol(mscSide, NULL, 10);  // 首行阈值（缺省 0）
+  char cacheDir[RUNNER_MAX_PATH];
+  if (!makeTempCacheDir(cacheDir, sizeof(cacheDir))) {
+    printf("FAIL %s: cannot create temp cache dir\n", casePath);
+    return 1;
+  }
+  EnvSlot sOff, sDir, sStats;
+  envSaveAndSet("MS_CACHE_OFF", NULL, &sOff);  // 解除默认禁用（main 注入）
+  envSaveAndSet("MS_CACHE_DIR", cacheDir, &sDir);
+  envSaveAndSet("MS_VM_STATS", NULL, &sStats);
+  SpawnResult run1 = spawnCapture(spawnArgv, timeoutSec);
+  // .mscache.stale：首行 = 改写目标（相对用例目录），余下 = 新内容；原内容备份跑后恢复
+  char staleTarget[RUNNER_MAX_PATH] = {0};
+  char* staleBackup = NULL;
+  {
+    char sidePath[RUNNER_MAX_PATH + 16];
+    if (joinPath(sidePath, sizeof(sidePath), base, ".mscache.stale")) {
+      size_t sideLen = 0;
+      char* text = slurpFile(sidePath, &sideLen);
+      if (text != NULL) {
+        char* nl = strchr(text, '\n');
+        if (nl != NULL) {
+          *nl = '\0';
+          char dir[RUNNER_MAX_PATH];
+          if (dirnameOfCase(dir, sizeof(dir), casePath) &&
+              snprintf(staleTarget, sizeof(staleTarget), "%s/%s", dir, text) > 0 &&
+              strlen(staleTarget) < sizeof(staleTarget)) {
+            size_t backupLen = 0;
+            staleBackup = slurpFile(staleTarget, &backupLen);
+            FILE* f = fopen(staleTarget, "wb");
+            if (f != NULL) {
+              fputs(nl + 1, f);
+              fclose(f);
+            }
+          }
+        }
+        free(text);
+      }
+    }
+  }
+  setEnvVar("MS_VM_STATS", "1");
+  SpawnResult run2 = spawnCapture(spawnArgv, timeoutSec);
+  if (staleBackup != NULL) {
+    FILE* f = fopen(staleTarget, "wb");
+    if (f != NULL) {
+      fputs(staleBackup, f);
+      fclose(f);
+    }
+    free(staleBackup);
+  }
+  envRestore(&sStats);
+  envRestore(&sDir);
+  envRestore(&sOff);
+  rmTreeRecur(cacheDir);
+  int failed = 0;
+  if (!run2.spawned) {
+    printf("FAIL %s: failed to spawn (error %lu)\n", casePath, run2.spawnError);
+    failed = 1;
+  } else if (run2.timedOut) {
+    printf("FAIL %s: timed out after %ds\n", casePath, timeoutSec);
+    failed = 1;
+  } else {
+    normalizeLf(expectedOut);
+    if (run1.out.data != NULL) {
+      normalizeLf(run1.out.data);
+    }
+    if (run2.out.data != NULL) {
+      normalizeLf(run2.out.data);
+    }
+    if (run2.err.data != NULL) {
+      normalizeLf(run2.err.data);
+    }
+    if (staleBackup == NULL && strcmp(bufText(&run1.out), expectedOut) != 0) {
+      printf("FAIL %s: run1 stdout mismatch (cache must not change semantics)\n", casePath);
+      printDiff(stdout, expectedOut, bufText(&run1.out));
+      failed = 1;
+    }
+    if (strcmp(bufText(&run2.out), expectedOut) != 0) {
+      printf("FAIL %s: run2 stdout mismatch\n", casePath);
+      printDiff(stdout, expectedOut, bufText(&run2.out));
+      failed = 1;
+    }
+    if (run2.exitCode != expectedCode) {
+      printf("FAIL %s: exit code expected %d got %d\n", casePath, expectedCode, run2.exitCode);
+      failed = 1;
+    }
+    if (expectedErr != NULL && expectedErr[0] != '\0') {
+      normalizeLf(expectedErr);
+      char* nl = strchr(expectedErr, '\n');
+      if (nl != NULL) {
+        *nl = '\0';
+      }
+      if (strstr(bufText(&run2.err), expectedErr) == NULL) {
+        printf("FAIL %s: stderr missing \"%s\"\n", casePath, expectedErr);
+        failed = 1;
+      }
+    }
+    if (failed == 0) {
+      unsigned long long hits = 0;
+      const char* hitLine = strstr(bufText(&run2.err), "vm: cache hit=");
+      bool hasStats = hitLine != NULL;  // 手工解析（sscanf 在 MSVC 下弃用告警视为错误）
+      if (hasStats) {
+        const char* q = hitLine + 14;  // strlen("vm: cache hit=")
+        if (*q < '0' || *q > '9') {
+          hasStats = false;
+        }
+        while (hasStats && *q >= '0' && *q <= '9') {
+          hits = hits * 10 + (unsigned long long)(*q - '0');
+          q++;
+        }
+      }
+      if (!hasStats) {
+        printf("FAIL %s: run2 stderr missing cache stats line\n", casePath);
+        failed = 1;
+      } else if ((long long)hits < minHits) {
+        printf("FAIL %s: cache hits %llu < required %ld\n", casePath, hits, minHits);
+        failed = 1;
+      }
+    }
+  }
+  if (failed == 0) {
+    printf("PASS %s\n", casePath);
+  }
+  bufFree(&run1.out);
+  bufFree(&run1.err);
+  bufFree(&run2.out);
+  bufFree(&run2.err);
+  return failed;
+}
+
 static int runCase(const char* msExe, const char* casePath) {
   size_t caseLen = strlen(casePath);
   if (caseLen < 4 || strcmp(casePath + caseLen - 3, ".ms") != 0) {
@@ -513,6 +810,20 @@ static int runCase(const char* msExe, const char* casePath) {
   spawnArgv[argBase] = (char*)casePath;
   spawnArgv[argBase + 1] = NULL;
 
+  // T025：<case>.mscache 双跑缓存模式（独立流程：环境接管/双跑/命中断言/自清理）
+  if (joinPath(path, sizeof(path), base, ".mscache")) {
+    char* mscSide = slurpFile(path, &expectedLen);
+    if (mscSide != NULL) {
+      int mscFailed = runCaseMscache(casePath, base, spawnArgv, timeoutSec, expectedOut, expectedCode,
+                                     expectedErr, mscSide);
+      free(mscSide);
+      free(expectedOut);
+      free(expectedErr);
+      free(extraArgsText);
+      return mscFailed;
+    }
+  }
+
   SpawnResult run = spawnCapture(spawnArgv, timeoutSec);
   int failed = 0;
   if (!run.spawned) {
@@ -569,6 +880,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: test_runner <ms-exe> <case.ms>\n");
     return 2;
   }
+  setEnvVar("MS_CACHE_OFF", "1");  // T025：golden 默认禁缓存（确定性；.mscache 用例在 runCase 内解除）
   return runCase(argv[1], argv[2]);
 }
 
