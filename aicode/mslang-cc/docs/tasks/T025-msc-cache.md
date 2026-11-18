@@ -3,7 +3,7 @@
 - 阶段: P6 异常/模块（roadmap 期 6）
 - 依赖: T024
 - 规模: M
-- 状态: 未开始
+- 状态: 已完成（2026-11-19）
 - 设计文档: `docs/language/21-bytecode.md` §7、`09-modules.md` §6、`20-architecture.md` §1
 
 ## 1. 目标与范围
@@ -29,12 +29,12 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] 序列化往返：任意 chunk roundtrip 后反汇编 diff 为空（`.bc` 对照）
-- [ ] 命中路径：二次运行跳过前端（`--trace` 无编译期输出/加载计数断言）
-- [ ] 指纹不符（改源一字节）：静默重编译，行为正确
-- [ ] 版本不符：弃用重编译
-- [ ] 删除缓存目录行为不变（09 §6：缓存零语义影响）
-- [ ] 多模块程序二次运行命中率 > 90%（≥10 模块 fixture 统计）
+- [x] 序列化往返：任意 chunk roundtrip 后反汇编 diff 为空（`.bc` 对照）——单测 `mscRoundtripMeaty`（反汇编 STREQ + 结构逐字段相等 + 二次序列化字节级封闭）
+- [x] 命中路径：二次运行跳过前端（`--trace` 无编译期输出/加载计数断言）——fixture `cache/hit_rate`（双跑 + `vm: cache hit=` 统计断言；命中路径结构上不经 parser/binder/compiler）
+- [x] 指纹不符（改源一字节）：静默重编译，行为正确——单测 `mscStaleSourceRecompiles` + fixture `cache/stale`
+- [x] 版本不符：弃用重编译——单测 `mscCorruptInputsRejected`（header 版本位翻转）
+- [x] 删除缓存目录行为不变（09 §6：缓存零语义影响）——跑器双跑断言 run1 == run2 == golden；全量套件默认 `MS_CACHE_OFF=1` 回归零变化
+- [x] 多模块程序二次运行命中率 > 90%（≥10 模块 fixture 统计）——fixture `cache/hit_rate`（10 模块阈值 ≥9，实测 hit=10 miss=0）
 
 ## 5. 测试计划
 
@@ -59,3 +59,20 @@
 
 - 序列化版本字段即编译器版本（29 §7：编译器版本独立，`.msc` 指纹组成部分）——每次改动指令编码必须 bump，CI 加断言（单测比对 `MS_COMPILER_VERSION` 与序列化产物 header）。
 - fixture 默认禁用缓存（确定性），缓存专项用例以环境变量显式开启——避免 T024 多文件用例受缓存污染。
+
+## 7. 落地注记（实现期裁定）
+
+- 缓存范围：仅被导入模块（`loadModuleFile` 路径）走缓存；入口脚本不缓存（09 §6 缓存键为模块；入口缓存归 T041 bundle 范畴）。
+- 缓存文件名 = `fnv1a64(归一化绝对路径)` 16 位十六进制 + `.msc`（源指纹仅在 header 校验——改源后同键覆写自清理；同内容异路径不互撞）。
+- 命中路径借用文本集中于解码 `textPool`，经注册表 `source` 槽持有（与编译路径源码缓冲同构的 ownership 纪律）；INTERP 字面段为 chunk 逐段深拷贝（`chunkFree` 释放纪律同编译器）。
+- 环境开关：`MS_CACHE_OFF` 非空全关；`MS_CACHE_DIR` 覆盖目录（缺省 = 入口脚本目录/`__mscache__`，`mkDirDeep` 自动创建）。
+- 跑器（test_runner.c + run_tests.py 同语义）：默认注入 `MS_CACHE_OFF=1`；`<case>.mscache` 侧文件触发双跑模式（进程唯一临时缓存目录 + run2 `MS_VM_STATS=1` + 命中数 ≥ 首行阈值断言；可选 `.mscache.stale` = 首行目标 + 新内容，两跑之间改写、跑后恢复原文件）。`cache/` 目录型发现规则同 `modules/`（仅 `main.ms` 注册）。
+- 偏离 §5.2：`readonly_dir` 未做 fixture——Windows 目录只读属性不阻文件创建、`.env` 绝对路径不可移植；降级为 C 单测 `mscReadonlyCacheDirDegrades`（`MS_CACHE_DIR` 指向普通文件，跨平台确定触发写失败静默降级）。
+- 计数器：`vm: cache hit=%llu miss=%llu`（MS_VM_STATS 编译期门控；命中/校验失败皆计入，读不到缓存文件亦计 miss）。
+
+## 8. 验证证据（2026-11-19）
+
+- ctest 193/193 绿（27 单测含 `msc_serialize` 11 用例 + 86 fixture 含 `cache/hit_rate`/`cache/stale` + 80 conformance）。
+- run_tests.py 166/166 绿；tests/unit/test_run_tests.py 17/17 绿。
+- 命中率实测：hit_rate 二跑 `vm: cache hit=10 miss=0`（10/10 ≥ 9 阈值，DoD > 90% 达成）。
+- 全程零 `__mscache__` 仓库污染（跑器默认关缓存 + cache 用例临时目录用后删除）。
