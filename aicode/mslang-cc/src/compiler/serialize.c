@@ -235,6 +235,29 @@ static void decText(MsDecoder* d, const char** target, int32_t* lenOut) {
   *lenOut = (int32_t)n;
 }
 
+// INTERP 字面段：chunk 持有深拷贝（chunkFree 按段释放——纪律同 compiler tryStringConst）
+static void decOwnedText(MsDecoder* d, const char** out, int32_t* lenOut) {
+  *out = NULL;
+  *lenOut = 0;
+  ms_u32 n = decU32(d);
+  if (!d->ok || (size_t)n > (size_t)(d->end - d->p)) {
+    decFail(d);
+    return;
+  }
+  if (n > 0) {
+    char* own = (char*)malloc((size_t)n + 1);
+    if (own == NULL) {
+      decFail(d);
+      return;
+    }
+    memcpy(own, d->p, n);
+    own[n] = '\0';
+    *out = own;
+  }
+  d->p += n;
+  *lenOut = (int32_t)n;
+}
+
 // 元素数读取 + 流内上界防御（每元素至少占 1 字节流，防损坏输入的荒谬分配）
 static bool decCount(MsDecoder* d, int32_t* out) {
   int32_t n = decI32(d);
@@ -318,7 +341,13 @@ static Chunk* decChunk(MsDecoder* d) {
             k->as.interp.count = count;
             for (int32_t s = 0; d->ok && s < count; s++) {
               segs[s].isExpr = decU8(d) != 0;
-              decText(d, &segs[s].start, &segs[s].len);
+              if (segs[s].isExpr) {  // expr 段恒 {NULL,0}（不变量；带载荷视为损坏）
+                if (decU32(d) != 0) {
+                  decFail(d);
+                }
+              } else {
+                decOwnedText(d, &segs[s].start, &segs[s].len);  // 字面段 chunk 持有深拷贝
+              }
             }
             break;
           }
