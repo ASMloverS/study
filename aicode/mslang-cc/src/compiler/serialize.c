@@ -331,8 +331,7 @@ static Chunk* decChunk(MsDecoder* d) {
             if (!decCount(d, &count)) {
               break;
             }
-            InterpSeg* segs =
-                count > 0 ? (InterpSeg*)calloc((size_t)count, sizeof(InterpSeg)) : NULL;
+            InterpSeg* segs = count > 0 ? (InterpSeg*)calloc((size_t)count, sizeof(InterpSeg)) : NULL;
             if (count > 0 && segs == NULL) {
               decFail(d);
               break;

@@ -51,8 +51,7 @@ TEST(mscHeaderMatchesMacroAndMagic) {  // header 布局钉死：magic + 版本 u
   EXPECT(ctx, buf != NULL);
   EXPECT(ctx, len > 4 + 4 + 8 + 2);
   EXPECT(ctx, memcmp(buf, "MSC1", 4) == 0);
-  ms_u32 ver = (ms_u8)buf[4] | (ms_u32)(ms_u8)buf[5] << 8 | (ms_u32)(ms_u8)buf[6] << 16 |
-               (ms_u32)(ms_u8)buf[7] << 24;
+  ms_u32 ver = (ms_u8)buf[4] | (ms_u32)(ms_u8)buf[5] << 8 | (ms_u32)(ms_u8)buf[6] << 16 | (ms_u32)(ms_u8)buf[7] << 24;
   EXPECT_EQ(ctx, (long long)MS_COMPILER_VERSION, (long long)ver);
   ms_u64 fp = 0;
   for (int i = 0; i < 8; i++) {
@@ -116,15 +115,13 @@ static const char* kMeatySrc =
 
 // 递归结构等价断言（code/consts/lines/upvalue/params/flags/槽）
 static bool chunkTreeEqual(const Chunk* a, const Chunk* b) {
-  if (a->codeLen != b->codeLen ||
-      (a->codeLen > 0 && memcmp(a->code, b->code, (size_t)a->codeLen) != 0)) {
+  if (a->codeLen != b->codeLen || (a->codeLen > 0 && memcmp(a->code, b->code, (size_t)a->codeLen) != 0)) {
     return false;
   }
   if (a->constsLen != b->constsLen || a->linesLen != b->linesLen || a->nUpvalues != b->nUpvalues ||
-      a->nIcSlots != b->nIcSlots || a->localCount != b->localCount ||
-      a->paramCount != b->paramCount || a->defaultParamCount != b->defaultParamCount ||
-      a->hasRest != b->hasRest || a->flags != b->flags || a->nameLen != b->nameLen ||
-      a->fileLen != b->fileLen) {
+      a->nIcSlots != b->nIcSlots || a->localCount != b->localCount || a->paramCount != b->paramCount ||
+      a->defaultParamCount != b->defaultParamCount || a->hasRest != b->hasRest || a->flags != b->flags ||
+      a->nameLen != b->nameLen || a->fileLen != b->fileLen) {
     return false;
   }
   if ((a->name == NULL) != (b->name == NULL)) {
@@ -145,8 +142,7 @@ static bool chunkTreeEqual(const Chunk* a, const Chunk* b) {
     }
   }
   for (int32_t i = 0; i < a->nUpvalues; i++) {
-    if (a->upvalDescs[i].isLocal != b->upvalDescs[i].isLocal ||
-        a->upvalDescs[i].index != b->upvalDescs[i].index) {
+    if (a->upvalDescs[i].isLocal != b->upvalDescs[i].isLocal || a->upvalDescs[i].index != b->upvalDescs[i].index) {
       return false;
     }
   }
@@ -204,8 +200,7 @@ static bool chunkTreeEqual(const Chunk* a, const Chunk* b) {
         for (int32_t s = 0; s < x->as.interp.count; s++) {
           const InterpSeg* xs = &x->as.interp.segs[s];
           const InterpSeg* ys = &y->as.interp.segs[s];
-          if (xs->isExpr != ys->isExpr || xs->len != ys->len ||
-              memcmp(xs->start, ys->start, (size_t)xs->len) != 0) {
+          if (xs->isExpr != ys->isExpr || xs->len != ys->len || memcmp(xs->start, ys->start, (size_t)xs->len) != 0) {
             return false;
           }
         }
@@ -258,8 +253,7 @@ TEST(mscBigintPrecisionKept) {  // 30 位 bigint：文本逐字节保真（精�
   for (int32_t i = 0; i < ds.chunk->constsLen && !found; i++) {
     const ConstEntry* k = &ds.chunk->consts[i];
     if (k->kind == CONST_BIGINT) {
-      found = k->as.text.len == 30 &&
-              memcmp(k->as.text.start, "123456789012345678901234567890", 30) == 0;
+      found = k->as.text.len == 30 && memcmp(k->as.text.start, "123456789012345678901234567890", 30) == 0;
     }
   }
   EXPECT(ctx, found);
@@ -324,8 +318,7 @@ TEST(mscInternRemountAfterLoad) {  // 21 §7：命中后字符串常量重新 in
   bool found = false;
   for (int32_t i = 0; i < ds.chunk->constsLen && !found; i++) {
     ConstEntry* k = &ds.chunk->consts[i];
-    if (k->kind == CONST_STRING && k->as.text.len == 5 &&
-        memcmp(k->as.text.start, "hello", 5) == 0) {
+    if (k->kind == CONST_STRING && k->as.text.len == 5 && memcmp(k->as.text.start, "hello", 5) == 0) {
       found = true;
       bool ok = false;
       MsValue v = msValueFromConst(&vm, k, &ok);
@@ -444,7 +437,7 @@ TEST(mscModuleCacheStoreLoadAndCorrupt) {  // 写入→命中执行→损坏→�
   EXPECT(ctx, r1.compileOk && !r1.hasError);
   EXPECT_STREQ(ctx, "v1\n", r1.out);
   free(r1.out);
-  EXPECT(ctx, anyMscIn(cacheDir));  // 编译成功后写缓存
+  EXPECT(ctx, anyMscIn(cacheDir));             // 编译成功后写缓存
   RunResult r2 = runMainFile(dir, "main.ms");  // 二跑：命中路径（新 VM/新注册表）
   EXPECT(ctx, r2.compileOk && !r2.hasError);
   EXPECT_STREQ(ctx, "v1\n", r2.out);
@@ -510,8 +503,6 @@ TEST(mscCacheOffEnvDisables) {  // MS_CACHE_OFF：全关（跑器默认态），
   EXPECT(ctx, testUnsetEnv("MS_CACHE_DIR"));
   testRmtree(dir);
 }
-
-
 
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
