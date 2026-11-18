@@ -75,6 +75,8 @@ target_link_libraries(ms_binder PUBLIC ms_parser)
 
 # T010：指令集/Chunk/编译器基础；compiler 消费标注 AST（ast.h）
 target_sources(ms_compiler PRIVATE src/compiler/chunk.c src/compiler/compiler.c src/compiler/disasm.c)
+# T025：.msc chunk 序列化（21 §7）
+target_sources(ms_compiler PRIVATE src/compiler/serialize.c)
 target_link_libraries(ms_compiler PUBLIC ms_parser)
 
 # T011/T017：VM 值助手/Tier0 内置全集；vm 消费 chunk（chunk.h/行号表/指令元数据）
