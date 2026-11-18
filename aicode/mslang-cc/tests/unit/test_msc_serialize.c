@@ -344,6 +344,174 @@ TEST(mscInternRemountAfterLoad) {  // 21 §7：命中后字符串常量重新 in
   free(c);
 }
 
+// ---- 模块级缓存行为（Task 3：加载器接线后过） ----
+// run_module_drive.h 的 Win32 分支已含 windows.h；POSIX 分支补 dirent
+
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
+
+// 目录内是否存在 .msc（文件名哈希规则归加载器，测试只看存在性）
+static bool anyMscIn(const char* dir) {
+#if defined(_WIN32)
+  char pat[MS_TEST_DIR_MAX];
+  snprintf(pat, sizeof(pat), "%s\\*", dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool found = false;
+  do {
+    size_t n = strlen(fd.cFileName);
+    if (n > 4 && strcmp(fd.cFileName + n - 4, ".msc") == 0) {
+      found = true;
+    }
+  } while (!found && FindNextFileA(h, &fd));
+  FindClose(h);
+  return found;
+#else
+  DIR* d = opendir(dir);
+  if (d == NULL) {
+    return false;
+  }
+  struct dirent* e;
+  bool found = false;
+  while ((e = readdir(d)) != NULL) {
+    size_t n = strlen(e->d_name);
+    if (n > 4 && strcmp(e->d_name + n - 4, ".msc") == 0) {
+      found = true;
+    }
+  }
+  closedir(d);
+  return found;
+#endif
+}
+
+// 改写目录内全部 .msc 首字节（'M' → 'X'）：制造坏 magic
+static void corruptFirstByteOfMsc(const char* dir) {
+#if defined(_WIN32)
+  char pat[MS_TEST_DIR_MAX];
+  snprintf(pat, sizeof(pat), "%s\\*", dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  do {
+    size_t n = strlen(fd.cFileName);
+    if (n > 4 && strcmp(fd.cFileName + n - 4, ".msc") == 0) {
+      char path[MS_TEST_DIR_MAX];
+      snprintf(path, sizeof(path), "%s\\%s", dir, fd.cFileName);
+      FILE* f = fopen(path, "r+b");
+      if (f != NULL) {
+        fputc('X', f);
+        fclose(f);
+      }
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  DIR* d = opendir(dir);
+  if (d == NULL) {
+    return;
+  }
+  struct dirent* e;
+  while ((e = readdir(d)) != NULL) {
+    size_t n = strlen(e->d_name);
+    if (n > 4 && strcmp(e->d_name + n - 4, ".msc") == 0) {
+      char path[MS_TEST_DIR_MAX];
+      snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+      FILE* f = fopen(path, "r+b");
+      if (f != NULL) {
+        fputc('X', f);
+        fclose(f);
+      }
+    }
+  }
+  closedir(d);
+#endif
+}
+
+TEST(mscModuleCacheStoreLoadAndCorrupt) {  // 写入→命中执行→损坏→拒绝静默重编译（行为不变）
+  char dir[MS_TEST_DIR_MAX], cacheDir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  snprintf(cacheDir, sizeof(cacheDir), "%s/c", dir);
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "func f() { return \"v1\" }\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"m\" as m\nprint(m.f())\n"));
+  EXPECT(ctx, testSetEnv("MS_CACHE_DIR", cacheDir));
+  RunResult r1 = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r1.compileOk && !r1.hasError);
+  EXPECT_STREQ(ctx, "v1\n", r1.out);
+  free(r1.out);
+  EXPECT(ctx, anyMscIn(cacheDir));  // 编译成功后写缓存
+  RunResult r2 = runMainFile(dir, "main.ms");  // 二跑：命中路径（新 VM/新注册表）
+  EXPECT(ctx, r2.compileOk && !r2.hasError);
+  EXPECT_STREQ(ctx, "v1\n", r2.out);
+  free(r2.out);
+  corruptFirstByteOfMsc(cacheDir);  // 坏 magic：解码拒绝 → 静默重编译
+  RunResult r3 = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r3.compileOk && !r3.hasError);
+  EXPECT_STREQ(ctx, "v1\n", r3.out);
+  free(r3.out);
+  EXPECT(ctx, testUnsetEnv("MS_CACHE_DIR"));
+  testRmtree(dir);
+}
+
+TEST(mscStaleSourceRecompiles) {  // 改源内容：指纹不符 → 静默重编译，输出新结果（DoD）
+  char dir[MS_TEST_DIR_MAX], cacheDir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  snprintf(cacheDir, sizeof(cacheDir), "%s/c", dir);
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "func f() { return 1 }\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"m\" as m\nprint(m.f())\n"));
+  EXPECT(ctx, testSetEnv("MS_CACHE_DIR", cacheDir));
+  RunResult r1 = runMainFile(dir, "main.ms");
+  EXPECT_STREQ(ctx, "1\n", r1.out);
+  free(r1.out);
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "func f() { return 2 }\n"));  // 内容变更
+  RunResult r2 = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r2.compileOk && !r2.hasError);
+  EXPECT_STREQ(ctx, "2\n", r2.out);  // 新结果 + 无诊断噪音
+  free(r2.out);
+  EXPECT(ctx, testUnsetEnv("MS_CACHE_DIR"));
+  testRmtree(dir);
+}
+
+TEST(mscReadonlyCacheDirDegrades) {  // 缓存目录不可写（指向普通文件）：静默降级，程序照常
+  char dir[MS_TEST_DIR_MAX], blocker[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  snprintf(blocker, sizeof(blocker), "%s%snotadir", dir, MS_TEST_DIR_SEP);
+  EXPECT(ctx, testWriteFile(dir, "notadir", "x"));  // 普通文件占位
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var tag = 1\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"m\" as m\nprint(m.tag)\n"));
+  EXPECT(ctx, testSetEnv("MS_CACHE_DIR", blocker));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "1\n", r.out);
+  free(r.out);
+  EXPECT(ctx, testUnsetEnv("MS_CACHE_DIR"));
+  testRmtree(dir);
+}
+
+TEST(mscCacheOffEnvDisables) {  // MS_CACHE_OFF：全关（跑器默认态），不落盘
+  char dir[MS_TEST_DIR_MAX], cacheDir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  snprintf(cacheDir, sizeof(cacheDir), "%s/c", dir);
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var tag = 1\n"));
+  EXPECT(ctx, testWriteFile(dir, "main.ms", "import \"m\" as m\nprint(m.tag)\n"));
+  EXPECT(ctx, testSetEnv("MS_CACHE_DIR", cacheDir));
+  EXPECT(ctx, testSetEnv("MS_CACHE_OFF", "1"));
+  RunResult r = runMainFile(dir, "main.ms");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "1\n", r.out);
+  free(r.out);
+  EXPECT(ctx, !anyMscIn(cacheDir));
+  EXPECT(ctx, testUnsetEnv("MS_CACHE_OFF"));
+  EXPECT(ctx, testUnsetEnv("MS_CACHE_DIR"));
+  testRmtree(dir);
+}
+
+
 
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
@@ -357,6 +525,10 @@ int main(int argc, char** argv) {
       mscRleLinesRoundtrip,
       mscCorruptInputsRejected,
       mscInternRemountAfterLoad,
+      mscModuleCacheStoreLoadAndCorrupt,
+      mscStaleSourceRecompiles,
+      mscReadonlyCacheDirDegrades,
+      mscCacheOffEnvDisables,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

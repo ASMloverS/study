@@ -8,6 +8,7 @@
 #include "gc/gc.h"
 #include "binder/binder.h"
 #include "compiler/compiler.h"
+#include "compiler/serialize.h"
 #include "obj/obj_map.h"
 #include "obj/obj_string.h"
 #include "parser/parser.h"
@@ -15,6 +16,20 @@
 #include "vm/call.h"
 #include "vm/ic.h"
 #include "vm/vm.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  // T025 mkDirDeep：CreateDirectoryA
+#else
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 // 自写 strdup（MSVC 无 strdup；跨平台一致行为）
 static char* msStrDup(const char* s) {
@@ -293,6 +308,143 @@ static void setImportSyntaxErr(MsVM* vm, const char* abs, const MsDiagSink* diag
            d != NULL ? d->message : "error in imported module");
 }
 
+// ---- .msc 缓存（T025，09 §6/21 §7）----
+
+// 环境开关：MS_CACHE_OFF 非空 → 全关（跑器默认注入；ms 真实使用默认开）
+static bool mscEnabled(void) {
+  const char* off = getenv("MS_CACHE_OFF");
+  return off == NULL || off[0] == '\0';
+}
+
+// 缓存根目录：MS_CACHE_DIR 覆盖（原样）> 入口脚本目录/__mscache__；不可得返回 false
+static bool mscDirFor(const MsVM* vm, char* out, size_t cap) {
+  const char* env = getenv("MS_CACHE_DIR");
+  if (env != NULL && env[0] != '\0') {
+    int n = snprintf(out, cap, "%s", env);
+    return n > 0 && (size_t)n < cap;
+  }
+  if (vm->entryFile == NULL) {
+    return false;
+  }
+  char dir[MS_MODULE_MAX_PATH];
+  if (!dirnameOf(dir, sizeof(dir), vm->entryFile)) {
+    return false;
+  }
+  int n = snprintf(out, cap, "%s/__mscache__", dir);
+  return n > 0 && (size_t)n < cap;
+}
+
+// 缓存文件名：fnv1a64(绝对路径) 十六进制 + .msc（源指纹仅 header 校验——改源同键覆写自清理）
+static bool mscPathFor(char* out, size_t cap, const char* cacheDir, const char* abs) {
+  char name[32];
+  snprintf(name, sizeof(name), "%016llx.msc", (unsigned long long)msFnv1a64(abs, strlen(abs)));
+  int n = snprintf(out, cap, "%s/%s", cacheDir, name);
+  return n > 0 && (size_t)n < cap;
+}
+
+// 逐段建目录（已存在成功；Win32/POSIX；分隔符 '/' 与 '\\' 均切分）
+static bool mkDirDeep(const char* path) {
+  char cur[MS_MODULE_MAX_PATH];
+  if (snprintf(cur, sizeof(cur), "%s", path) <= 0 || strlen(cur) >= sizeof(cur)) {
+    return false;
+  }
+  size_t start = 0;
+  if (cur[0] == '/') {
+    start = 1;
+  } else if (cur[0] != '\0' && cur[1] == ':') {  // Win 盘符根（"C:\"）
+    start = cur[2] == '/' || cur[2] == '\\' ? 3 : 2;
+  }
+  for (char* p = cur + start; *p != '\0'; p++) {
+    if (*p != '/' && *p != '\\') {
+      continue;
+    }
+    char save = *p;
+    *p = '\0';
+#if defined(_WIN32)
+    bool ok = CreateDirectoryA(cur, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+    bool ok = mkdir(cur, 0755) == 0 || errno == EEXIST;
+#endif
+    *p = save;
+    if (!ok) {
+      return false;
+    }
+  }
+#if defined(_WIN32)
+  return CreateDirectoryA(cur, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+  return mkdir(cur, 0755) == 0 || errno == EEXIST;
+#endif
+}
+
+// 读缓存 → chunk（命中：*outChunk/*outPool 所有权交出返回 true）；任何失败静默 false
+static bool mscTryLoad(MsVM* vm, const char* abs, ms_u64 fp, Chunk** outChunk, char** outPool) {
+  *outChunk = NULL;
+  *outPool = NULL;
+  if (!mscEnabled()) {
+    return false;
+  }
+  char dir[MS_MODULE_MAX_PATH];
+  if (!mscDirFor(vm, dir, sizeof(dir))) {
+    return false;
+  }
+  char path[MS_MODULE_MAX_PATH];
+  if (!mscPathFor(path, sizeof(path), dir, abs)) {
+    return false;
+  }
+  size_t len = 0;
+  char* buf = slurpModuleSource(path, &len);
+#ifdef MS_VM_STATS
+  vm->stats.cacheMiss++;  // 先计 miss：命中路径下方翻正（读不到/校验失败皆 miss）
+#endif
+  if (buf == NULL) {
+    return false;
+  }
+  MsDeSerialized ds;
+  bool ok = msDeserializeChunk(buf, len, fp, &ds);
+  free(buf);
+  if (!ok) {
+    return false;
+  }
+#ifdef MS_VM_STATS
+  vm->stats.cacheMiss--;
+  vm->stats.cacheHit++;
+#endif
+  *outChunk = ds.chunk;
+  *outPool = ds.textPool;
+  return true;
+}
+
+// 编译成功后写缓存；写失败（只读目录等）静默降级（09 §6）
+static void mscStore(MsVM* vm, const char* abs, ms_u64 fp, const Chunk* chunk) {
+  if (!mscEnabled()) {
+    return;
+  }
+  char dir[MS_MODULE_MAX_PATH];
+  if (!mscDirFor(vm, dir, sizeof(dir))) {
+    return;
+  }
+  size_t len = 0;
+  char* buf = msSerializeChunk(chunk, fp, &len);
+  if (buf == NULL) {
+    return;
+  }
+  char path[MS_MODULE_MAX_PATH];
+  if (!mscPathFor(path, sizeof(path), dir, abs)) {
+    free(buf);
+    return;
+  }
+  mkDirDeep(dir);  // 失败容忍：fopen 一并失败即静默
+  FILE* f = fopen(path, "wb");
+  if (f != NULL) {
+    if (fwrite(buf, 1, len, f) != len) {  // 短写：下次加载校验失败自动重编译
+      // 静默（09 §6 只读目录降级）
+    }
+    fclose(f);
+  }
+  free(buf);
+}
+
 // ---- 模块体加载与执行 ----
 
 // 模块帧执行（对齐 msVmSetupCall/msVmRun 装配纪律；chunk->ns 已绑模块命名空间）
@@ -328,7 +480,69 @@ static bool runModuleBody(MsVM* vm, Chunk* chunk) {
   return !vm->hasError;
 }
 
+// 模块对象装配 + 注册 + 体执行（chunk 就绪后的公共尾段；T025 自 loadModuleFile 抽出）
+// owned = 注册表 source 槽持有人候选（编译路径 = 源码缓冲；命中路径 = 解码文本池——chunk 借用文本所在）
+// 全责消费 chunk/owned：登记前失败释放；成功与体失败均转移（体失败随 Remove 孤儿化——循环方函数
+// 引用 chunk 借用文本，释放即 UAF；module.c Remove 注释同款纪律）
+static bool finishModuleLoad(MsVM* vm, const char* abs, const char* modName, int32_t modNameLen,
+                             Chunk* chunk, char* owned, MsObjModule** out) {
+  bool ok = false;
+  bool transferred = false;  // Add 成功后 chunk/owned 责任离开本帧（成功 = 注册表，体失败 = 孤儿）
+  MsObjString* nameStr = msInternBytes(vm, modName, modNameLen);  // intern → 永久代，免 root
+  if (nameStr == NULL) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+  } else if (!msVmPush(vm, msValueNil())) {  // GC 纪律（评审 C1）：fileStr 为普通新串，分配窗口内
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");  // 须在栈 root——
+  } else {  // msObjModuleNew 内 msObjAlloc/msObjMapNew、dunder put 再哈希均可触发 GC
+    MsObjString* fileStr = msObjStringNew(vm, abs, (int32_t)strlen(abs));
+    MsObjModule* m = NULL;
+    if (fileStr != NULL) {
+      vm->stack[vm->stackTop - 1] = msValueObj(&fileStr->head);  // 占位槽即刻回填（root 生效）
+      m = msObjModuleNew(vm, nameStr, fileStr);
+    }
+    if (m == NULL) {
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+      vm->stackTop--;  // 弹占位/fileStr root
+    } else if (!msModuleRegistryAdd(vm, abs, m, owned, chunk)) {  // 先登记：循环导入窗口自此开始
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
+      vm->stackTop--;  // 弹 root
+    } else {
+      transferred = true;
+      vm->stackTop--;  // 弹 root：注册表 markRoots 接管（children 经 markFn 展开）
+      chunkBindNs(chunk, m->ns);  // 模块体 chunk 归属模块命名空间（函数 proto 随 MAKE_FUNCTION 传播）
+      m->loading = true;
+      // 09 §7 §8：__name__/__file__ 预置进 ns（先于体执行——守卫/自引用即取模块名）
+      MsObjString* kName = msInternBytes(vm, "__name__", 8);
+      MsObjString* kFile = msInternBytes(vm, "__file__", 8);
+      bool putOk = kName != NULL && kFile != NULL;
+      if (putOk) {
+        MsValue kv = msValueObj(&kName->head);
+        MsValue vv = msValueObj(&nameStr->head);
+        putOk = msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+        kv = msValueObj(&kFile->head);
+        vv = msValueObj(&fileStr->head);
+        putOk = putOk && msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
+      }
+      if (putOk && runModuleBody(vm, chunk)) {
+        ok = true;
+        *out = m;
+      }
+      m->loading = false;
+      if (!ok && !msModuleRegistryRemove(vm, abs)) {  // 体执行失败：移除缓存（下轮 import 全新执行，
+        MS_ASSERT(false);                             // 非"静默得部分命名空间"；评审 M6）
+      }
+    }
+  }
+  if (!transferred) {  // 登记前失败：chunk/owned 无人接管，此处释放
+    chunkFree(chunk);
+    free(chunk);
+    free(owned);
+  }
+  return ok;
+}
+
 // 加载 .ms 文件为模块（09 §1：前端 → 编译 → 对象 → 注册（含 loading 态登记）→ 预置 dunder → 执行）
+// T025：编译前查 .msc 缓存（命中跳过前端，09 §6）；编译成功后写缓存（写失败静默降级）
 // modName：__name__（书写路径去前导 "./"）；失败置 vm->errMsg 并返回 false
 static bool loadModuleFile(MsVM* vm, const char* abs, const char* modName, int32_t modNameLen,
                            MsObjModule** out) {
@@ -351,6 +565,13 @@ static bool loadModuleFile(MsVM* vm, const char* abs, const char* modName, int32
     src[w] = '\0';
     len = w;
   }
+  ms_u64 fp = msFnv1a64(src, len);  // 源指纹（归一后源——与编译同缓冲，跨平台一致）
+  Chunk* chunk = NULL;
+  char* pool = NULL;  // 命中路径：解码文本池（chunk 借用文本所在；finishModuleLoad 全责消费）
+  if (mscTryLoad(vm, abs, fp, &chunk, &pool)) {
+    free(src);  // 指纹已提取；命中路径 chunk 借用文本在 pool（不借 src）
+    return finishModuleLoad(vm, abs, modName, modNameLen, chunk, pool, out);
+  }
   MsDiagSink diags = {0};
   AstArena arena;
   astArenaInit(&arena);
@@ -363,73 +584,25 @@ static bool loadModuleFile(MsVM* vm, const char* abs, const char* modName, int32
     binderInit(&b, &arena, abs, &diags);
     binderBind(&b, mod);
     binderDestroy(&b);
-    Chunk* chunk = (Chunk*)malloc(sizeof(Chunk));
+    chunk = (Chunk*)malloc(sizeof(Chunk));
     if (chunk == NULL) {
       snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
     } else if (!compilerCompile(mod, chunk, abs, &diags)) {
       setImportSyntaxErr(vm, abs, &diags);
       chunkFree(chunk);
       free(chunk);
+      chunk = NULL;
     } else {
-      MsObjString* nameStr = msInternBytes(vm, modName, modNameLen);  // intern → 永久代，免 root
-      if (nameStr == NULL) {
-        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
-        chunkFree(chunk);
-        free(chunk);
-      } else if (!msVmPush(vm, msValueNil())) {  // GC 纪律（评审 C1）：fileStr 为普通新串，分配窗口内
-        snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");  // 须在栈 root——
-        chunkFree(chunk);  // msObjModuleNew 内 msObjAlloc/msObjMapNew、dunder put 再哈希均可触发 GC
-        free(chunk);       // （idiom 对齐 msVmRun 入口注入 vm.c:594-608）
-      } else {
-        MsObjString* fileStr = msObjStringNew(vm, abs, (int32_t)strlen(abs));
-        MsObjModule* m = NULL;
-        if (fileStr != NULL) {
-          vm->stack[vm->stackTop - 1] = msValueObj(&fileStr->head);  // 占位槽即刻回填（root 生效）
-          m = msObjModuleNew(vm, nameStr, fileStr);
-        }
-        if (m == NULL) {
-          snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
-          vm->stackTop--;  // 弹占位/fileStr root
-          chunkFree(chunk);
-          free(chunk);
-        } else if (!msModuleRegistryAdd(vm, abs, m, src, chunk)) {  // 先登记：循环导入窗口自此开始
-          snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
-          vm->stackTop--;  // 弹 root
-          chunkFree(chunk);
-          free(chunk);
-        } else {
-          src = NULL;           // 所有权已转移注册表（失败路径不再 free）
-          vm->stackTop--;       // 弹 root：注册表 markRoots 接管（children 经 markFn 展开）
-          chunkBindNs(chunk, m->ns);  // 模块体 chunk 归属模块命名空间（函数 proto 随 MAKE_FUNCTION 传播）
-          m->loading = true;
-          // 09 §7 §8：__name__/__file__ 预置进 ns（先于体执行——守卫/自引用即取模块名）
-          MsObjString* kName = msInternBytes(vm, "__name__", 8);
-          MsObjString* kFile = msInternBytes(vm, "__file__", 8);
-          bool putOk = kName != NULL && kFile != NULL;
-          if (putOk) {
-            MsValue kv = msValueObj(&kName->head);
-            MsValue vv = msValueObj(&nameStr->head);
-            putOk = msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
-            kv = msValueObj(&kFile->head);
-            vv = msValueObj(&fileStr->head);
-            putOk = putOk && msObjMapPut(vm, m->ns, &kv, &vv) != MS_MAP_OOM;
-          }
-          if (putOk && runModuleBody(vm, chunk)) {
-            ok = true;
-            *out = m;
-          }
-          m->loading = false;
-          if (!ok && !msModuleRegistryRemove(vm, abs)) {  // 体执行失败：移除缓存（下轮 import 全新执行，
-            MS_ASSERT(false);                             // 非"静默得部分命名空间"；评审 M6）
-          }
-        }
-      }
+      mscStore(vm, abs, fp, chunk);  // 编译成功即写缓存（写失败静默；体失败不回滚——语义无害）
+      char* owned = src;
+      src = NULL;  // 所有权移交 finishModuleLoad（全责消费：转移/孤儿化/释放）
+      ok = finishModuleLoad(vm, abs, modName, modNameLen, chunk, owned, out);
     }
   } else {
     setImportSyntaxErr(vm, abs, &diags);
   }
   astArenaDestroy(&arena);
-  free(src);  // NULL 安全：成功/已注册路径已置空
+  free(src);  // NULL 安全：成功/移交路径已置空
   return ok;
 }
 

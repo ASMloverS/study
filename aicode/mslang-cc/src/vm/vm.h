@@ -98,6 +98,7 @@ struct MsVM {
   struct {
     ms_u64 instrs;  // dispatch 指令计数
     ms_u64 icHit, icMiss, icMega;  // IC 探测（Task 3+ 接线）
+    ms_u64 cacheHit, cacheMiss;    // T025：.msc 缓存命中/未命中（module.c 计数）
   } stats;
   bool statsEnabled;  // env MS_VM_STATS 非空：msVmFree 报表（编译期开关内的运行时打印门控）
 #endif

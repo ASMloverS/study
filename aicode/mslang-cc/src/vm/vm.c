@@ -132,6 +132,8 @@ void msVmInit(MsVM* vm) {
   vm->stats.icHit = 0;
   vm->stats.icMiss = 0;
   vm->stats.icMega = 0;
+  vm->stats.cacheHit = 0;
+  vm->stats.cacheMiss = 0;
   const char* statsEnv = getenv("MS_VM_STATS");
   vm->statsEnabled = statsEnv != NULL && statsEnv[0] != '\0';
 #endif
@@ -144,6 +146,8 @@ void msVmFree(MsVM* vm) {
     fprintf(stderr, "ic: hits=%llu misses=%llu mega=%llu\n",
             (unsigned long long)vm->stats.icHit, (unsigned long long)vm->stats.icMiss,
             (unsigned long long)vm->stats.icMega);
+    fprintf(stderr, "vm: cache hit=%llu miss=%llu\n", (unsigned long long)vm->stats.cacheHit,
+            (unsigned long long)vm->stats.cacheMiss);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
       static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter"};
       for (int p = 0; p < MS_SLAB_COUNT; p++) {
