@@ -57,6 +57,7 @@ void gcHeapInit(GcHeap* heap) {
     heap->slabMalloc[p] = 0;
     heap->slabRecycle[p] = 0;
   }
+  gcSlabInit(heap);  // T026：chunk 定长尺寸注册 + arena 链头清零（池类 sizeof 编译期来源）
   // ---- T026 分代布局：young 双半空间 + old/perm 记账 + 统计 ----
   size_t youngKb = 256;  // 缺省 256KB（23-gc §1 起步值）
   const char* youngEnv = getenv("MS_GC_YOUNG_KB");  // 十进制 KB；非法/0/溢出一律回落缺省
@@ -114,15 +115,15 @@ void gcHeapFree(GcHeap* heap) {
     obj = next;
   }
   free(heap->gray);
-  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // T022：池内空闲块一并释放（块仅居池/堆链之一，无双重释放）
-    void* blk = heap->slabFree[p];
-    while (blk != NULL) {
-      void* next;
-      memcpy(&next, blk, sizeof(next));
-      free(blk);
-      blk = next;
-    }
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // T026：arena 整体释放（chunk 不可独立 free；free-list 头随之失效清空）
     heap->slabFree[p] = NULL;
+    for (GcSlabArena* a = heap->slabArena[p]; a != NULL;) {
+      GcSlabArena* next = a->next;
+      free(a->inUse);
+      free(a);
+      a = next;
+    }
+    heap->slabArena[p] = heap->slabArenaTail[p] = NULL;
   }
   heap->objects = NULL;
   heap->bytes = 0;
@@ -218,10 +219,11 @@ void gcCollectAll(MsVM* vm) {
     if (freeFn != NULL) {
       freeFn(obj);  // 白对象释放前先释放对象内独立数据（如 list items）
     }
-    if (!msSlabRecycle(heap, obj)) {  // T022：池类入池（22 §9；池类均无 freeFn）
+    if (!msSlabRecycle(heap, obj)) {  // 链表对象兜底判定（arena chunk 不入链表，此分支恒非池类 → 真 free）
       free(obj);
     }
   }
+  msSlabSweep(heap);  // T026：arena 死 chunk 回收（slab 对象不挂链表，in-use 位图为枚举面）
   heap->collecting = false;
 }
 

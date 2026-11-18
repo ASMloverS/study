@@ -5,6 +5,8 @@
 
 #include "gc/gc.h"
 #include "gc/gc_old.h"
+#include "obj/obj_func.h"
+#include "obj/slab.h"
 #include "test_harness.h"
 
 static void setEnv(const char* k, const char* v) {
@@ -81,6 +83,12 @@ TEST(oldBlockBump) {  // block 内 bump 递增、链式扩块、perm 分离、�
   EXPECT_EQ(ctx, 112, (long long)oldObj->size);
   EXPECT_EQ(ctx, 1, (long long)h->oldCount);
   EXPECT_EQ(ctx, 1, (long long)h->oldBlocks->objCount);
+  // 超 128KB 单块容量：oversize 分支独立成块接尾（bump==limit 单对象占满）
+  GcBlock* prevTail = h->oldTail;
+  MsObj* huge = gcOldAlloc(&vm, 200 * 1024);
+  EXPECT(ctx, gcObjInBlocks(h->oldBlocks, huge));
+  EXPECT(ctx, h->oldTail != prevTail && h->oldTail->large);  // 专属大块
+  EXPECT_EQ(ctx, 200 * 1024, (long long)huge->size);
   msVmFree(&vm);
 }
 
@@ -91,9 +99,24 @@ TEST(largeBlockAlloc) {  // 大对象独立块：单对象成块、挂 old 链�
   EXPECT(ctx, big != NULL);
   EXPECT(ctx, gcObjInBlocks(vm.heap->oldBlocks, big));
   EXPECT(ctx, vm.heap->oldTail != NULL && vm.heap->oldTail->large);
-  EXPECT(ctx, big->size >= 40 * 1024);
+  EXPECT_EQ(ctx, 40 * 1024, (long long)big->size);  // 40KB 已 16 对齐，无损
   EXPECT_EQ(ctx, 1, (long long)vm.heap->oldCount);
+  EXPECT_EQ(ctx, 1, (long long)vm.heap->oldTail->objCount);              // 单对象占块
+  EXPECT(ctx, vm.heap->oldTail->bump == vm.heap->oldTail->limit);        // 枚举协议一步出块
   EXPECT(ctx, !((ms_u8*)big >= vm.heap->youngFrom && (ms_u8*)big < vm.heap->youngLimit));
+  msVmFree(&vm);
+}
+
+TEST(slabArena) {  // 池分配来自 arena（old 性质：不在 young 活跃区）、free-list 同址复用
+  MsVM vm;
+  msVmInit(&vm);
+  MsObj* u = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, u != NULL);
+  EXPECT(ctx, !gcIsYoung(vm.heap, u));  // slab = old 性质，天然不复制（任务书 T026 §2）
+  EXPECT(ctx, gcHeapObjCount(&vm) >= 1);
+  EXPECT(ctx, msSlabRecycle(vm.heap, u));  // 入池
+  MsObj* u2 = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, u2 == u);  // free-list 命中同址复用
   msVmFree(&vm);
 }
 
@@ -105,6 +128,7 @@ int main(int argc, char** argv) {
       envParams,
       oldBlockBump,
       largeBlockAlloc,
+      slabArena,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

@@ -1,14 +1,20 @@
-// slab 对象池（T022，22 §9）：Upvalue/BoundMethod/Iterator 高频短命对象 per-VM free-list
-// 池对象经 msSlabAlloc 挂全堆链表（GC 兼容）；sweep 白对象入池代替 free（msSlabRecycle）
+// slab 对象池（T022 → T026 arena 化）：Upvalue/BoundMethod/Iterator 定长 chunk 居 64KB arena
+// （old 性质，不复制）；free-list 同址复用 + 尾 arena bump；死 chunk 经 sweep 入池（msSlabSweep）
 #ifndef INCLUDE_MS_OBJ_SLAB_H_
 #define INCLUDE_MS_OBJ_SLAB_H_
 
 #include "gc/gc.h"
 #include "obj/obj.h"
 
-// 池化分配：池类命中弹出复用（重挂堆链 + 记账），否则通用 msObjAlloc（回收后入池）
+// 池化分配：free-list 命中同址复用（置 in-use 位），否则尾 arena bump（满 64KB 链新 arena）；
+// 非池类/异尺寸回落通用 msObjAlloc。arena 为 old 性质：不挂 heap->objects，永不复制
 MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size);
-// sweep 白对象入池：池类返回 true（调用方免 free），其余 false
+// 死对象入池：清 in-use 位 + 对称记账递减 + 压 free-list；slabOff 时返回 false 不入池
+// （chunk 滞留 arena 待 heapFree 整体释放，调用方不得对 arena 内块 free）
 bool msSlabRecycle(GcHeap* heap, MsObj* obj);
+// chunk 定长尺寸注册 + arena 链头清零（gcHeapInit 调用；尺寸取池类 sizeof 编译期来源）
+void gcSlabInit(GcHeap* heap);
+// gcCollectAll 的 arena sweep 面：in-use 未标记且非永久的 chunk 回收入池（与链表 sweep 同语义）
+void msSlabSweep(GcHeap* heap);
 
 #endif  // INCLUDE_MS_OBJ_SLAB_H_

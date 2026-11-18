@@ -9,8 +9,8 @@
 #include "obj/obj.h"
 #include "vm/vm.h"
 
-// T022 slab 池（22 §9）：固定尺寸池类 free-list；空闲块首字复用作 next
-// 池对象存活期入全堆链表（分配/回收双向记账）；仅 sweep 白对象入池
+// T022 slab 池（22 §9 → T026 arena 化）：固定尺寸池类 free-list；空闲块首字复用作 next
+// 池对象居 arena 定长 chunk（old 性质，不挂全堆链表）；死 chunk 仅经 sweep 入池
 typedef enum {
   MS_SLAB_UPVALUE,    // sizeof(MsObjUpvalue)
   MS_SLAB_BOUND,      // sizeof(MsObjBoundMethod)
@@ -19,6 +19,19 @@ typedef enum {
   MS_SLAB_LIST_ITER,  // sizeof(MsObjListIter)
   MS_SLAB_COUNT,
 } MsSlabPool;
+
+#define MS_SLAB_ARENA (64u * 1024u)  // arena 目标容量（T026，23-gc §1）；chunk 数 = 容量 / 定长尺寸
+
+// slab arena（T026，22 §9 + 23-gc §1）：池类定长 chunk 数组；in-use 位图供 minor 脏卡扫描
+// 排除死 chunk 与 full 回收判定；arena 整体视为 old 性质（不复制）
+typedef struct GcSlabArena {
+  struct GcSlabArena* next;
+  ms_u8* inUse;        // 每 chunk 1 位（chunkCount 位）
+  int32_t chunkCount;  // arena 容量（定长 chunk）
+  int32_t usedCount;   // 在用 chunk 数（bump + 未回收）
+  int32_t bumpIdx;     // bump 游标：以下为已发 chunk；回收洞仅经 free-list 复用，不再 bump
+  // 数据区紧随：chunks[chunkCount]，每块 slabChunk[pool] 字节
+} GcSlabArena;
 
 struct GcBlock;  // old/perm bump block（T026 定义于 gc/gc_old.h；堆内仅需不完整类型）
 typedef enum { GC_MARK, GC_FORWARD } GcMode;  // 追踪模式（T026）：标记清除 / 复制转发
@@ -36,7 +49,7 @@ typedef struct GcHeap {
   ms_u64 slabHit[MS_SLAB_COUNT];      // 池弹出复用
   ms_u64 slabMalloc[MS_SLAB_COUNT];   // 池空新块
   ms_u64 slabRecycle[MS_SLAB_COUNT];  // sweep 入池
-  bool slabOff;  // T022 调试开关：env MS_SLAB_OFF 非空置位——sweep 不入池（真 free 语义，ASan 跑批用）
+  bool slabOff;  // 调试开关：env MS_SLAB_OFF 非空置位——不入池（chunk 滞留 arena 待 heapFree 兜底）
 
   // ---- T026 分代布局 ----
   // young 双半空间（23-gc §1：per-worker 起步 256KB；当前 per-VM）
@@ -49,7 +62,10 @@ typedef struct GcHeap {
   struct GcBlock *permBlocks, *permTail;  // 永久 block 链（Shape/Class/Module/intern 串）
   size_t oldBytes, permBytes;
   int32_t oldCount, permCount;
-  size_t slabBytes;            // slab arena 已占字节（oldActive 组成）
+  GcSlabArena* slabArena[MS_SLAB_COUNT];      // arena 链头（pool 维度；池 chunk 所居，old 性质）
+  GcSlabArena* slabArenaTail[MS_SLAB_COUNT];  // arena 尾（bump 追加侧）
+  size_t slabChunk[MS_SLAB_COUNT];            // 定长 chunk 尺寸（= 池类 sizeof；gcSlabInit 填充）
+  size_t slabBytes;                          // slab arena 在用字节（oldActive 组成；回收对称递减）
   GcMode mode;                 // 追踪模式（gcMarkSlot 分派；MARK=标记清除）
   bool fullEvac;               // FORWARD 模式下是否疏散 old（full GC）
   MsObj*** pins;               // pin 修正表（native/测试跨 GC 持引用重定向）
@@ -60,6 +76,11 @@ typedef struct GcHeap {
   size_t heapGoal;             // full 触发目标（上轮存活 × goalRatio）
   double goalRatio;            // MS_GC_GOAL（缺省 2.0）
 } GcHeap;
+
+// young 活跃半空间判定（T026，22 §2）：slab/old/large/perm 对象恒 false——天然免复制
+static inline bool gcIsYoung(const GcHeap* heap, const MsObj* obj) {
+  return (const ms_u8*)obj >= heap->youngFrom && (const ms_u8*)obj < heap->youngLimit;
+}
 
 typedef void (*MarkChildrenFn)(MsVM* vm, MsObj* obj);
 // markChildren 注册扩展点：每个容器任务为自身类型补标记并同步 GC 单测（任务书 T012 §6）

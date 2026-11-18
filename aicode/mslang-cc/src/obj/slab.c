@@ -1,8 +1,11 @@
-// slab 池实现（T022，22 §9）：{type, size} → 池类静态注册表（尺寸编译期常量）
+// slab 池实现（T022，22 §9 → T026 arena 化）：{type, size} → 池类静态注册表（尺寸编译期常量）
+// 池对象居 64KB arena 定长 chunk（old 性质，不复制、不挂 heap->objects）；
+// 回收洞经 free-list 同址复用，不经 bump；arena 整体由 gcHeapFree 释放
 #include "obj/slab.h"
 
 #include <string.h>
 
+#include "common/common.h"
 #include "obj/obj_func.h"
 #include "obj/obj_iter.h"
 #include "obj/obj_list.h"
@@ -32,45 +35,158 @@ static bool slabPoolOf(MsObjType type, size_t size, MsSlabPool* out) {
   return false;  // 非池类/异尺寸（FAM 变长等）：通用路径
 }
 
+// ---- arena 基础设施（T026，23-gc §1）----
+
+static ms_u8* arenaData(GcSlabArena* a) { return (ms_u8*)(a + 1); }
+
+static void chunkInUseSet(GcSlabArena* a, int32_t idx, bool on) {
+  if (on) {
+    a->inUse[idx >> 3] |= (ms_u8)(1u << (idx & 7));
+  } else {
+    a->inUse[idx >> 3] &= (ms_u8)~(1u << (idx & 7));
+  }
+}
+
+static bool chunkInUse(const GcSlabArena* a, int32_t idx) {
+  return (a->inUse[idx >> 3] & (ms_u8)(1u << (idx & 7))) != 0;
+}
+
+// 新 arena 链尾：64KB 目标容量按定长 chunk 取整（超大池类单 chunk 独占）；整体 calloc 零基
+static GcSlabArena* arenaNew(GcHeap* heap, MsSlabPool pool) {
+  size_t chunkSize = heap->slabChunk[pool];
+  MS_ASSERT(chunkSize >= sizeof(MsObj));
+  int32_t chunkCount = (int32_t)(MS_SLAB_ARENA / chunkSize);
+  if (chunkCount < 1) {
+    chunkCount = 1;
+  }
+  GcSlabArena* a = calloc(1, sizeof(GcSlabArena) + chunkSize * (size_t)chunkCount);
+  MS_ASSERT(a != NULL);
+  a->inUse = calloc(1, (size_t)((chunkCount + 7) / 8));
+  MS_ASSERT(a->inUse != NULL);
+  a->chunkCount = chunkCount;
+  if (heap->slabArenaTail[pool] == NULL) {
+    heap->slabArena[pool] = a;
+  } else {
+    heap->slabArenaTail[pool]->next = a;
+  }
+  heap->slabArenaTail[pool] = a;
+  return a;
+}
+
+// 反查 chunk 所属 arena 与下标（free-list 弹出/回收置位用；池内 arena 少，线性足够）
+static GcSlabArena* arenaOf(GcHeap* heap, MsSlabPool pool, const MsObj* obj, int32_t* idx) {
+  size_t chunkSize = heap->slabChunk[pool];
+  for (GcSlabArena* a = heap->slabArena[pool]; a != NULL; a = a->next) {
+    ms_u8* data = arenaData(a);
+    if ((const ms_u8*)obj >= data && (const ms_u8*)obj < data + chunkSize * (size_t)a->chunkCount) {
+      *idx = (int32_t)(((const ms_u8*)obj - data) / chunkSize);
+      return a;
+    }
+  }
+  return NULL;
+}
+
+// 死 chunk 收口：清 in-use 位 + 对称记账递减；入池时首字复用作 free-list 链节点（调用方已判死）
+static void chunkRetire(GcHeap* heap, MsSlabPool pool, GcSlabArena* a, int32_t idx, MsObj* obj) {
+  chunkInUseSet(a, idx, false);
+  a->usedCount--;
+  size_t chunkSize = heap->slabChunk[pool];
+  heap->bytes -= chunkSize;  // 与分配对称（阈值 guard / gcHeapBytes 口径；Task 6 改四计数汇总）
+  heap->count--;
+  heap->slabBytes -= chunkSize;
+  if (!heap->slabOff) {
+    void* head = heap->slabFree[pool];
+    memcpy(obj, &head, sizeof(head));  // 头部复用作链节点（对象已死，字段可覆写）
+    heap->slabFree[pool] = obj;
+    heap->slabRecycle[pool]++;
+  }  // slabOff：不入池——chunk 滞留 arena 待 heapFree 整体释放（ASan 由 heapFree 兜底）
+}
+
+void gcSlabInit(GcHeap* heap) {
+  for (size_t i = 0; i < sizeof(kSlabRegistry) / sizeof(kSlabRegistry[0]); i++) {
+    heap->slabChunk[kSlabRegistry[i].pool] = kSlabRegistry[i].size;
+  }
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {
+    heap->slabArena[p] = NULL;
+    heap->slabArenaTail[p] = NULL;
+  }
+}
+
 MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   MsSlabPool pool;
   if (!slabPoolOf(type, size, &pool)) {
-    return msObjAlloc(vm, type, size);
+    return msObjAlloc(vm, type, size);  // 非池类/异尺寸：通用路径
   }
   GcHeap* heap = vm->heap;
   msVmAllocGuard(vm);
-  void* head = heap->slabFree[pool];
-  if (head == NULL) {
-    heap->slabMalloc[pool]++;
-    return msObjAlloc(vm, type, size);  // 池空：新块（sweep 后入池复用）
+  size_t chunkSize = heap->slabChunk[pool];
+  MsObj* obj = heap->slabFree[pool];
+  if (obj != NULL) {  // free-list 命中：同址复用（回收洞只经池，不回 bump）
+    memcpy(&heap->slabFree[pool], obj, sizeof(heap->slabFree[pool]));  // 块首字 = next（memcpy 免别名 UB）
+    int32_t idx;
+    GcSlabArena* a = arenaOf(heap, pool, obj, &idx);
+    MS_ASSERT(a != NULL);
+    chunkInUseSet(a, idx, true);
+    a->usedCount++;
+    heap->slabHit[pool]++;
+  } else {  // 池空：尾 arena bump 新 chunk（满 → 新 arena 链尾）
+    GcSlabArena* a = heap->slabArenaTail[pool];
+    if (a == NULL || a->bumpIdx >= a->chunkCount) {
+      a = arenaNew(heap, pool);
+    }
+    int32_t idx = a->bumpIdx++;
+    obj = (MsObj*)(arenaData(a) + (size_t)idx * chunkSize);
+    chunkInUseSet(a, idx, true);
+    a->usedCount++;
+    heap->slabMalloc[pool]++;  // 新 chunk（沿用"池空新块"逐对象计数口径）
   }
-  void* next;
-  memcpy(&next, head, sizeof(next));  // 块首字 = next（memcpy 免别名 UB）
-  heap->slabFree[pool] = next;
-  MsObj* obj = (MsObj*)head;
   obj->type = (ms_u8)type;
   obj->flags = 0;
-  obj->size = size;
-  obj->next = heap->objects;  // 重挂全堆链表（22 §9：GC 兼容）
-  heap->objects = obj;
-  heap->bytes += size;
+  obj->size = chunkSize;  // 定长（枚举按 slabChunk 步进，size 仅供记账对称）
+  // T026：arena 为 old 性质，不挂 heap->objects（不再经链表 sweep 枚举，死 chunk 归 msSlabSweep）；
+  // bytes/count 镜像累加保持阈值 guard 与 gcHeapBytes/ObjCount 口径至 Task 6 四计数汇总改造
+  heap->bytes += chunkSize;
   heap->count++;
-  heap->slabHit[pool]++;
+  heap->slabBytes += chunkSize;
   return obj;
 }
 
 // T027 预埋：weakref 清理须在本函数覆写对象头之前完成（sweep 内顺序依赖）
 bool msSlabRecycle(GcHeap* heap, MsObj* obj) {
   if (heap->slabOff) {
-    return false;  // 调试开关：不入池，走真 free（ASan 可见）
+    return false;  // 调试开关：不入池——chunk 滞留 arena 待 heapFree（T026 语义调整注记）
   }
   MsSlabPool pool;
   if (!slabPoolOf((MsObjType)obj->type, obj->size, &pool)) {
     return false;
   }
-  void* head = heap->slabFree[pool];
-  memcpy(obj, &head, sizeof(head));  // 头部复用作链节点（对象已死，字段可覆写）
-  heap->slabFree[pool] = obj;
-  heap->slabRecycle[pool]++;
+  int32_t idx;
+  GcSlabArena* a = arenaOf(heap, pool, obj, &idx);
+  if (a == NULL || !chunkInUse(a, idx)) {
+    return false;  // 非 arena chunk（异路径 malloc 对象）：调用方真 free 兜底
+  }
+  chunkRetire(heap, pool, a, idx, obj);
   return true;
+}
+
+// gcCollectAll 的 arena sweep 面（与 heap->objects sweep 同语义）：in-use 未标记且非永久 → 入池；
+// slabOff：清 in-use 收口记账但不入池（防下轮重复判死）。池类均无 freeFn
+void msSlabSweep(GcHeap* heap) {
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {
+    size_t chunkSize = heap->slabChunk[p];
+    for (GcSlabArena* a = heap->slabArena[p]; a != NULL; a = a->next) {
+      ms_u8* data = arenaData(a);
+      for (int32_t i = 0; i < a->chunkCount; i++) {
+        if (!chunkInUse(a, i)) {
+          continue;  // free-list 回收洞 / 未发 chunk：无有效对象头可判
+        }
+        MsObj* obj = (MsObj*)(data + (size_t)i * chunkSize);
+        if (obj->flags & (MS_OBJ_MARK | MS_OBJ_PERMANENT)) {
+          obj->flags &= (ms_u8)~MS_OBJ_MARK;
+        } else {
+          chunkRetire(heap, (MsSlabPool)p, a, i, obj);
+        }
+      }
+    }
+  }
 }
