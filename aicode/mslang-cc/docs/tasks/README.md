@@ -42,8 +42,8 @@
 | T021 | dunder 全协议 | [T021](T021-dunder-protocol.md) | P5 | T020 | L | ✅ |
 | T022 | Shape 与内联缓存 | [T022](T022-shape-inline-cache.md) | P5 | T021 | M | ✅ |
 | T023 | 异常系统与 defer | [T023](T023-exceptions-defer.md) | P6 | T020 | L | ✅ |
-| T024 | 模块系统 | [T024](T024-modules.md) | P6 | T018 | L | ⬜ |
-| T025 | .msc 字节码缓存 | [T025](T025-msc-cache.md) | P6 | T024 | M | ⬜ |
+| T024 | 模块系统 | [T024](T024-modules.md) | P6 | T018 | L | ✅ |
+| T025 | .msc 字节码缓存 | [T025](T025-msc-cache.md) | P6 | T024 | M | ✅ |
 | T026 | 分代 young GC | [T026](T026-generational-young.md) | P7 | T023 | L | ⬜ |
 | T027 | 并发标记 major + WeakRef | [T027](T027-concurrent-mark.md) | P7 | T026 | L | ⬜ |
 | T028 | 调度器骨架 | [T028](T028-scheduler-core.md) | P8 | T027 | L | ⬜ |
