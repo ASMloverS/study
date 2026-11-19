@@ -111,6 +111,7 @@ void msIcMarkRoots(struct MsVM* vm) {
           continue;
         }
         // GLOBAL 条目 gslot 指 globals 槽数组（非对象引用）：槽内值经 globals root 覆盖，此处不追踪
+        // 前置条件（T026 Task 6）：globals map 移动/代际路由时须 bump gver 或失效 GLOBAL IC，防 gslot 悬垂写 from-space
         gcMarkObjField(vm, &e->key);  // Shape/Class（GLOBAL: intern 名）
         if (e->kind == MS_IC_METHOD || e->kind == MS_IC_VALUE) {
           gcMarkSlot(vm, &e->val);

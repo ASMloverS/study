@@ -62,24 +62,24 @@ MsObjInstance* msObjInstanceNew(MsVM* vm, MsObjClass* klass) {
 void msObjClassMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjClass* c = (MsObjClass*)obj;
   // 构造窗口内各字段可为 NULL：逐指针判空（D6 纪律）——NULL 守卫内建于 gcMarkObjField
-  gcMarkObjField(vm, (MsObj**)&c->name);
-  gcMarkObjField(vm, (MsObj**)&c->bases);
-  gcMarkObjField(vm, (MsObj**)&c->mro);
-  gcMarkObjField(vm, (MsObj**)&c->methods);
-  gcMarkObjField(vm, (MsObj**)&c->statics);
-  gcMarkObjField(vm, (MsObj**)&c->fieldNames);
-  gcMarkObjField(vm, (MsObj**)&c->fieldDefaults);
-  gcMarkObjField(vm, (MsObj**)&c->seed);  // T022：转移树种子（全部子 Shape 经 transitions 链可达）
+  gcMarkObjField(vm, &c->name);
+  gcMarkObjField(vm, &c->bases);
+  gcMarkObjField(vm, &c->mro);
+  gcMarkObjField(vm, &c->methods);
+  gcMarkObjField(vm, &c->statics);
+  gcMarkObjField(vm, &c->fieldNames);
+  gcMarkObjField(vm, &c->fieldDefaults);
+  gcMarkObjField(vm, &c->seed);  // T022：转移树种子（全部子 Shape 经 transitions 链可达）
 }
 
 void msObjInstanceMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjInstance* i = (MsObjInstance*)obj;
-  gcMarkObjField(vm, (MsObj**)&i->klass);
-  gcMarkObjField(vm, (MsObj**)&i->shape);  // 构造窗口内可为 NULL
+  gcMarkObjField(vm, &i->klass);
+  gcMarkObjField(vm, &i->shape);  // 构造窗口内可为 NULL
   for (int32_t s = 0; s < MS_SHAPE_INLINE; s++) {  // 内联槽全标（未用槽恒 nil）
     gcMarkSlot(vm, &i->inline_[s]);
   }
-  gcMarkObjField(vm, (MsObj**)&i->overflow);
+  gcMarkObjField(vm, &i->overflow);
 }
 
 bool msClassMroContains(const MsObjClass* x, const MsObjClass* target) {

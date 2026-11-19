@@ -50,21 +50,23 @@ void msObjFunctionMarkChildren(MsVM* vm, MsObj* obj) {
   for (int32_t i = 0; i < fn->defaultCount; i++) {
     gcMarkSlot(vm, &fn->defaults[i]);
   }
-  gcMarkObjField(vm, (MsObj**)&fn->owner);  // T020：定义类（DEFINE_METHOD 回填；普通函数保持 NULL）
+  gcMarkObjField(vm, &fn->owner);  // T020：定义类（DEFINE_METHOD 回填；普通函数保持 NULL）
 }
 
 void msObjClosureMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjClosure* c = (MsObjClosure*)obj;
-  gcMarkObjField(vm, (MsObj**)&c->fn);
+  gcMarkObjField(vm, &c->fn);
   for (int32_t i = 0; i < c->fn->chunk->nUpvalues; i++) {
-    gcMarkObjField(vm, (MsObj**)&c->upvalues[i]);  // CLOSURE 填充前可为 NULL（构造窗口；守卫内建）
+    gcMarkObjField(vm, &c->upvalues[i]);  // CLOSURE 填充前可为 NULL（构造窗口；守卫内建）
   }
 }
 
 void msObjUpvalueMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjUpvalue* u = (MsObjUpvalue*)obj;
   if (u->location != NULL) {  // 开放：所指栈槽值；闭合：&closed（同一表达式覆盖）
-    gcMarkSlot(vm, u->location);  // location 即存储槽（栈槽或 closed）——FORWARD 模式下原地修正
+    // location 即存储槽（栈槽或 closed）：开放/闭合两态在 upvalue 不复制（slab=old）前提下原地修正成立；
+    // SLAB_OFF 调试路径下 upvalue 若入 young 被复制，gcCopyOf 须自指重定向 location（Task 6 注记点，与 runeIndex 同型）
+    gcMarkSlot(vm, u->location);
   }
 }
 

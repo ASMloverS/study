@@ -15,11 +15,12 @@
 // gc.c markRoots 尾接入：惰性构建中途亦安全（逐槽判空）；curExc 为 nil 时 gcMarkSlot 自行跳过
 void msErrorsMarkRoots(MsVM* vm) {
   for (int i = 0; i < MS_EXC__COUNT; i++) {
-    gcMarkObjField(vm, (MsObj**)&vm->excClasses[i]);
+    gcMarkObjField(vm, &vm->excClasses[i]);
   }
   gcMarkSlot(vm, &vm->curExc);
   for (int32_t i = 0; i < vm->frameCount; i++) {  // 各帧 defer 调度表（NULL = 无）
-    gcMarkObjField(vm, (MsObj**)&vm->frames[i].defers);
+    gcMarkObjField(vm, &vm->frames[i].closure);  // T026 槽修正——栈 root 之外的同族裸指针字段
+    gcMarkObjField(vm, &vm->frames[i].defers);
   }
 }
 

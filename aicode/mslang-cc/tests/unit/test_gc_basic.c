@@ -32,7 +32,7 @@ static void testMarkNode(MsVM* vm, MsObj* obj) {
   // 注册纪律：g_markFns 为进程级表，msVmInit 已注册生产 string 迭代器 mark（MS_OBJ_ITERATOR）——
   // 分配该类型的用例须在 msVmInit 之后自行覆盖注册（TestNode 布局与 MsObjStrIter 不同，误用生产 mark 即类型混淆）；
   // 负载分配时必须初始化全部 MsValue 字段（allocNode 置 nil）
-  gcMarkValue(vm, ((TestNode*)obj)->child);
+  gcMarkSlot(vm, &((TestNode*)obj)->child);
 }
 
 TEST(allocAndStats) {

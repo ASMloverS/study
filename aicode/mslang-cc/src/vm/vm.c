@@ -44,11 +44,11 @@ static void boundMark(MsVM* vm, MsObj* obj) {
 static void iterMark(MsVM* vm, MsObj* obj) {
   ms_u8 kind = ((MsObjIterShell*)obj)->kind;
   if (kind == MS_ITER_LIST) {
-    gcMarkObjField(vm, (MsObj**)&((MsObjListIter*)obj)->list);
+    gcMarkObjField(vm, &((MsObjListIter*)obj)->list);
     return;
   }
   if (kind == MS_ITER_STR) {
-    gcMarkObjField(vm, (MsObj**)&((MsObjStrIter*)obj)->str);
+    gcMarkObjField(vm, &((MsObjStrIter*)obj)->str);
     return;
   }
   msObjIterMarkChildren(vm, obj);

@@ -75,9 +75,9 @@ MsObjModule* msObjModuleNew(MsVM* vm, MsObjString* name, MsObjString* file) {
 
 void msObjModuleMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjModule* m = (MsObjModule*)obj;
-  gcMarkObjField(vm, (MsObj**)&m->name);
-  gcMarkObjField(vm, (MsObj**)&m->file);
-  gcMarkObjField(vm, (MsObj**)&m->ns);
+  gcMarkObjField(vm, &m->name);
+  gcMarkObjField(vm, &m->file);
+  gcMarkObjField(vm, &m->ns);
 }
 
 // ---- 注册表：解析路径 → 模块（首次执行缓存，09 §1；循环导入经 loading 态透出未完成命名空间） ----
@@ -122,7 +122,7 @@ void msModuleRegistryMarkRoots(MsVM* vm) {
     return;
   }
   for (int32_t i = 0; i < r->count; i++) {
-    gcMarkObjField(vm, (MsObj**)&r->items[i].mod);  // 模块对象 root（slot-idiom；加载中条目可为 NULL）
+    gcMarkObjField(vm, &r->items[i].mod);  // 模块对象 root（slot-idiom；加载中条目可为 NULL）
   }
 }
 

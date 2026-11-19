@@ -182,14 +182,17 @@ void gcMarkValue(MsVM* vm, MsValue v) {
   gcMarkSlot(vm, &v);
 }
 
-// 裸对象指针字段追踪（slot-idiom）：包装为 MsValue 槽追踪后回写
-void gcMarkObjField(MsVM* vm, MsObj** field) {
-  if (*field == NULL) {
+// 裸对象指针字段追踪（slot-idiom）：包装为 MsValue 槽追踪后回写（memcpy 读写免别名 UB）
+void gcMarkObjField(MsVM* vm, void* field) {
+  MsObj* cur;
+  memcpy(&cur, field, sizeof(cur));
+  if (cur == NULL) {
     return;
   }
-  MsValue v = msValueObj(*field);
+  MsValue v = msValueObj(cur);
   gcMarkSlot(vm, &v);
-  *field = v.as.obj;  // FORWARD 模式下已被改写为转发地址；MARK 模式下原值写回
+  MsObj* out = v.as.obj;  // MARK 模式恒等回写；FORWARD 模式已重定向
+  memcpy(field, &out, sizeof(out));
 }
 
 // Cheney 槽修正（T026 Task 6 实装占位）：mode 恒 GC_MARK 时不可达，此处仅保链接
@@ -209,10 +212,10 @@ static void markRoots(MsVM* vm) {
     gcMarkSlot(vm, &vm->stack[i]);
   }
   // 全局表 map 对象（T015 承载；children 由 markFn 展开键值；msVmRun 前未落堆）
-  gcMarkObjField(vm, (MsObj**)&vm->globals);
+  gcMarkObjField(vm, &vm->globals);
   // T018：开放链 root——link 恒指存储槽（链首字段/前驱 next）：FORWARD 模式经其逐节点重定向（栈槽地址降序不变）
   for (MsObjUpvalue** link = &vm->openUpvalues; *link != NULL;) {
-    gcMarkObjField(vm, (MsObj**)link);
+    gcMarkObjField(vm, link);
     link = &(*link)->next;
   }
   msIcMarkRoots(vm);  // T022：IC 缓存值（Shape/Class/方法值）；ms_gc→ms_vm 符号依赖系有意——

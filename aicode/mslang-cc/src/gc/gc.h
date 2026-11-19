@@ -89,18 +89,19 @@ void gcSetMarkFn(MsObjType type, MarkChildrenFn fn);
 typedef void (*FreeDataFn)(MsObj* obj);
 // freeFn 注册扩展点：对象被 sweep/heapFree 释放前回调（释放对象内独立分配的数据，如 list items）
 void gcSetFreeFn(MsObjType type, FreeDataFn fn);
+// 模式分派追踪入口（T026）：MARK=标记清除（置 MARK 入灰队）；FORWARD=槽修正（gcForwardSlot，Task 6 实装）
 // 标记入口：root 扫描与已注册 markFn 共用（仅追踪 MS_VAL_OBJ）；仅限收集周期内调用（收集期外置 MARK 不入队会漏扫 children）
 // mutator 纪律：C 局部/held MsValue 不是 root——分配新对象前须先把既有引用落栈/全局，防分配-填充窗口期被回收
-// 值语义兼容壳（转发 gcMarkSlot）：无槽地址，FORWARD 模式不可用——仅 C 局部值只读标记用途
-void gcMarkValue(MsVM* vm, MsValue v);
-// 模式分派追踪入口（T026）：MARK=标记清除（置 MARK 入灰队）；FORWARD=槽修正（gcForwardSlot，Task 6 实装）
-// slot 为引用居所（栈槽/字段槽/表槽）——FORWARD 模式下原地改写为转发地址；仅收集周期内调用
+// slot 为引用居所（栈槽/字段槽/表槽）——FORWARD 模式下原地改写为转发地址
 void gcMarkSlot(MsVM* vm, MsValue* slot);
+// 值语义兼容壳（转发 gcMarkSlot）：值语义只读用途（当前 src 内零调用，保留 C 局部值/T028 场景）；FORWARD 模式不可用
+void gcMarkValue(MsVM* vm, MsValue v);
 // 裸对象指针字段追踪（slot-idiom）：包装为 MsValue 槽追踪后回写（MARK 原值写回；FORWARD 随副本重定向；NULL 直跳）
-void gcMarkObjField(MsVM* vm, MsObj** field);
+// 字段为任意类型 T*：经 memcpy 读写，免 (MsObj**) 强转别名 UB
+void gcMarkObjField(MsVM* vm, void* field);
 // Cheney 槽修正（T026 Task 6 实装；gc.c 占位定义——mode 恒 GC_MARK 时不可达）
 void gcForwardSlot(MsVM* vm, MsValue* slot);
-// 值数组区段逐槽标记（T019 协程挂起栈；T028 G 栈扫描复用；FORWARD 原地改写故去 const；仅收集周期内调用）
+// 值数组区段逐槽标记（T019 协程挂起栈历史面；当前零调用，T028 G 栈扫描预留；FORWARD 原地改写故去 const）
 void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count);
 // 整堆 STW 标记清除（root = 栈 + 全局表）；保留为 runtime.gc() 全量路径（归 T036）
 void gcCollectAll(MsVM* vm);

@@ -252,5 +252,5 @@ MsObjSet* msObjSetSymDiff(MsVM* vm, const MsObjSet* a, const MsObjSet* b) {
 // 构造窗口内 map 可为 NULL（set 已入栈、内层未建）：NULL 守卫内建于 gcMarkObjField
 void msObjSetMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjSet* st = (MsObjSet*)obj;
-  gcMarkObjField(vm, (MsObj**)&st->map);  // 内层 map 为独立堆对象，GC 自行释放
+  gcMarkObjField(vm, &st->map);  // 内层 map 为独立堆对象，GC 自行释放
 }

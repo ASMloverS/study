@@ -105,6 +105,6 @@ MsObjString* msInternObj(MsVM* vm, MsObjString* s) {
 void msInternMarkRoots(MsVM* vm) {
   MsInternTable* t = vm->intern;
   for (size_t i = 0; i < t->cap; i++) {  // 表未建（slots=NULL 且 cap=0）零循环
-    gcMarkObjField(vm, (MsObj**)&t->slots[i]);  // NULL 槽直跳（开放寻址空洞）
+    gcMarkObjField(vm, &t->slots[i]);  // NULL 槽直跳（开放寻址空洞）
   }
 }

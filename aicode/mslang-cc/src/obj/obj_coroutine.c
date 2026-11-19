@@ -28,14 +28,14 @@ MsObjCoroutine* msObjCoroutineNew(MsVM* vm, const Chunk* chunk, MsObjClosure* cl
 
 void msObjCoroutineMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjCoroutine* co = (MsObjCoroutine*)obj;
-  gcMarkObjField(vm, (MsObj**)&co->closure);
+  gcMarkObjField(vm, &co->closure);
   for (int32_t i = 0; i < co->stackTop; i++) {  // 挂起帧槽（T028 G 栈扫描复用同一面）
     gcMarkSlot(vm, &co->stack[i]);
   }
   for (int32_t i = 0; i < co->linkCount; i++) {
-    gcMarkObjField(vm, (MsObj**)&co->links[i].upv);
+    gcMarkObjField(vm, &co->links[i].upv);
   }
-  gcMarkObjField(vm, (MsObj**)&co->defers);  // 挂起期间接管的帧 defer 表（T023 Task 8；parked 纯整数免标）
+  gcMarkObjField(vm, &co->defers);  // 挂起期间接管的帧 defer 表（T023 Task 8；parked 纯整数免标）
 }
 
 void msObjCoroutineFreeData(MsObj* obj) {
