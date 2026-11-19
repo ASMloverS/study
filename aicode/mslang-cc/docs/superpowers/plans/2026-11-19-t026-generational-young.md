@@ -305,7 +305,8 @@ static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue val) {
 ```
 
 range 注册：Task 2 块分配/Task 3 arena 创建时 gcRangeAdd；heapFree/块释放时 Remove。slab arena 的 GcRange.block=NULL + 专用 arena 判别字段（card 扫描分派 block/arena 两种遍历）——实现取 `GcRange{start,end,block,arena}` 判别联合。
-挂点（全部为写入点后一行）：obj_map.c:207 与 213-214（`msWriteBarrier(vm, &m->head, *value)` 两分支）；msObjListPush/Set/Insert 写槽后（Set/Insert 签名加 `MsVM* vm` 首参，调用点 list_methods.c:99、vm.c:1685 适配）；shape.c:50/65/overflow 挂接 55（`msWriteBarrier(vm, &inst->head, *v)`）；dunder.c mapOpVm PUT 写槽后同 map；vm.c OP_CLOSE_UPVALUE `u->closed = ...` 处（host=&u->head）。
+挂点（全部为写入点后一行）：obj_map.c:207 与 213-214（`msWriteBarrier(vm, &m->head, *value)` 两分支）；msObjListPush/Set/Insert 写槽后（Set/Insert 签名加 `MsVM* vm` 首参，调用点 list_methods.c:99、vm.c:1685 适配）；shape.c:50/65 值写（`msWriteBarrier(vm, &inst->head, *v)`）+ :55 overflow 惰性挂接（裸指针存：old 实例持 young list 时 `gcCardMark(heap, &inst->head)`）；dunder.c mapOpVm PUT 写槽后同 map；vm.c OP_CLOSE_UPVALUE `u->closed = ...` 处（host=&u->head）；vm.c OP_YIELD `co->defers = cur->defers`（裸指针挂接：co 晋升后为 old 持 young list → gcCardMark）。
+- slab 对象（iter/bound/upvalue 壳）构造期存 young 引用不经值屏障——裁决（Task 4 复审发现）：Task 6 minor 扫描集含"全部 in-use slab chunk"（slab 活集小且瞬态），构造面免挂钩即正确；perm 载荷（class 7 载荷/shape 两 map/module ns）Task 6 一并 perm 路由，使 perm 裸字段只指 perm。
 注意：BUILD_*/构造期对"本代新对象"写入 → host young → 屏障零开销跳过。
 
 - [ ] **Step 5.4: 通过 + 回归 + 提交** `✨ feat(gc): card-marking write barrier stubs on container write paths`
@@ -349,12 +350,12 @@ TEST(minorP99Under1ms) { /* MS_GC_YOUNG_KB=256 基态：循环 2000 次灌死小
 1. `gcYoungAlloc`：size16 对齐 bump；`youngBytes/youngCount` 累计。
 2. `gcForwardSlot(vm, slot)`：非 OBJ 返回；`t=slot->as.obj`；young 活跃区内：FORWARDED→`slot->as.obj=t->next`；否则 `gcCopyOf(t)` 后回写。fullEvac 且 t 在 oldBlocks（非 perm/large）且未 FORWARDED → `gcCopyOf(t)`（目标=新 old 块集）；large/slab/perm → fullEvac 下置 MARK（slab chunk 存活标记/large 块 live 标记），minor 下不动。
 3. `gcCopyOf(src)`：age=AGE_OF+1；dest = (fullEvac||age>=2||!toSpaceRoom) ? 新 old 块（fullEvac=目标块集；否则 gcOldAlloc）: to-space bump；`memcpy(dest,src,src->size)`；`dest->flags=AGE(age)`（清 MARK）；`src->flags|=FORWARDED; src->next=dest`；STRING→`((MsObjString*)dest)->runeIndex=NULL`；入 scan 队列（复用 gray 数组）；promotedBytes/计数记账。
-4. `gcMinor(vm)`：collecting 守卫；mode=FORWARD（fullEvac=false）；to-space=非活跃侧；roots（markRoots 现体，FORWARD 分派）+ pin 表惰性（收集后统一）+ 脏 card 扫描（gcRangeFind 遍历 dirty：block 步进/arena in-use chunk 步进，对象 [start,start+size) 交脏卡 → markFn）；drain scan 队列；**from-space 死对象 freeFn 清外部数组**（步进活跃旧侧：!FORWARDED → g_freeFns）；pin 表修正（`*pin=(*pin)->next` if FORWARDED）；交换 from/to、bump 复位；cards 清；mode=MARK；minorCount++、耗时样本入环。
+4. `gcMinor(vm)`：collecting 守卫；mode=FORWARD（fullEvac=false）；to-space=非活跃侧；roots（markRoots 现体，FORWARD 分派）+ pin 表惰性（收集后统一）+ 扫描集 = **脏 card（old/perm 块：gcRangeFind 遍历 dirty，对象 [start,start+size) 交脏卡 → markFn）+ 全部 in-use slab chunk（arena 逐 chunk markFn——Task 4 复审裁决：slab 构造期 young 存储免挂钩面）**；drain scan 队列；**from-space 死对象 freeFn 清外部数组**（步进活跃旧侧：!FORWARDED → g_freeFns）；pin 表修正（`*pin=(*pin)->next` if FORWARDED）；交换 from/to、bump 复位；cards 清；mode=MARK；minorCount++、耗时样本入环。
 5. `gcCollectAll(vm)`（full 疏散）：mode=FORWARD、fullEvac=true、新 old 目标块集；roots 出发全闭包（young 活跃 + old 非永久全复制；large 按 live 标记保留块/死块释放；slab chunk 置 MARK）；drain；旧 oldBlocks 释放（步进：FORWARDED（已疏散）跳 freeFn、未疏散死对象调 freeFn → gcBlocksFree）；young 双侧死对象 freeFn 同 minor；arena 死 chunk（in-use && !MARK）→ msSlabRecycle；cards 清；heapGoal=liveBytes×goalRatio；majorCount++。
 6. `msObjAlloc` 路由（spec §1 优先级）：slab 类断言不走此（msSlabAlloc 拦截）；size16>MS_LARGE_OBJ→gcLargeAlloc（guard 内含 full/OOM 检查）；young 无余量→gcMinor→重试→仍无→gcOldAlloc 溢出；头部 flags=0。
 7. `msVmAllocGuard(vm)`：total=youndBytes+oldBytes+permBytes+slabBytes ≥ HEAP_MAX → gcCollectAll → 仍超 → `snprintf(errMsg,"RuntimeError: out of memory (MS_GC_HEAP_MAX=%zu)")`, hasError=true（分配函数返回 NULL）；oldActive=oldBytes+slabBytes ≥ heapGoal → gcCollectAll。
 8. heap->objects 链表退役：gcHeapFree 重写 = young 双侧步进调 freeFn + free 空间、gcBlocksFree(old/perm 全调 freeFn)、arena 整块 free + free-list 头清、gray/pins/ranges 释放；`objects` 字段删除，`bytes/count` 改为派生总量（gcHeapBytes/ObjCount 汇总四计数）。
-9. perm 路由切换：obj_class.c msObjClassNew / shape.c shapeNew / module.c msObjModuleNew → `msObjAllocPerm`（gcPermAlloc 壳，置 PERMANENT）；intern.c msInternBytes 新串 → perm 路由（msInternObj 既有 young 串原样保留，root 覆盖）。
+9. perm 路由切换：obj_class.c msObjClassNew / shape.c shapeNew / module.c msObjModuleNew → `msObjAllocPerm`（gcPermAlloc 壳，置 PERMANENT）；**perm 载荷同路由**（使 perm 裸字段只指 perm：NEW_CLASS 的 bases/mro/fieldNames list 与 methods/statics/fieldDefaults map、shapeNew 的 fields/transitions map、module ns map → msObjAllocPerm 变体构造）；intern.c msInternBytes 新串 → perm 路由（msInternObj 既有 young 串原样保留，root 覆盖）。
 10. UPVALUE 闭合写（vm.c OP_CLOSE_UPVALUE）：`u->location=&u->closed; u->closed=值`——upvalue 为 slab(old)，写 young 值入 old → 此处已挂屏障（Task 5）。
 
 - [ ] **Step 6.4: test_gc_basic.c 语义迁移**（同任务内完成，保持断言强度）：
