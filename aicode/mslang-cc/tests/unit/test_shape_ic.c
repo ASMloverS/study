@@ -840,7 +840,9 @@ TEST(slabPoolUpvalueAndIter) {  // 闭包捕获 + 循环迭代器：对应池计
   chunkFree(&r.c);
 }
 
-TEST(slabOffRestoresFree) {  // MS_SLAB_OFF：低堆压下回收计数为零 + 行为不变（ASan 语义恢复开关）
+// MS_SLAB_OFF：低堆压下回收计数为零 + 行为不变
+// T026 起语义=不入池（死 chunk 滞留 arena 至 heapFree；分配仍 arena bump，非真 free）
+TEST(slabOffRestoresFree) {
   char src[512];
   snprintf(src, sizeof(src),
            "class C {\n"
@@ -878,7 +880,7 @@ TEST(slabOffRestoresFree) {  // MS_SLAB_OFF：低堆压下回收计数为零 + �
   free(out);
   EXPECT(ctx, r.vm.heap->slabRecycle[MS_SLAB_BOUND] == 0);  // 不入池
   EXPECT(ctx, r.vm.heap->slabHit[MS_SLAB_BOUND] == 0);      // 无复用
-  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_BOUND] > 0);    // 全真分配
+  EXPECT(ctx, r.vm.heap->slabMalloc[MS_SLAB_BOUND] > 0);    // 全新 chunk（arena bump，无复用）
   msVmFree(&r.vm);
   chunkFree(&r.c);
 }

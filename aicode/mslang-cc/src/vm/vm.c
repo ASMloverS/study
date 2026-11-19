@@ -149,6 +149,7 @@ void msVmFree(MsVM* vm) {
     fprintf(stderr, "vm: cache hit=%llu miss=%llu\n", (unsigned long long)vm->stats.cacheHit,
             (unsigned long long)vm->stats.cacheMiss);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
+      // malloc= 标签沿用：口径=池空新块（T026 起为 arena bump 新 chunk），打印名不变保金样兼容
       static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter"};
       for (int p = 0; p < MS_SLAB_COUNT; p++) {
         fprintf(stderr, "slab: %s hit=%llu malloc=%llu recycle=%llu\n", kSlabNames[p],

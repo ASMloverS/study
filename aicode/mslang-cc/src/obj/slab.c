@@ -152,19 +152,19 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
 }
 
 // T027 预埋：weakref 清理须在本函数覆写对象头之前完成（sweep 内顺序依赖）
+// 契约（T026）：false ⇔ 对象非 arena 所有（异路径 malloc 池形对象）——仅此时调用方可真 free；
+// arena chunk 恒回收（slabOff 仅跳过入池，见 chunkRetire），滞留 arena 待 heapFree 整体释放
 bool msSlabRecycle(GcHeap* heap, MsObj* obj) {
-  if (heap->slabOff) {
-    return false;  // 调试开关：不入池——chunk 滞留 arena 待 heapFree（T026 语义调整注记）
-  }
   MsSlabPool pool;
   if (!slabPoolOf((MsObjType)obj->type, obj->size, &pool)) {
     return false;
   }
   int32_t idx;
   GcSlabArena* a = arenaOf(heap, pool, obj, &idx);
-  if (a == NULL || !chunkInUse(a, idx)) {
+  if (a == NULL) {
     return false;  // 非 arena chunk（异路径 malloc 对象）：调用方真 free 兜底
   }
+  MS_ASSERT(chunkInUse(a, idx));  // 在用 chunk 方可回收：重复/已回收洞属契约不可达（repo 惯例断言）
   chunkRetire(heap, pool, a, idx, obj);
   return true;
 }

@@ -9,8 +9,8 @@
 // 池化分配：free-list 命中同址复用（置 in-use 位），否则尾 arena bump（满 64KB 链新 arena）；
 // 非池类/异尺寸回落通用 msObjAlloc。arena 为 old 性质：不挂 heap->objects，永不复制
 MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size);
-// 死对象入池：清 in-use 位 + 对称记账递减 + 压 free-list；slabOff 时返回 false 不入池
-// （chunk 滞留 arena 待 heapFree 整体释放，调用方不得对 arena 内块 free）
+// 死对象入池：清 in-use 位 + 对称记账递减 + 压 free-list（slabOff 仅跳过入池，chunk 滞留 arena 待 heapFree）；
+// 返回 false ⇔ 非 arena 所有（异路径 malloc 池形对象）——仅此时调用方可真 free（禁止 free arena 内块）
 bool msSlabRecycle(GcHeap* heap, MsObj* obj);
 // chunk 定长尺寸注册 + arena 链头清零（gcHeapInit 调用；尺寸取池类 sizeof 编译期来源）
 void gcSlabInit(GcHeap* heap);
