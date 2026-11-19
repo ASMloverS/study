@@ -6,11 +6,12 @@
 #include <stdlib.h>
 
 #include "common/common.h"
+#include "gc/card_table.h"
 
 static size_t align16(size_t size) { return (size + 15) & ~(size_t)15; }
 
 // 新块：calloc 整体零基；bump=base（空块），limit=base+dataSize（数据区精确界）
-static GcBlock* blockNew(size_t dataSize, bool large, bool perm) {
+static GcBlock* blockNew(GcHeap* heap, size_t dataSize, bool large, bool perm) {
   GcBlock* blk = calloc(1, sizeof(GcBlock) + 16 + dataSize);
   MS_ASSERT(blk != NULL);
   ms_u8* data = (ms_u8*)blk + sizeof(GcBlock);
@@ -19,6 +20,7 @@ static GcBlock* blockNew(size_t dataSize, bool large, bool perm) {
   blk->limit = blk->base + dataSize;
   blk->large = large;
   blk->perm = perm;
+  gcRangeAdd(heap, blk->base, blk->limit, blk, NULL);  // T026：块数据区入区间注册表（gcCardMark 宿主反查）
   return blk;
 }
 
@@ -39,7 +41,7 @@ static MsObj* chainBump(GcHeap* heap, bool perm, size_t size16) {
   GcBlock** tail = perm ? &heap->permTail : &heap->oldTail;
   bool oversize = size16 > MS_OLD_BLOCK;
   if (oversize || *tail == NULL || (*tail)->large || (size_t)((*tail)->limit - (*tail)->bump) < size16) {
-    chainAppend(head, tail, blockNew(oversize ? size16 : MS_OLD_BLOCK, oversize, perm));
+    chainAppend(head, tail, blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, perm));
   }
   GcBlock* blk = *tail;
   MsObj* obj = (MsObj*)blk->bump;
@@ -65,7 +67,7 @@ MsObj* gcOldAlloc(MsVM* vm, size_t size) {
 MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
   size_t size16 = align16(size);
   MS_ASSERT(size16 >= sizeof(MsObj));
-  GcBlock* blk = blockNew(size16, true, false);  // 独立块：数据区恰容纳单对象
+  GcBlock* blk = blockNew(vm->heap, size16, true, false);  // 独立块：数据区恰容纳单对象
   chainAppend(&vm->heap->oldBlocks, &vm->heap->oldTail, blk);
   MsObj* obj = (MsObj*)blk->base;
   blk->bump = blk->limit;  // 单对象占满：枚举协议一次步进出块
@@ -94,9 +96,10 @@ bool gcObjInBlocks(const GcBlock* head, const MsObj* obj) {
   return false;
 }
 
-void gcBlocksFree(GcBlock* head) {
+void gcBlocksFree(GcHeap* heap, GcBlock* head) {  // 释放整链（块内对象暂无外部数据；freeFn 遍历归 Task 6）
   while (head != NULL) {
     GcBlock* next = head->next;
+    gcRangeRemove(heap, head->base);  // T026：块数据区除名（防悬挂区间）
     free(head);
     head = next;
   }

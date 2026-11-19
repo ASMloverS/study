@@ -23,10 +23,10 @@ bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v);
 bool msObjListReserve(MsVM* vm, MsObjList* list, int32_t n);
 // 索引读取（负索引换算；越界返回 false）
 bool msObjListGet(const MsObjList* list, ms_i64 i, MsValue* out);
-// 索引写入（负索引换算；非结构性：不 bump；越界返回 false）
-bool msObjListSet(MsObjList* list, ms_i64 i, MsValue v);
+// 索引写入（负索引换算；非结构性：不 bump；越界返回 false；T026 写屏障挂点）
+bool msObjListSet(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);
 // 插入（负索引换算后钳位 [0,count]；version++；分配失败 false 且列表不变）
-bool msObjListInsert(MsObjList* list, ms_i64 i, MsValue v);
+bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);
 // 按下标移除并返回（负索引换算；version++；越界返回 false）
 bool msObjListRemoveAt(MsObjList* list, ms_i64 i, MsValue* out);
 // 清空（count=0，容量保留；version++）

@@ -131,6 +131,7 @@ void msVmCloseUpvalues(MsVM* vm, MsValue* fromSlot) {  // 闭合 location >= fro
     MsObjUpvalue* u = vm->openUpvalues;
     u->closed = *u->location;
     u->location = &u->closed;
+    msWriteBarrier(vm, &u->head, u->closed);  // T026 写屏障：闭合 = old(slab) 壳存 young 值 → 标宿主卡
     vm->openUpvalues = u->next;
     u->next = NULL;
   }

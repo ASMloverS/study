@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "common/common.h"
+#include "gc/card_table.h"
 #include "gc/gc_old.h"
 #include "module/module.h"
 #include "obj/obj_func.h"
@@ -85,6 +86,8 @@ void gcHeapInit(GcHeap* heap) {
   heap->oldCount = heap->permCount = 0;
   heap->mode = GC_MARK;  // 分代机制接管前维持标记清除（T026 后续任务切换）
   heap->fullEvac = false;
+  heap->ranges = NULL;  // T026：区间注册表空基（块/arena 创建时登记）
+  heap->rangeCount = heap->rangeCap = 0;
   heap->pins = NULL;
   heap->pinCount = heap->pinCap = 0;
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
@@ -120,6 +123,7 @@ void gcHeapFree(GcHeap* heap) {
     heap->slabFree[p] = NULL;
     for (GcSlabArena* a = heap->slabArena[p]; a != NULL;) {
       GcSlabArena* next = a->next;
+      gcRangeRemove(heap, (ms_u8*)(a + 1));  // T026：arena 数据区除名（start = 首 chunk 地址）
       free(a->inUse);
       free(a);
       a = next;
@@ -139,8 +143,12 @@ void gcHeapFree(GcHeap* heap) {
   heap->youngFrom = heap->youngBump = heap->youngLimit = NULL;
   heap->youngSize = heap->youngBytes = 0;
   heap->youngCount = 0;
-  gcBlocksFree(heap->oldBlocks);  // old/perm 块链整链释放（块内对象暂无外部数据；freeFn 遍历归 Task 6）
-  gcBlocksFree(heap->permBlocks);
+  gcBlocksFree(heap, heap->oldBlocks);  // old/perm 块链整链释放（块内对象暂无外部数据；freeFn 遍历归 Task 6）
+  gcBlocksFree(heap, heap->permBlocks);
+  MS_ASSERT(heap->rangeCount == 0);  // 块/arena 全数除名后注册表必空（防悬挂区间）
+  free(heap->ranges);
+  heap->ranges = NULL;
+  heap->rangeCount = heap->rangeCap = 0;
   heap->oldBlocks = heap->oldTail = heap->permBlocks = heap->permTail = NULL;
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
   heap->oldCount = heap->permCount = 0;

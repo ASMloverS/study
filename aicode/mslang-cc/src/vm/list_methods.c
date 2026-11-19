@@ -96,7 +96,7 @@ static MsValue lstInsert(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!argInt(vm, 1, args, "insert", &i)) {
     return msValueNil();
   }
-  if (!msObjListInsert(recvList(args), i, args[2])) {
+  if (!msObjListInsert(vm, recvList(args), i, args[2])) {
     methodError(vm, "RuntimeError: out of memory");
     return msValueNil();
   }

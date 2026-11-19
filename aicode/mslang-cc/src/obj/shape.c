@@ -48,6 +48,7 @@ MsShape* msShapeNewEmpty(MsVM* vm) { return shapeNew(vm, NULL, NULL); }
 static bool shapeWriteSlot(MsVM* vm, MsObjInstance* inst, int32_t slot, const MsValue* v) {
   if (slot < MS_SHAPE_INLINE) {
     inst->inline_[slot] = *v;
+    msWriteBarrier(vm, &inst->head, *v);  // T026 写屏障：old 实例存 young 值 → 标宿主卡
     return true;
   }
   int32_t oi = slot - MS_SHAPE_INLINE;
@@ -56,6 +57,10 @@ static bool shapeWriteSlot(MsVM* vm, MsObjInstance* inst, int32_t slot, const Ms
     if (inst->overflow == NULL) {
       return false;
     }
+    // 裸指针挂接：old 实例持 young list（值写屏障不含裸存）→ 直标宿主卡
+    if (!gcIsYoung(vm->heap, &inst->head)) {
+      gcCardMark(vm->heap, &inst->head);
+    }
   }
   while (inst->overflow->count <= oi) {  // nil 垫长至目标槽（末槽随后覆写）
     if (!msObjListPush(vm, inst->overflow, msValueNil())) {
@@ -63,6 +68,7 @@ static bool shapeWriteSlot(MsVM* vm, MsObjInstance* inst, int32_t slot, const Ms
     }
   }
   inst->overflow->items[oi] = *v;
+  msWriteBarrier(vm, &inst->head, *v);  // T026 写屏障：溢出槽值写（宿主卡按 inst 起址）
   return true;
 }
 

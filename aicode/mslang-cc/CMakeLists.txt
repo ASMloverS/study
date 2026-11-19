@@ -115,6 +115,8 @@ target_sources(ms_obj PRIVATE src/obj/obj_class.c src/obj/shape.c)
 target_sources(ms_obj PRIVATE src/obj/slab.c)
 # T026：old/perm bump block 分配器（128KB 块链 + 大对象独立块，23-gc §1）
 target_sources(ms_gc PRIVATE src/gc/gc_old.c)
+# T026：card marking 记忆集（区间注册表 + 卡置位，23-gc §5）
+target_sources(ms_gc PRIVATE src/gc/card_table.c)
 # T013：string 实例方法表（Task 8；charLen/compareTo 首批，机制 D5 供容器复用）
 target_sources(ms_vm PRIVATE src/vm/str_methods.c)
 # T018：帧切换调用装配 + upvalue 开放链（Task 2）

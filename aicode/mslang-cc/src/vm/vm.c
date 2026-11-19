@@ -1683,7 +1683,7 @@ void msVmRunFrames(MsVM* vm) {
           if (idx.kind != MS_VAL_I64) {
             RUNTIME_ERROR("TypeError: list indices must be int");
           }
-          if (!msObjListSet((MsObjList*)obj.as.obj, idx.as.i, val)) {
+          if (!msObjListSet(vm, (MsObjList*)obj.as.obj, idx.as.i, val)) {
             RUNTIME_ERROR("IndexError: list index out of range");
           }
           NEXT();
@@ -2851,6 +2851,9 @@ void msVmRunFrames(MsVM* vm) {
           vm->tryCount--;
         }
         co->defers = cur->defers;  // 接管（可为 NULL）
+        if (!gcIsYoung(vm->heap, &co->head) && cur->defers != NULL) {
+          gcCardMark(vm->heap, &co->head);  // 裸指针挂接：old 协程持 young defers list（值写屏障不含裸存）
+        }
         cur->defers = NULL;        // 帧即弹——指针防双悬
         msVmCloseUpvalues(vm, &vm->stack[cur->base]);
         vm->frameCount--;

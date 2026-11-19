@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "common/common.h"
+#include "gc/card_table.h"
 #include "obj/obj_func.h"
 #include "obj/obj_iter.h"
 #include "obj/obj_list.h"
@@ -70,6 +71,8 @@ static GcSlabArena* arenaNew(GcHeap* heap, MsSlabPool pool) {
     heap->slabArenaTail[pool]->next = a;
   }
   heap->slabArenaTail[pool] = a;
+  gcRangeAdd(heap, arenaData(a), arenaData(a) + chunkSize * (size_t)chunkCount, NULL,
+             a);  // T026：arena 数据区入区间注册表（gcCardMark 宿主反查）
   return a;
 }
 

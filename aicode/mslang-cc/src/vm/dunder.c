@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "gc/gc.h"
 #include "obj/obj_bigint.h"
 #include "obj/obj_func.h"
 #include "obj/obj_string.h"
@@ -285,6 +286,7 @@ static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue*
     if (hit >= 0) {
       if (kind == DU_MAP_PUT) {
         m->slots[hit].value = *value;  // 改值不动序（22 §4）
+        msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：内联改值（不经 msObjMapPut）
         return MS_MAP_OK;
       }
       if (kind == DU_MAP_GET) {
@@ -326,6 +328,7 @@ static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue*
       MsMapSlot* s = &m->slots[insert];
       s->key = *key;
       s->value = *value;
+      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：新槽内联写入（同上）
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;
       s->seqPrev = m->seqTail;

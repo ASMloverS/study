@@ -3,9 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gc/card_table.h"
 #include "gc/gc.h"
 #include "gc/gc_old.h"
 #include "obj/obj_func.h"
+#include "obj/obj_list.h"
+#include "obj/shape.h"
 #include "obj/slab.h"
 #include "test_harness.h"
 
@@ -120,6 +123,36 @@ TEST(slabArena) {  // 池分配来自 arena（old 性质：不在 young 活跃�
   msVmFree(&vm);
 }
 
+TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位/幂等/清表；nil 值跳过
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  // 手工在 young 活跃区落一个伪对象（Task 6 前 young 无分配者；仅地址语义参与判定）
+  MsObj* youngFake = (MsObj*)h->youngBump;
+  youngFake->type = MS_OBJ_STRING;
+  youngFake->flags = 0;
+  youngFake->size = 64;
+  h->youngBump += 64;
+  MsObj* perm = gcPermAlloc(&vm, MS_OBJ_SHAPE, sizeof(MsShape));
+  msWriteBarrier(&vm, perm, msValueNil());  // 非 OBJ 值：跳过
+  EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
+  msWriteBarrier(&vm, youngFake, msValueObj(youngFake));  // young 宿主：跳过
+  EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
+  msWriteBarrier(&vm, perm, msValueObj(youngFake));  // perm 宿主 + young 值：标卡
+  EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));
+  msWriteBarrier(&vm, perm, msValueObj(youngFake));  // 幂等：同卡重复标不增
+  EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));
+  gcCardsClear(h);
+  EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
+  // 区间注册表覆盖：块/arena 各注册一段，gcRangeFind 命中/未命中
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)perm) != NULL);
+  MsObj* u = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)u) != NULL);
+  MsObj* plain = (MsObj*)msObjListNew(&vm);  // 内部仍走 msObjAlloc malloc 路径（Task 6 改路由）
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)plain) == NULL);  // Task 6 路由翻转后此断言反转（young 半空间内）
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -129,6 +162,7 @@ int main(int argc, char** argv) {
       oldBlockBump,
       largeBlockAlloc,
       slabArena,
+      barrierCardMark,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

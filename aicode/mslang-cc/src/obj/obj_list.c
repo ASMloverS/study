@@ -24,7 +24,6 @@ MsObjList* msObjListNew(MsVM* vm) {
 }
 
 bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
-  (void)vm;  // realloc 非 GC 分配点（文件头纪律注记）
   if (list->count == list->cap) {
     int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
     MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
@@ -35,6 +34,7 @@ bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
     list->cap = cap;
   }
   list->items[list->count++] = v;
+  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：old/perm list 存 young 值 → 标宿主卡
   list->version++;  // 结构性修改（22 §4）
   return true;
 }
@@ -65,7 +65,7 @@ bool msObjListGet(const MsObjList* list, ms_i64 i, MsValue* out) {
   return true;
 }
 
-bool msObjListSet(MsObjList* list, ms_i64 i, MsValue v) {
+bool msObjListSet(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (i < 0) {
     i += list->count;
   }
@@ -73,10 +73,11 @@ bool msObjListSet(MsObjList* list, ms_i64 i, MsValue v) {
     return false;
   }
   list->items[i] = v;  // 原位替换非结构性：不 bump（22 §4 仅结构修改失效迭代器）
+  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：原位值写
   return true;
 }
 
-bool msObjListInsert(MsObjList* list, ms_i64 i, MsValue v) {
+bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (i < 0) {
     i += list->count;
   }
@@ -97,6 +98,7 @@ bool msObjListInsert(MsObjList* list, ms_i64 i, MsValue v) {
   }
   memmove(&list->items[i + 1], &list->items[i], sizeof(MsValue) * (size_t)(list->count - (int32_t)i));
   list->items[i] = v;
+  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：插入值写
   list->count++;
   list->version++;
   return true;

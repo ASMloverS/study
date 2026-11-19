@@ -108,9 +108,9 @@ TEST(listNegativeIndexAndBounds) {  // §5.1 负索引/越界
   MsValue out = msValueNil();
   EXPECT(ctx, msObjListGet(list, -1, &out) && out.as.i == 3);  // xs[-1] → 末元素
   EXPECT(ctx, !msObjListGet(list, 10, &out));                  // 越界 false
-  EXPECT(ctx, msObjListSet(list, -1, msValueInt(9)));
+  EXPECT(ctx, msObjListSet(&vm, list, -1, msValueInt(9)));
   EXPECT(ctx, msObjListGet(list, 2, &out) && out.as.i == 9);
-  EXPECT(ctx, !msObjListSet(list, 10, msValueInt(0)));  // 越界写 false
+  EXPECT(ctx, !msObjListSet(&vm, list, 10, msValueInt(0)));  // 越界写 false
   msVmFree(&vm);
 }
 
@@ -122,12 +122,12 @@ TEST(listInsertRemoveClearReverse) {
     EXPECT(ctx, msObjListPush(&vm, list, msValueInt(i + 1)));  // [1,2,3]
   }
   ms_u32 v0 = list->version;
-  EXPECT(ctx, msObjListInsert(list, 1, msValueInt(9)));  // [1,9,2,3]
+  EXPECT(ctx, msObjListInsert(&vm, list, 1, msValueInt(9)));  // [1,9,2,3]
   EXPECT_EQ(ctx, 4, list->count);
   MsValue mid = msValueNil();
   EXPECT(ctx, msObjListGet(list, 1, &mid) && mid.as.i == 9);
   EXPECT(ctx, list->version != v0);  // 结构修改 → version 递增
-  EXPECT(ctx, msObjListInsert(list, -99, msValueInt(0)));  // 负索引钳位 0 → [0,1,9,2,3]
+  EXPECT(ctx, msObjListInsert(&vm, list, -99, msValueInt(0)));  // 负索引钳位 0 → [0,1,9,2,3]
   EXPECT(ctx, msObjListGet(list, 0, &mid) && mid.as.i == 0);
   MsValue out = msValueNil();
   EXPECT(ctx, msObjListRemoveAt(list, -1, &out) && out.as.i == 3);  // [0,1,9,2]
@@ -147,7 +147,7 @@ TEST(listVersionBumpRules) {  // 22 §4：结构修改失效；SET_INDEX 非结�
   MsObjList* list = msObjListNew(&vm);
   EXPECT(ctx, msObjListPush(&vm, list, msValueInt(1)));
   ms_u32 v = list->version;
-  EXPECT(ctx, msObjListSet(list, 0, msValueInt(2)));
+  EXPECT(ctx, msObjListSet(&vm, list, 0, msValueInt(2)));
   EXPECT_EQ(ctx, v, list->version);  // 非结构性
   EXPECT(ctx, msObjListPush(&vm, list, msValueInt(3)));
   EXPECT(ctx, list->version != v);

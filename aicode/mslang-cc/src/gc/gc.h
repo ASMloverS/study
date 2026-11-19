@@ -30,10 +30,12 @@ typedef struct GcSlabArena {
   int32_t chunkCount;  // arena 容量（定长 chunk）
   int32_t usedCount;   // 在用 chunk 数（bump + 未回收）
   int32_t bumpIdx;     // bump 游标：以下为已发 chunk；回收洞仅经 free-list 复用，不再 bump
+  ms_u8 cards[16];     // card 脏位图（T026，23-gc §5）：64KB/512B = 128 卡 = 16B；Task 6 minor 扫描消费
   // 数据区紧随：chunks[chunkCount]，每块 slabChunk[pool] 字节
 } GcSlabArena;
 
 struct GcBlock;  // old/perm bump block（T026 定义于 gc/gc_old.h；堆内仅需不完整类型）
+struct GcRange;  // 地址区间注册表项（T026 定义于 gc/card_table.h；堆内仅需不完整类型）
 typedef enum { GC_MARK, GC_FORWARD } GcMode;  // 追踪模式（T026）：标记清除 / 复制转发
 
 typedef struct GcHeap {
@@ -68,6 +70,8 @@ typedef struct GcHeap {
   size_t slabBytes;                          // slab arena 在用字节（oldActive 组成；回收对称递减）
   GcMode mode;                 // 追踪模式（gcMarkSlot 分派；MARK=标记清除）
   bool fullEvac;               // FORWARD 模式下是否疏散 old（full GC）
+  struct GcRange* ranges;      // 地址区间注册表（T026 Task 5：块/arena 创建登记；gc/card_table.h 定义）
+  int32_t rangeCount, rangeCap;
   MsObj*** pins;               // pin 修正表（native/测试跨 GC 持引用重定向）
   int32_t pinCount, pinCap;
   ms_u64 minorCount, majorCount, promotedBytes;
@@ -80,6 +84,24 @@ typedef struct GcHeap {
 // young 活跃半空间判定（T026，22 §2）：slab/old/large/perm 对象恒 false——天然免复制
 static inline bool gcIsYoung(const GcHeap* heap, const MsObj* obj) {
   return (const ms_u8*)obj >= heap->youngFrom && (const ms_u8*)obj < heap->youngLimit;
+}
+
+// 卡置位（T026，23-gc §5）：host 所在 old/perm 块或 slab arena 的对应脏卡；实现见 gc/card_table.c
+void gcCardMark(GcHeap* heap, const MsObj* host);
+
+// 写屏障桩（T026，23-gc §5）：old/perm/slab 宿主写入 young 值 ⇒ 标宿主卡；
+// 并发标记消费归 T027；GC 内部修正写（mode != GC_MARK）与本代新对象写零开销跳过
+static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue val) {
+  if (val.kind != MS_VAL_OBJ || host == NULL) {
+    return;
+  }
+  GcHeap* h = vm->heap;
+  if (h->mode != GC_MARK) {
+    return;
+  }
+  if (gcIsYoung(h, val.as.obj) && !gcIsYoung(h, host)) {
+    gcCardMark(h, host);
+  }
 }
 
 typedef void (*MarkChildrenFn)(MsVM* vm, MsObj* obj);

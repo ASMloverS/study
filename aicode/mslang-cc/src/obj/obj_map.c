@@ -205,6 +205,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
     ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
     if (found) {
       m->slots[hit].value = *value;  // 改值不动序、不虚增 usedCount（22 §4）
+      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：old/perm map 存 young 值 → 标宿主卡
       return MS_MAP_OK;
     }
     if (insert >= 0) {
@@ -212,6 +213,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
       MsMapSlot* s = &m->slots[insert];
       s->key = *key;
       s->value = *value;
+      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：新槽值写（同上）
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;
       s->seqPrev = m->seqTail;
