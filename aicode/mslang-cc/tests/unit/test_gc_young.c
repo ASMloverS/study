@@ -6,8 +6,10 @@
 #include "gc/card_table.h"
 #include "gc/gc.h"
 #include "gc/gc_old.h"
+#include "gc/gc_young.h"
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
+#include "obj/obj_string.h"
 #include "obj/shape.h"
 #include "obj/slab.h"
 #include "test_harness.h"
@@ -153,6 +155,164 @@ TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位
   msVmFree(&vm);
 }
 
+// ---- Cheney 复制白盒（T026 Task 6 里程碑 A：直调 gcMinor，未接自动触发路由）----
+
+// 测试负载：NULL 行为类型 + magic/child 载荷（test_gc_basic TestNode 同构）
+typedef struct TestNode {
+  MsObj head;
+  MsValue child;
+  ms_u64 magic;
+} TestNode;
+
+static size_t nodeSize(void) { return (sizeof(TestNode) + 15) & ~(size_t)15; }
+
+static TestNode* youngNode(MsVM* vm, ms_u64 magic) {
+  TestNode* n = (TestNode*)gcYoungAlloc(vm, MS_OBJ_ITERATOR, nodeSize());
+  n->child = msValueNil();  // MsValue 字段先置 nil（markFn 纪律）
+  n->magic = magic;
+  return n;
+}
+
+// 手工 young ASCII 串（白盒：路由翻转前 msObjStringNew 仍走 malloc 通用路径）
+static MsObjString* youngString(MsVM* vm, const char* z, int32_t len) {
+  size_t raw = sizeof(MsObjString) + (size_t)len;  // ASCII 无 rune 保留区
+  MsObjString* s = (MsObjString*)gcYoungAlloc(vm, MS_OBJ_STRING, (raw + 15) & ~(size_t)15);
+  s->hash = 0;
+  s->hash64 = 0;
+  s->byteLen = (ms_u32)len;
+  s->charLen = (ms_u32)len;
+  s->isAscii = true;
+  s->runeIndex = NULL;
+  memcpy(s->bytes, z, (size_t)len);
+  return s;
+}
+
+static void testMarkNode(MsVM* vm, MsObj* obj) {
+  // 覆盖生产 iterMark（注册纪律同 test_gc_basic：TestNode 布局与 MsObjStrIter 不同）
+  gcMarkSlot(vm, &((TestNode*)obj)->child);
+}
+
+// 手工栈 root（模块帧值栈即整个栈；test_gc_basic stackKeepalive 模式）
+static void stackRoot(MsVM* vm, MsValue v) {
+  vm->stack = malloc(sizeof(MsValue));
+  vm->stackTop = 1;
+  vm->stack[0] = v;
+}
+
+static void stackUnroot(MsVM* vm) {
+  free(vm->stack);
+  vm->stack = NULL;
+  vm->stackTop = 0;
+}
+
+TEST(copyKeepaliveForward) {  // 复制保活：地址迁移、旧头 FORWARDED+next、魔数完好、age1 仍 young
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
+  GcHeap* h = vm.heap;
+  TestNode* n = youngNode(&vm, 0xC0FFEE);
+  stackRoot(&vm, msValueObj(&n->head));
+  gcMinor(&vm);
+  TestNode* moved = (TestNode*)vm.stack[0].as.obj;  // root 槽重取（旧 C 指针随移动失效）
+  EXPECT(ctx, (MsObj*)moved != &n->head);
+  EXPECT(ctx, (n->head.flags & MS_OBJ_FORWARDED) != 0 && n->head.next == &moved->head);
+  EXPECT_EQ(ctx, 0xC0FFEE, (long long)moved->magic);  // 误拷/漏拷即失败（ASan 门禁兜底）
+  EXPECT_EQ(ctx, 1, (long long)MS_OBJ_AGE_OF(moved->head.flags));
+  EXPECT(ctx, gcIsYoung(h, &moved->head));  // age1 存活者仍居 young（存活 2 次方晋升）
+  EXPECT(ctx, h->youngBytes == nodeSize());
+  EXPECT_EQ(ctx, 1, (long long)h->youngCount);
+  stackUnroot(&vm);
+  msVmFree(&vm);
+}
+
+TEST(youngCycleCollected) {  // young 环：可达双活；失根双收（追踪式分水岭）
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  TestNode* a = youngNode(&vm, 1);
+  TestNode* b = youngNode(&vm, 2);
+  a->child = msValueObj(&b->head);
+  b->child = msValueObj(&a->head);  // A⇄B 环
+  stackRoot(&vm, msValueObj(&a->head));
+  gcMinor(&vm);
+  EXPECT_EQ(ctx, 2, (long long)h->youngCount);  // 环整体存活（BFS 复制终止不死循环）
+  stackUnroot(&vm);
+  gcMinor(&vm);
+  EXPECT_EQ(ctx, 0, (long long)h->youngBytes);  // 失根环整体回收
+  EXPECT_EQ(ctx, 0, (long long)h->youngCount);
+  msVmFree(&vm);
+}
+
+TEST(promoteAfterTwo) {  // 两轮 minor 存活晋升 old：年龄位 2、区间命中、old 计数增长
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  TestNode* n = youngNode(&vm, 7);
+  stackRoot(&vm, msValueObj(&n->head));
+  gcMinor(&vm);
+  MsObj* age1 = vm.stack[0].as.obj;
+  EXPECT(ctx, gcIsYoung(h, age1));  // 首轮 age1 仍 young
+  gcMinor(&vm);
+  MsObj* age2 = vm.stack[0].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, age2));  // 次轮 age2 晋升 old
+  EXPECT_EQ(ctx, 2, (long long)MS_OBJ_AGE_OF(age2->flags));
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)age2) != NULL);  // 落 old 块（区间注册表命中）
+  EXPECT_EQ(ctx, 1, (long long)h->oldCount);
+  EXPECT_EQ(ctx, 7, (long long)((TestNode*)age2)->magic);  // root 槽重取后验证载荷
+  EXPECT_EQ(ctx, 0, (long long)h->youngCount);  // 活跃侧已空（唯一对象已晋升）
+  stackUnroot(&vm);
+  msVmFree(&vm);
+}
+
+TEST(barrierCrossGen) {  // 跨代引用：old list 持 young 串（屏障标卡）→ minor 后经 list 取回有效
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  // 白盒 old 宿主：真实 old 块内直构 list（路由翻转前 msObjListNew 为 malloc 异路径，无宿主卡）
+  size_t listSize16 = (sizeof(MsObjList) + 15) & ~(size_t)15;
+  MsObjList* list = (MsObjList*)gcOldAlloc(&vm, listSize16);
+  list->head.type = MS_OBJ_LIST;
+  list->head.flags = 0;
+  list->items = NULL;
+  list->count = 0;
+  list->cap = 0;
+  list->version = 0;
+  vm.stack = malloc(sizeof(MsValue) * 2);
+  vm.stackTop = 1;
+  vm.stack[0] = msValueObj(&list->head);  // root：list 为 old，槽不因 minor 改写
+  MsObjString* s = youngString(&vm, "gen", 3);  // 手工 young 串
+  vm.stackTop = 2;
+  vm.stack[1] = msValueObj(&s->head);  // 暂根（push 写入窗口纪律）
+  EXPECT(ctx, msObjListPush(&vm, list, vm.stack[1]));  // 屏障：old 宿主 + young 值 → 标卡
+  EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));
+  vm.stackTop = 1;  // 弃串根：串仅经 old list（脏卡）可达
+  gcMinor(&vm);
+  MsValue v = msValueNil();
+  EXPECT(ctx, msObjListGet(list, 0, &v));  // old list 不动，直取
+  MsObjString* s2 = (MsObjString*)v.as.obj;
+  EXPECT(ctx, (MsObj*)&s2->head != &s->head);  // 串被复制（转发址）
+  EXPECT(ctx, (s->head.flags & MS_OBJ_FORWARDED) != 0 && s->head.next == &s2->head);
+  EXPECT(ctx, s2->byteLen == 3 && memcmp(s2->bytes, "gen", 3) == 0);  // 载荷完好
+  EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));  // 粘性卡（I1）：槽仍指 young → 卡保持脏
+  vm.stackTop = 0;  // 弃 list 根
+  gcMinor(&vm);
+  // 第二次存活即晋升（age2）：串经脏卡扫描复制入 old——old 不移动不回收，槽修正后载荷完好
+  MsObjString* s3 = (MsObjString*)list->items[0].as.obj;
+  EXPECT(ctx, (MsObj*)s3 != &s2->head && !gcIsYoung(h, &s3->head));  // 晋升 old（非 young）
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)&s3->head) != NULL);  // old 块区间命中
+  EXPECT(ctx, s3->byteLen == 3 && memcmp(s3->bytes, "gen", 3) == 0);
+  EXPECT_EQ(ctx, 2, (long long)MS_OBJ_AGE_OF(s3->head.flags));  // 跨两次 minor 的年龄位
+  EXPECT_EQ(ctx, 2, (long long)h->oldCount);  // list + 晋升串
+  EXPECT_EQ(ctx, 0, (long long)h->youngBytes);  // 活跃侧空（唯一 young 对象已晋升）
+  EXPECT(ctx, list->count == 1);  // old 本体 minor 不收且不动（DoD：minor 不收 old）
+  free(vm.stack);
+  vm.stack = NULL;
+  vm.stackTop = 0;
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -163,6 +323,10 @@ int main(int argc, char** argv) {
       largeBlockAlloc,
       slabArena,
       barrierCardMark,
+      copyKeepaliveForward,
+      youngCycleCollected,
+      promoteAfterTwo,
+      barrierCrossGen,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

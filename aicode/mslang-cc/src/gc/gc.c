@@ -90,6 +90,12 @@ void gcHeapInit(GcHeap* heap) {
   heap->rangeCount = heap->rangeCap = 0;
   heap->pins = NULL;
   heap->pinCount = heap->pinCap = 0;
+  heap->toBase = heap->toBump = heap->toLimit = NULL;  // Cheney to-space 游标（收集期有效）
+  heap->toCount = 0;
+  heap->cardScanOwner = NULL;  // 扫描宿主（收集期外恒 NULL）
+  heap->sticky = NULL;         // 粘性卡宿主向量（容量跨次复用）
+  heap->stickyCount = heap->stickyCap = 0;
+  heap->deadBlocks = NULL;     // full 疏散期旧 old 链暂存
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
   heap->minorNsCount = 0;
@@ -154,9 +160,16 @@ void gcHeapFree(GcHeap* heap) {
   heap->oldCount = heap->permCount = 0;
   heap->mode = GC_MARK;
   heap->fullEvac = false;
-  free(heap->pins);  // 本任务恒 NULL；后续任务动态分配
+  free(heap->pins);  // pin 修正表（槽位属调用方，仅释放数组）
   heap->pins = NULL;
   heap->pinCount = heap->pinCap = 0;
+  free(heap->sticky);  // 粘性卡宿主向量
+  heap->sticky = NULL;
+  heap->stickyCount = heap->stickyCap = 0;
+  heap->cardScanOwner = NULL;
+  heap->toBase = heap->toBump = heap->toLimit = NULL;
+  heap->toCount = 0;
+  heap->deadBlocks = NULL;
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
 }
@@ -203,11 +216,7 @@ void gcMarkObjField(MsVM* vm, void* field) {
   memcpy(field, &out, sizeof(out));
 }
 
-// Cheney 槽修正（T026 Task 6 实装占位）：mode 恒 GC_MARK 时不可达，此处仅保链接
-void gcForwardSlot(MsVM* vm, MsValue* slot) {
-  MS_ASSERT(vm->heap->mode == GC_FORWARD);  // MARK 模式误入即断言（占位体不含修正逻辑）
-  (void)slot;
-}
+// Cheney 槽修正（T026 Task 6）：实装移驻 gc/gc_young.c（gc.h 声明保留；MARK 模式不可达）
 
 void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count) {
   for (int32_t i = 0; i < count; i++) {
@@ -215,7 +224,7 @@ void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count) {
   }
 }
 
-static void markRoots(MsVM* vm) {
+void gcMarkRoots(MsVM* vm) {
   for (int32_t i = 0; i < vm->stackTop; i++) {
     gcMarkSlot(vm, &vm->stack[i]);
   }
@@ -233,17 +242,47 @@ static void markRoots(MsVM* vm) {
   msInternMarkRoots(vm);  // T026：intern 表（动态 intern 的 young 串经 root 覆盖；perm 串天然不移动）
 }
 
+// 类型 markFn 分发（gc_young.c 扫描驱动与 gcCollectAll drain 共用）：未注册 = 无 children
+void gcMarkChildren(MsVM* vm, MsObj* obj) {
+  MarkChildrenFn fn = g_markFns[obj->type];
+  if (fn != NULL) {
+    fn(vm, obj);
+  }
+}
+
+// 类型 freeFn 分发：死对象（sweep/疏散 from-space 死走）/heapFree 释放前回调
+void gcFreeData(MsObj* obj) {
+  FreeDataFn freeFn = g_freeFns[obj->type];
+  if (freeFn != NULL) {
+    freeFn(obj);
+  }
+}
+
+void gcPinRegister(MsVM* vm, MsObj** pin) {
+  GcHeap* heap = vm->heap;
+  MS_ASSERT(pin != NULL && *pin != NULL);
+  MS_ARRAY_PUSH(heap->pins, heap->pinCount, heap->pinCap, pin);
+}
+
+void gcPinUnregister(MsVM* vm, MsObj** pin) {
+  GcHeap* heap = vm->heap;
+  for (int32_t i = 0; i < heap->pinCount; i++) {
+    if (heap->pins[i] == pin) {
+      heap->pins[i] = heap->pins[--heap->pinCount];  // swap-pop（表无序）
+      return;
+    }
+  }
+  MS_ASSERT(false);  // 未注册指针不可除名（契约）
+}
+
 void gcCollectAll(MsVM* vm) {
   GcHeap* heap = vm->heap;
   MS_ASSERT(!heap->collecting);  // markFn 内再分配触发嵌套回收会在 drain/sweep 中途破坏链表（T013+ 扩展点纪律）
   heap->collecting = true;
-  markRoots(vm);
+  gcMarkRoots(vm);
   while (heap->grayCount > 0) {  // 迭代 worklist（灰队列方向；防爆栈）
     MsObj* obj = heap->gray[--heap->grayCount];
-    MarkChildrenFn fn = g_markFns[obj->type];
-    if (fn != NULL) {
-      fn(vm, obj);
-    }
+    gcMarkChildren(vm, obj);
   }
   MsObj** link = &heap->objects;
   while (*link != NULL) {  // sweep：摘白释放，黑/永久保留

@@ -117,6 +117,8 @@ target_sources(ms_obj PRIVATE src/obj/slab.c)
 target_sources(ms_gc PRIVATE src/gc/gc_old.c)
 # T026：card marking 记忆集（区间注册表 + 卡置位，23-gc §5）
 target_sources(ms_gc PRIVATE src/gc/card_table.c)
+# T026：young 双半空间 Cheney minor GC（复制/晋升/槽修正/粘性卡，23-gc §3）
+target_sources(ms_gc PRIVATE src/gc/gc_young.c)
 # T013：string 实例方法表（Task 8；charLen/compareTo 首批，机制 D5 供容器复用）
 target_sources(ms_vm PRIVATE src/vm/str_methods.c)
 # T018：帧切换调用装配 + upvalue 开放链（Task 2）

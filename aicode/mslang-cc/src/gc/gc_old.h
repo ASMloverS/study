@@ -19,6 +19,7 @@ typedef struct GcBlock {
   ms_u8 cards[MS_OLD_BLOCK / MS_CARD / 8];  // 256 card = 32B 脏位图
   bool large;
   bool perm;
+  bool live;  // T026 full 疏散：large 块存活标记（引用经脏卡/roots 触达即置位；死块整释）
 } GcBlock;
 
 MsObj* gcOldAlloc(MsVM* vm, size_t size);                    // 尾块不足→新块；晋升/young 溢出目的地

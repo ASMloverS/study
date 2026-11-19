@@ -74,6 +74,12 @@ typedef struct GcHeap {
   int32_t rangeCount, rangeCap;
   MsObj*** pins;               // pin 修正表（native/测试跨 GC 持引用重定向）
   int32_t pinCount, pinCap;
+  ms_u8 *toBase, *toBump, *toLimit;  // Cheney to-space 游标（收集期有效；base=目标半空间基址）
+  int32_t toCount;             // 本轮复制入 to-space 的对象数（交换后即 youngCount）
+  MsObj* cardScanOwner;        // 当前扫描宿主（粘性卡判定；root 阶段与 young 副本扫描恒 NULL）
+  MsObj** sticky;              // 粘性卡宿主向量（minor 收尾清卡后重标；容量跨次复用）
+  int32_t stickyCount, stickyCap;
+  struct GcBlock* deadBlocks;  // full 疏散期旧 old 链暂存（收尾释放幸存外整链）
   ms_u64 minorCount, majorCount, promotedBytes;
   ms_u64 minorNs[64];          // minor 耗时样本环（µs）
   int minorNsCount;
@@ -84,6 +90,13 @@ typedef struct GcHeap {
 // young 活跃半空间判定（T026，22 §2）：slab/old/large/perm 对象恒 false——天然免复制
 static inline bool gcIsYoung(const GcHeap* heap, const MsObj* obj) {
   return (const ms_u8*)obj >= heap->youngFrom && (const ms_u8*)obj < heap->youngLimit;
+}
+
+// young 任一侧半空间判定（T026）：收集期 to-space 副本不在 [youngFrom,youngLimit) 内——
+// 粘性卡判定须认双侧（槽仍指 young 即需保脏卡），交换后与 gcIsYoung 等价
+static inline bool gcYoungSide(const GcHeap* heap, const MsObj* obj) {
+  return ((const ms_u8*)obj >= heap->youngA && (const ms_u8*)obj < heap->youngA + heap->youngSize) ||
+         ((const ms_u8*)obj >= heap->youngB && (const ms_u8*)obj < heap->youngB + heap->youngSize);
 }
 
 // 卡置位（T026，23-gc §5）：host 所在 old/perm 块或 slab arena 的对应脏卡；实现见 gc/card_table.c
@@ -121,10 +134,20 @@ void gcMarkValue(MsVM* vm, MsValue v);
 // 裸对象指针字段追踪（slot-idiom）：包装为 MsValue 槽追踪后回写（MARK 原值写回；FORWARD 随副本重定向；NULL 直跳）
 // 字段为任意类型 T*：经 memcpy 读写，免 (MsObj**) 强转别名 UB
 void gcMarkObjField(MsVM* vm, void* field);
-// Cheney 槽修正（T026 Task 6 实装；gc.c 占位定义——mode 恒 GC_MARK 时不可达）
+// Cheney 槽修正（T026 Task 6 实装；gc_young.c 定义——mode 恒 GC_MARK 时不可达）
 void gcForwardSlot(MsVM* vm, MsValue* slot);
 // 值数组区段逐槽标记（T019 协程挂起栈历史面；当前零调用，T028 G 栈扫描预留；FORWARD 原地改写故去 const）
 void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count);
+// root 集扫描（栈[0,stackTop)/globals/开放 upvalue 链/IC/异常/模块注册表/intern 表）
+void gcMarkRoots(MsVM* vm);
+// 类型 markFn 分发（未注册 = 无 children；gc_young.c 扫描驱动与 gcCollectAll 共用）
+void gcMarkChildren(MsVM* vm, MsObj* obj);
+// 类型 freeFn 分发（未注册 = 无独立数据；死对象/heapFree 释放前回调）
+void gcFreeData(MsObj* obj);
+// pin 修正表（T026，23-gc §2）：跨 GC 持引用的 C 槽位注册，收集尾按转发指针重定向；
+// pins 非 root——对象存活性须另行保证（栈/全局/容器可达）
+void gcPinRegister(MsVM* vm, MsObj** pin);
+void gcPinUnregister(MsVM* vm, MsObj** pin);
 // 整堆 STW 标记清除（root = 栈 + 全局表）；保留为 runtime.gc() 全量路径（归 T036）
 void gcCollectAll(MsVM* vm);
 // 分配点 guard：bytes >= threshold → gcCollectAll（msObjAlloc 调用）
