@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "common/common.h"
+#include "gc/gc.h"
 
 #define INTERN_INIT_CAP 256  // 初始容量（2^n；负载 > 75% 倍容再哈希）
 
@@ -98,4 +99,12 @@ MsObjString* msInternObj(MsVM* vm, MsObjString* s) {
     internGrow(t);
   }
   return s;
+}
+
+// T026：intern 表 root 标记（gc.c markRoots 尾接入）——动态 intern 的 young 串经 root 覆盖；perm 串天然不移动
+void msInternMarkRoots(MsVM* vm) {
+  MsInternTable* t = vm->intern;
+  for (size_t i = 0; i < t->cap; i++) {  // 表未建（slots=NULL 且 cap=0）零循环
+    gcMarkObjField(vm, (MsObj**)&t->slots[i]);  // NULL 槽直跳（开放寻址空洞）
+  }
 }

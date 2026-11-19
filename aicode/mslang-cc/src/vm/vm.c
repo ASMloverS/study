@@ -35,8 +35,8 @@
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
 static void boundMark(MsVM* vm, MsObj* obj) {
   MsObjBoundMethod* b = (MsObjBoundMethod*)obj;
-  gcMarkValue(vm, b->receiver);
-  gcMarkValue(vm, b->method);  // T020：方法值（native 对象或函数/闭包）
+  gcMarkSlot(vm, &b->receiver);
+  gcMarkSlot(vm, &b->method);  // T020：方法值（native 对象或函数/闭包）
 }
 
 // 迭代器 children 标记（T013 D8 / T014 / T017 泛化）：共享 MS_OBJ_ITERATOR tag，按首载荷 kind 分派；
@@ -44,11 +44,11 @@ static void boundMark(MsVM* vm, MsObj* obj) {
 static void iterMark(MsVM* vm, MsObj* obj) {
   ms_u8 kind = ((MsObjIterShell*)obj)->kind;
   if (kind == MS_ITER_LIST) {
-    gcMarkValue(vm, msValueObj(&((MsObjListIter*)obj)->list->head));
+    gcMarkObjField(vm, (MsObj**)&((MsObjListIter*)obj)->list);
     return;
   }
   if (kind == MS_ITER_STR) {
-    gcMarkValue(vm, msValueObj(&((MsObjStrIter*)obj)->str->head));
+    gcMarkObjField(vm, (MsObj**)&((MsObjStrIter*)obj)->str);
     return;
   }
   msObjIterMarkChildren(vm, obj);

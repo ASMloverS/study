@@ -48,27 +48,23 @@ MsObjClosure* msObjClosureNew(MsVM* vm, MsObjFunction* fn) {
 void msObjFunctionMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjFunction* fn = (MsObjFunction*)obj;
   for (int32_t i = 0; i < fn->defaultCount; i++) {
-    gcMarkValue(vm, fn->defaults[i]);
+    gcMarkSlot(vm, &fn->defaults[i]);
   }
-  if (fn->owner != NULL) {  // T020：定义类（DEFINE_METHOD 回填；普通函数保持 NULL）
-    gcMarkValue(vm, msValueObj(&fn->owner->head));
-  }
+  gcMarkObjField(vm, (MsObj**)&fn->owner);  // T020：定义类（DEFINE_METHOD 回填；普通函数保持 NULL）
 }
 
 void msObjClosureMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjClosure* c = (MsObjClosure*)obj;
-  gcMarkValue(vm, msValueObj(&c->fn->head));
+  gcMarkObjField(vm, (MsObj**)&c->fn);
   for (int32_t i = 0; i < c->fn->chunk->nUpvalues; i++) {
-    if (c->upvalues[i] != NULL) {
-      gcMarkValue(vm, msValueObj(&c->upvalues[i]->head));
-    }
+    gcMarkObjField(vm, (MsObj**)&c->upvalues[i]);  // CLOSURE 填充前可为 NULL（构造窗口；守卫内建）
   }
 }
 
 void msObjUpvalueMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjUpvalue* u = (MsObjUpvalue*)obj;
   if (u->location != NULL) {  // 开放：所指栈槽值；闭合：&closed（同一表达式覆盖）
-    gcMarkValue(vm, *u->location);
+    gcMarkSlot(vm, u->location);  // location 即存储槽（栈槽或 closed）——FORWARD 模式下原地修正
   }
 }
 

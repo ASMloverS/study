@@ -33,6 +33,6 @@ const MsValue* msObjTupleGet(const MsObjTuple* t, ms_i64 i) {
 void msObjTupleMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjTuple* t = (MsObjTuple*)obj;
   for (int32_t i = 0; i < t->count; i++) {
-    gcMarkValue(vm, t->items[i]);
+    gcMarkSlot(vm, &t->items[i]);
   }
 }

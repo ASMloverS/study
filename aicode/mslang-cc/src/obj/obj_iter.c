@@ -39,9 +39,9 @@ static MsObjIter* iterAlloc(MsVM* vm, ms_u8 kind) {
 
 void msObjIterMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjIter* it = (MsObjIter*)obj;
-  gcMarkValue(vm, it->src);
-  gcMarkValue(vm, it->src2);
-  gcMarkValue(vm, it->fn);
+  gcMarkSlot(vm, &it->src);
+  gcMarkSlot(vm, &it->src2);
+  gcMarkSlot(vm, &it->fn);
 }
 
 MsObjIter* msObjIterRangeNew(MsVM* vm, ms_i64 start, ms_i64 stop, ms_i64 step) {

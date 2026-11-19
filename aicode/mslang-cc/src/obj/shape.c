@@ -126,13 +126,8 @@ MsValue msShapeSlotRead(const MsObjInstance* inst, int32_t slot) {
 
 void msShapeMarkChildren(MsVM* vm, MsObj* obj) {
   MsShape* s = (MsShape*)obj;
-  if (s->parent != NULL) {  // 构造窗口内可为 NULL：逐指针判空（D6 纪律）
-    gcMarkValue(vm, msValueObj(&s->parent->head));
-  }
-  if (s->fields != NULL) {
-    gcMarkValue(vm, msValueObj(&s->fields->head));
-  }
-  if (s->transitions != NULL) {
-    gcMarkValue(vm, msValueObj(&s->transitions->head));
-  }
+  // 构造窗口内各字段可为 NULL：逐指针判空（D6 纪律）——NULL 守卫内建于 gcMarkObjField
+  gcMarkObjField(vm, (MsObj**)&s->parent);
+  gcMarkObjField(vm, (MsObj**)&s->fields);
+  gcMarkObjField(vm, (MsObj**)&s->transitions);
 }

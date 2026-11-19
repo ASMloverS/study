@@ -51,7 +51,7 @@ static MsObjString* newString(MsVM* vm, const char* bytes, int32_t len) {
   s->byteLen = (ms_u32)len;
   s->charLen = charLen;  // ASCII 时 = len
   s->isAscii = isAscii;
-  s->runeIndex = NULL;  // 保留区不初始化：惰性构建时填（D1）
+  s->runeIndex = NULL;  // 保留区不初始化：惰性构建时填（D1）；T026：Cheney 复制后须重置（旧指针随副本悬垂）
   memcpy(s->bytes, bytes, (size_t)len);
   return s;
 }

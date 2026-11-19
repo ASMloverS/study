@@ -12,18 +12,14 @@
 #include "obj/shape.h"
 #include "vm/call.h"
 
-// gc.c markRoots 尾接入：惰性构建中途亦安全（逐槽判空）；curExc 为 nil 时 gcMarkValue 自行跳过
+// gc.c markRoots 尾接入：惰性构建中途亦安全（逐槽判空）；curExc 为 nil 时 gcMarkSlot 自行跳过
 void msErrorsMarkRoots(MsVM* vm) {
   for (int i = 0; i < MS_EXC__COUNT; i++) {
-    if (vm->excClasses[i] != NULL) {
-      gcMarkValue(vm, msValueObj(&vm->excClasses[i]->head));
-    }
+    gcMarkObjField(vm, (MsObj**)&vm->excClasses[i]);
   }
-  gcMarkValue(vm, vm->curExc);
+  gcMarkSlot(vm, &vm->curExc);
   for (int32_t i = 0; i < vm->frameCount; i++) {  // 各帧 defer 调度表（NULL = 无）
-    if (vm->frames[i].defers != NULL) {
-      gcMarkValue(vm, msValueObj(&vm->frames[i].defers->head));
-    }
+    gcMarkObjField(vm, (MsObj**)&vm->frames[i].defers);
   }
 }
 

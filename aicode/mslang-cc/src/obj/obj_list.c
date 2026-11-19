@@ -147,7 +147,7 @@ int32_t msObjListIndexOf(const MsObjList* list, const MsValue* v) {
 void msObjListMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjList* list = (MsObjList*)obj;
   for (int32_t i = 0; i < list->count; i++) {
-    gcMarkValue(vm, list->items[i]);
+    gcMarkSlot(vm, &list->items[i]);
   }
 }
 

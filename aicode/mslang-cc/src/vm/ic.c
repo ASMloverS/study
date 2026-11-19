@@ -110,11 +110,10 @@ void msIcMarkRoots(struct MsVM* vm) {
         if (e->kind == MS_IC_EMPTY) {
           continue;
         }
-        if (e->key != NULL) {
-          gcMarkValue(vm, msValueObj(e->key));
-        }
+        // GLOBAL 条目 gslot 指 globals 槽数组（非对象引用）：槽内值经 globals root 覆盖，此处不追踪
+        gcMarkObjField(vm, &e->key);  // Shape/Class（GLOBAL: intern 名）
         if (e->kind == MS_IC_METHOD || e->kind == MS_IC_VALUE) {
-          gcMarkValue(vm, e->val);
+          gcMarkSlot(vm, &e->val);
         }
       }
     }

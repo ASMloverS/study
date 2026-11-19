@@ -79,6 +79,8 @@ MsObjString* msInternBytes(MsVM* vm, const char* bytes, int32_t len);  // 存在
 // 消费式 intern：probe 既有等值串则返回之（s 成为待回收垃圾）；miss 则将 s 本身标永久并插表。
 // 全程零分配——s 在调用期间不可达 GC 亦不被回收（msValueFromConst 临时串唯一安全路径）
 MsObjString* msInternObj(MsVM* vm, MsObjString* s);
+// T026：intern 表 root 标记（gc.c markRoots 尾接入）：逐槽 slot-idiom（NULL 槽直跳；表未建即零槽零对象）
+void msInternMarkRoots(MsVM* vm);
 
 static inline bool msIsString(const MsValue* v) {
   return v->kind == MS_VAL_OBJ && v->as.obj->type == MS_OBJ_STRING;

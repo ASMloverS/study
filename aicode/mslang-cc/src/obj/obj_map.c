@@ -316,8 +316,8 @@ const MsValue* msObjMapValueAt(const MsObjMap* m, ms_i64 slot) {
 void msObjMapMarkChildren(MsVM* vm, MsObj* obj) {
   MsObjMap* m = (MsObjMap*)obj;
   for (ms_i64 cur = m->seqHead; cur >= 0; cur = m->slots[cur].seqNext) {
-    gcMarkValue(vm, m->slots[cur].key);
-    gcMarkValue(vm, m->slots[cur].value);
+    gcMarkSlot(vm, &m->slots[cur].key);
+    gcMarkSlot(vm, &m->slots[cur].value);
   }
 }
 

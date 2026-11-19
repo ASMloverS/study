@@ -13,6 +13,7 @@
 #include "module/module.h"
 #include "obj/obj_func.h"
 #include "obj/obj_map.h"
+#include "obj/obj_string.h"
 #include "obj/slab.h"
 #include "vm/errors.h"
 #include "vm/ic.h"
@@ -158,38 +159,67 @@ int32_t gcHeapObjCount(const MsVM* vm) { return vm->heap->count; }
 
 // ---- 标记清除（root = 栈 + 全局表；模块帧值栈即整个栈，无 native 帧）----
 
-void gcMarkValue(MsVM* vm, MsValue v) {
-  if (v.kind != MS_VAL_OBJ) {
+// 模式分派追踪入口（T026）：MARK=标记清除；FORWARD=槽修正（gcForwardSlot，Task 6 实装）
+void gcMarkSlot(MsVM* vm, MsValue* slot) {
+  if (slot->kind != MS_VAL_OBJ) {
     return;  // NIL/BOOL/I64/F64 直存；过渡 kind 借用非堆存储
   }
   GcHeap* heap = vm->heap;
-  if (v.as.obj->flags & MS_OBJ_MARK) {
+  if (heap->mode == GC_FORWARD) {
+    gcForwardSlot(vm, slot);  // Task 6 实装；本任务不可达（mode 恒 GC_MARK）
     return;
   }
-  v.as.obj->flags |= MS_OBJ_MARK;
-  MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, v.as.obj);
+  MsObj* obj = slot->as.obj;
+  if (obj->flags & MS_OBJ_MARK) {
+    return;
+  }
+  obj->flags |= MS_OBJ_MARK;
+  MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, obj);
 }
 
-void gcMarkValueRange(MsVM* vm, const MsValue* values, int32_t count) {
+// 值语义兼容壳：局部值只读标记用途（无槽地址，FORWARD 模式不可用）
+void gcMarkValue(MsVM* vm, MsValue v) {
+  gcMarkSlot(vm, &v);
+}
+
+// 裸对象指针字段追踪（slot-idiom）：包装为 MsValue 槽追踪后回写
+void gcMarkObjField(MsVM* vm, MsObj** field) {
+  if (*field == NULL) {
+    return;
+  }
+  MsValue v = msValueObj(*field);
+  gcMarkSlot(vm, &v);
+  *field = v.as.obj;  // FORWARD 模式下已被改写为转发地址；MARK 模式下原值写回
+}
+
+// Cheney 槽修正（T026 Task 6 实装占位）：mode 恒 GC_MARK 时不可达，此处仅保链接
+void gcForwardSlot(MsVM* vm, MsValue* slot) {
+  MS_ASSERT(vm->heap->mode == GC_FORWARD);  // MARK 模式误入即断言（占位体不含修正逻辑）
+  (void)slot;
+}
+
+void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count) {
   for (int32_t i = 0; i < count; i++) {
-    gcMarkValue(vm, values[i]);
+    gcMarkSlot(vm, &values[i]);
   }
 }
 
 static void markRoots(MsVM* vm) {
   for (int32_t i = 0; i < vm->stackTop; i++) {
-    gcMarkValue(vm, vm->stack[i]);
+    gcMarkSlot(vm, &vm->stack[i]);
   }
-  if (vm->globals != NULL) {  // 全局表 map 对象（T015 承载；children 由 markFn 展开键值；msVmRun 前未落堆）
-    gcMarkValue(vm, msValueObj(&vm->globals->head));
-  }
-  for (MsObj* o = (MsObj*)vm->openUpvalues; o != NULL; o = (MsObj*)((MsObjUpvalue*)o)->next) {  // T018：开放链 root
-    gcMarkValue(vm, msValueObj(o));
+  // 全局表 map 对象（T015 承载；children 由 markFn 展开键值；msVmRun 前未落堆）
+  gcMarkObjField(vm, (MsObj**)&vm->globals);
+  // T018：开放链 root——link 恒指存储槽（链首字段/前驱 next）：FORWARD 模式经其逐节点重定向（栈槽地址降序不变）
+  for (MsObjUpvalue** link = &vm->openUpvalues; *link != NULL;) {
+    gcMarkObjField(vm, (MsObj**)link);
+    link = &(*link)->next;
   }
   msIcMarkRoots(vm);  // T022：IC 缓存值（Shape/Class/方法值）；ms_gc→ms_vm 符号依赖系有意——
   // 静态库符号在最终链接统一解析（上方 msValueObj 同款跨库调用），无需库间接线
   msErrorsMarkRoots(vm);  // T023：异常类缓存 + curExc + 各帧 defers 表（vm/errors.h 同款跨库）
   msModuleRegistryMarkRoots(vm);  // T024：模块注册表（module/module.h 同款跨库；ns 经 markFn 展开）
+  msInternMarkRoots(vm);  // T026：intern 表（动态 intern 的 young 串经 root 覆盖；perm 串天然不移动）
 }
 
 void gcCollectAll(MsVM* vm) {
