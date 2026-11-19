@@ -2851,8 +2851,10 @@ void msVmRunFrames(MsVM* vm) {
           vm->tryCount--;
         }
         co->defers = cur->defers;  // 接管（可为 NULL）
-        if (!gcIsYoung(vm->heap, &co->head) && cur->defers != NULL) {
-          gcCardMark(vm->heap, &co->head);  // 裸指针挂接：old 协程持 young defers list（值写屏障不含裸存）
+        if (!gcIsYoung(vm->heap, &co->head)) {
+          // old 协程：挂起栈整窗快照（young 局部 memcpy 入 stack）+ defers 裸指针挂接，
+          // 均无值写屏障覆盖 → 无条件标宿主卡
+          gcCardMark(vm->heap, &co->head);
         }
         cur->defers = NULL;        // 帧即弹——指针防双悬
         msVmCloseUpvalues(vm, &vm->stack[cur->base]);

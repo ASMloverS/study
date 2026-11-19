@@ -68,7 +68,8 @@ static bool shapeWriteSlot(MsVM* vm, MsObjInstance* inst, int32_t slot, const Ms
     }
   }
   inst->overflow->items[oi] = *v;
-  msWriteBarrier(vm, &inst->head, *v);  // T026 写屏障：溢出槽值写（宿主卡按 inst 起址）
+  // 槽物理居于 overflow list：宿主卡按 overflow 起址；inst 卡由上方挂接钩覆盖
+  msWriteBarrier(vm, &inst->overflow->head, *v);
   return true;
 }
 
@@ -90,6 +91,7 @@ bool msShapeFieldSet(MsVM* vm, MsObjInstance* inst, const MsObjString* name, con
   }
   MsValue childv;  // 转移：迁移表命中即共享
   if (msObjMapGet(inst->shape->transitions, &key, &childv) == MS_MAP_OK) {
+    // shape 全量 perm（Task 6 路由）：裸存仅指 perm 免卡——perm 林不变式（父 transitions 值屏障 + class seed root 保障可达）
     inst->shape = (MsShape*)childv.as.obj;
   } else {
     MsShape* child = shapeNew(vm, inst->shape, name);  // inst 由调用方 root：分配窗口安全

@@ -213,6 +213,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
       MsMapSlot* s = &m->slots[insert];
       s->key = *key;
       s->value = *value;
+      msWriteBarrier(vm, &m->head, *key);  // T026 写屏障：新槽键写（对象键/set 元素即键，值恒 bool）
       msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：新槽值写（同上）
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;

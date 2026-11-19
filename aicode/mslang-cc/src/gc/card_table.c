@@ -66,6 +66,9 @@ void gcCardMark(GcHeap* h, const MsObj* host) {
     r->block->cards[cardIdx >> 3] |= (ms_u8)(1u << (cardIdx & 7));
     return;
   }
+  if (cardIdx >= 128) {
+    cardIdx = 0;  // 单超尺 chunk arena 退化 cards[0] 单卡约定，同 large 块（cards[16]=128 位）
+  }
   MS_ASSERT(cardIdx < sizeof(r->arena->cards) * 8);
   r->arena->cards[cardIdx >> 3] |= (ms_u8)(1u << (cardIdx & 7));
 }
