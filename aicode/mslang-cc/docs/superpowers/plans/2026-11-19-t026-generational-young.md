@@ -315,6 +315,12 @@ range 注册：Task 2 块分配/Task 3 arena 创建时 gcRangeAdd；heapFree/块
 
 ### Task 6: young bump 路由 + minor GC + full GC 疏散（核心）
 
+> **实现期裁决（2026-11-24 用户批准，覆盖本任务下文所有"分配点内联回收"表述；详见 spec §6）：**
+> 回收仅发生在 VM 回边安全点（`gcSafepoint` 挂反向 `OP_JMP` 与 `OP_FOR_ITER` 入口——`OP_CHECK_SAFEPOINT` 编译器未发射）。
+> 分配点永不回收：young 无余量 → 溢出 old（诞生即 `gcCardMark`）+ `gcPending`；guard 只置 `gcPendingFull` 不回收不置 OOM，
+> 恒返回 false（错误掩蔽面随之消失）；OOM 在安全点 full 后仍超时置槽。压测开关 `MS_GC_STRESS` 语义改为"每安全点强制 minor +
+> from-space 投毒"。验收闸门：常规 194 全绿 + `MS_GC_STRESS=1` 194 全绿（嵌套重入面清零）。Task 7 的 CHECK_SAFEPOINT 接线随之作废。
+
 **Files:**
 - Create: `src/gc/gc_young.h`、`src/gc/gc_young.c`
 - Modify: `src/obj/obj.c`（msObjAlloc 路由）、`src/obj/obj_class.c`、`src/obj/shape.c`、`src/module/module.c`（perm 路由）、`src/obj/obj_string.c`+`src/obj/intern.c`（intern 串 perm 路由）、`src/gc/gc.c`（gcMinor/gcCollectAll/gcHeapFree/msVmAllocGuard/OOM）、`src/gc/gc.h`、`src/obj/slab.c`（guard 面）、`CMakeLists.txt`

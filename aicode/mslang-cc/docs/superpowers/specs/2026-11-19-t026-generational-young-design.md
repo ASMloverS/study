@@ -67,8 +67,11 @@ typedef struct GcBlock {
 
 ## 6. 触发与参数
 
-- young bump 越界 → minor（minor 后重试，仍不足 → 溢出 old/large）；`CHECK_SAFEPOINT` 预算尽 → young 占用 ≥ 7/8 半空间即触发 minor（分配点之外的兜底触发线）。
-- 判定口径：oldActive = oldBytes + slabBytes（可疏散部分，perm 不计）；full 触发 = oldActive ≥ heapGoal（上轮 full 存活字节 × MS_GC_GOAL，默认 2.0）或总字节（young+old+perm+slab）≥ `MS_GC_HEAP_MAX`（默认 8MB→**4GB**）；full 后总字节仍 ≥ 上限 → OOMError（vm error 置位 + 分配返回 NULL 传播）。
+- **触发（实现期裁决，2026-11-24 用户批准）：回收仅发生在 VM 回边安全点**——分配点自身永不回收。young bump 无余量 → 溢出直入 old（不移动，诞生即标卡）并置 `gcPending`；`gcSafepoint` 在反向 `OP_JMP` 与 `OP_FOR_ITER` 入口执行（处理器入口无跨操作码裸指针存活；`OP_CHECK_SAFEPOINT` 编译器未发射，故挂现成回边操作码，零编译器改动）：`gcPending` 或 young 占用 ≥ 7/8 → minor；`gcPendingFull` → full，仍超 → OOMError。
+  - 裁决依据：VM/标准库 C 代码为不移动 GC 而写，C 局部变量跨分配窗口持裸指针（压测下 32/194 测试程序失败）；安全点方案把该隐患类从构造上消除（同压测降至 6，余为有限可审计的嵌套重入点）。
+  - 语义代价（已接受）：纯 C 循环（内置/标准库/测试）内无回边不自动回收，young 满即溢出 old 待下轮 minor/full；HEAP_MAX 判定延至最近安全点（有界过冲）；C 层需主动回收时显式调 `gcMinor`/`gcCollectAll`（调用方自负其处为安全点）。
+  - 嵌套重入（生成器恢复、`__init__` 嵌套执行、带回调的内置/方法、dunder 分派、模块导入、defer 回调）使外层 C 帧悬挂于嵌套运行之下：其跨调用存活的裸指针须经 pin 修正表或调用后自 root 槽重取（压测开关 `MS_GC_STRESS`=每安全点强制 minor + from-space 投毒，为该类隐患的验证闸门）。
+- 判定口径：oldActive = oldBytes + slabBytes（可疏散部分，perm 不计）；full 触发 = oldActive ≥ heapGoal（上轮 full 存活字节 × MS_GC_GOAL，默认 2.0）或总字节（young+old+perm+slab）≥ `MS_GC_HEAP_MAX`（默认 8MB→**4GB**）；full 后总字节仍 ≥ 上限 → OOMError（安全点处置错误槽）。
 - env：`MS_GC_YOUNG_KB`（256）、`MS_GC_GOAL`（2.0）、`MS_GC_HEAP_MAX`（4294967296）。
 
 ## 7. 统计输出（MS_VM_STATS=1，stderr，msVmFree）
