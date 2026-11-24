@@ -1,5 +1,6 @@
-// 过渡版整堆 STW 标记清除（T012，23-gc.md §1 过渡形态）
-// freeFn 机制（T013）：sweep/gcHeapFree 释放对象前回调 g_freeFns，释放对象内独立分配的数据
+// GC 核心（T026）：堆生命周期（gcHeapInit env 解析/gcHeapFree 全释放）+ 标记分派（gcMarkSlot
+// MARK 态置灰；FORWARD 态分派 gc_young.c gcForwardSlot）+ root 集扫描 + pin/区间注册表面；
+// freeFn 机制（T013）：sweep/heapFree 释放对象前回调 g_freeFns，释放对象内独立分配的数据
 // （如 list items）；T015 map/set 等同型容器复用。单块分配类型（string FAM）不注册即无开销
 #include "gc/gc.h"
 

@@ -330,9 +330,11 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {
 // 150ac1d2e：免逐块 Remove）→ heapGoal 按存活重算。仅经安全点（gcSafepoint gcPendingFull
 // 分支）与显式测试/运行时调用进入——同 minor 的调度面安全契约
 
-// 死面保身预扫（两遍纪律第一遍）：非转发非锁存的 PERMANENT 对象自保复制（obj.h"跳过回收"
-// 契约，同 minor from-space 走查；children 经复扫保守保活）。复制入队复扫可将更多对象置
-// FORWARDED——free 遍必须后置于复扫之后，防"先释放后复活"的外部数组悬垂
+// young 死面保身预扫（两遍纪律第一遍）：活跃侧非转发非锁存的 PERMANENT 对象自保复制
+//（obj.h"跳过回收"契约，同 minor from-space 走查；children 经复扫保守保活）。复制入队复扫
+// 可将更多对象置 FORWARDED——free 遍必须后置于复扫之后，防"先释放后复活"的外部数组悬垂。
+// 仅限 from-space：old 链死面无此优待（保身副本落 old 后失根即死——flag 非居所契约，
+// 复审 Fix 2 钉定）
 static void keepalivePermanent(MsVM* vm, MsObj* obj) {
   if ((obj->flags & (MS_OBJ_FORWARDED | MS_OBJ_MARK)) == 0 && (obj->flags & MS_OBJ_PERMANENT) != 0) {
     (void)gcCopyOf(vm, obj);
@@ -354,29 +356,20 @@ void gcCollectAll(MsVM* vm) {
   heap->cardScanOwner = NULL;
   gcMarkRoots(vm);
   gcDrainGray(vm);
-  // (c) 死面保身预扫：dead 链 + young 活跃侧的非转发非锁存 PERMANENT（两遍纪律第一遍）
-  for (GcBlock* blk = heap->deadBlocks; blk != NULL; blk = blk->next) {
-    if (blk->large) {  // 单对象块
-      keepalivePermanent(vm, (MsObj*)blk->base);
-      continue;
-    }
-    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
-         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
-      keepalivePermanent(vm, obj);
-    }
-  }
+  // (c) young 保身预扫：活跃侧非转发非锁存 PERMANENT（两遍纪律第一遍）
   for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
        obj = (MsObj*)((ms_u8*)obj + obj->size)) {
     keepalivePermanent(vm, obj);
   }
   gcDrainGray(vm);  // 保身副本出队（重复引用经 FORWARDED 早退，不死循环）
-  // (d) large 幸存块原址回挂新链：追踪全部完成（保身复扫仍可补标 live）后方可走此步——
+  // (d) large 幸存块原址回挂新链：追踪全部完成（young 保身复扫仍可补标 live）后方可走此步——
   //     先回挂后补标会把幸存者留死链遭释放
   for (GcBlock** link = &heap->deadBlocks; *link != NULL;) {
     GcBlock* blk = *link;
     if (blk->large && blk->live) {
-      *link = blk->next;  // 摘出（对象不复制：大对象存活即整块存活）
+      *link = blk->next;    // 摘出（对象不复制：大对象存活即整块存活）
       blk->next = NULL;
+      blk->live = false;  // 存活位复位：跨 full 残留会把后续死块无条件回挂（≥32KB 永久泄漏）
       if (heap->oldBlocks == NULL) {
         heap->oldBlocks = blk;
       } else {
@@ -388,12 +381,11 @@ void gcCollectAll(MsVM* vm) {
     }
   }
   // (e) 死面 free：FORWARDED 跳过（副本接管外部数组——误释放即双重 free）；死对象释放外部
-  //     数组（list items / map slots / coroutine stack）。never 对疏散原件调 freeFn
+  //     数组（list items / map slots / coroutine stack）。never 对疏散原件调 freeFn。
+  //     large 死块无转发路径（幸存者上方已整块回挂）——单对象直收
   for (GcBlock* blk = heap->deadBlocks; blk != NULL; blk = blk->next) {
     if (blk->large) {
-      if ((((MsObj*)blk->base)->flags & MS_OBJ_FORWARDED) == 0) {  // 此位仅保身预扫可置（大对象无常规疏散）
-        gcFreeData((MsObj*)blk->base);
-      }
+      gcFreeData((MsObj*)blk->base);
       continue;
     }
     for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
@@ -438,7 +430,8 @@ void gcCollectAll(MsVM* vm) {
   }
   // (k) 注册表整体重建（裁决 150ac1d2e：不做逐块 Remove）：rangeCount 归零后按幸存链/arena
   //     重登记（登记参数镜像 gc_old.c blockNew / slab.c arenaNew）；随后死链释放内的
-  //     gcRangeRemove 对已除名地址未命中即静默 no-op
+  //     gcRangeRemove 对已除名地址未命中即静默 no-op。
+  //     已知 O(R²) 最坏面：插入有序 Add 在 GB 级块数下退化——T027 复审改批量 append + qsort
   heap->rangeCount = 0;
   for (GcBlock* blk = heap->oldBlocks; blk != NULL; blk = blk->next) {
     gcRangeAdd(heap, blk->base, blk->limit, blk, NULL);

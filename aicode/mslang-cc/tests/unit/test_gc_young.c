@@ -1,4 +1,6 @@
 // T026 分代 young GC 单测：env 解析 / bump / 复制 / 晋升 / card / 大对象 / OOM / pin / p99
+#include "run_src_drive.h"  // 须首入：_POSIX_C_SOURCE 与脚本执行驱动（runSrcHeapCap，复审 Fix 3 用例）
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -598,6 +600,91 @@ TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注�
   msVmFree(&vm);
 }
 
+// ---- 复审修正回归（里程碑 C review）----
+
+TEST(largeSurvivesOneFullNotTwo) {  // 复审 Fix 1：large 块 live 位跨 full 残留 → 死块被无条件
+  MsVM vm;                          // 回挂（≥32KB 永久泄漏 + freeFn 永不执行）；回挂时须复位
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  vm.stack = malloc(sizeof(MsValue));
+  vm.stackTop = 1;
+  vm.stack[0] = msValueNil();
+  int32_t n = (int32_t)(MS_LARGE_OBJ / sizeof(MsValue)) + 16;  // FAM > 32KB：独立 large 块
+  MsObjTuple* big = msObjTupleNew(&vm, n);
+  EXPECT(ctx, big != NULL);
+  if (big == NULL) {
+    free(vm.stack);
+    vm.stack = NULL;
+    vm.stackTop = 0;
+    msVmFree(&vm);
+    return;
+  }
+  vm.stack[0] = msValueObj(&big->head);
+  gcCollectAll(&vm);  // full #1：有根 → live 置位 → 原址回挂（回挂点复位 live）
+  EXPECT(ctx, vm.stack[0].as.obj == &big->head);  // 原址存活（large 不复制）
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)big) != NULL);
+  size_t afterFirst = h->oldBytes;
+  EXPECT(ctx, afterFirst >= (size_t)big->head.size);
+  vm.stackTop = 0;      // 失根：large 死面
+  size_t bigSize = big->head.size;  // 先存尺寸（full 后原块释放：旧址读即 UAF）
+  gcCollectAll(&vm);    // full #2：残留 live 位即无条件回挂泄漏（复位后正确整释）
+  EXPECT_EQ(ctx, 2, (long long)h->majorCount);
+  EXPECT(ctx, afterFirst - h->oldBytes >= bigSize);       // 至少让出大块尺寸
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)big) == NULL);  // 注册表重建后旧地址未命中（勿解引用：块已释放）
+  free(vm.stack);
+  vm.stack = NULL;
+  vm.stackTop = 0;
+  msVmFree(&vm);
+}
+
+TEST(permBitOldChainEvacuates) {  // 复审 Fix 2：PERMANENT 位而居 old 链（非 perm 链）——full 疏散
+  MsVM vm;                       // 复制随槽重定向（旧缺陷：MARK 锁存 + 块整释 → 槽悬垂）；失根即死
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  vm.stack = malloc(sizeof(MsValue));
+  vm.stackTop = 1;
+  TestNode* node = youngNode(&vm, 0x5EED);
+  node->head.flags |= MS_OBJ_PERMANENT;  // 测试直构：PERMANENT 位 + （随后）old 链居所
+  vm.stack[0] = msValueObj(&node->head);
+  gcMinor(&vm);
+  gcMinor(&vm);  // 两轮存活晋升 old：PERMANENT 位经 gcCopyOf 携带（obj.h 契约）
+  MsObj* oldAddr = vm.stack[0].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, oldAddr));                       // 居 old 链
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)oldAddr) != NULL);
+  EXPECT(ctx, oldAddr->flags & MS_OBJ_PERMANENT);            // 位仍在（非 perm 链居所）
+  gcCollectAll(&vm);  // 有根：门控分支——疏散复制（非锁存不动）
+  MsObj* evac = vm.stack[0].as.obj;  // root 槽重取
+  EXPECT(ctx, evac != oldAddr);                             // 换址（疏散，非 MARK 锁存）
+  EXPECT(ctx, evac->flags & MS_OBJ_PERMANENT);              // 位跨疏散携带
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)evac) != NULL);        // 新址 old 块（勿读 oldAddr：死链已释放）
+  EXPECT_EQ(ctx, 0x5EED, (long long)((TestNode*)evac)->magic);
+  vm.stackTop = 0;  // 失根：保身仅限 from-space（young）——old 链死面无此优待
+  gcCollectAll(&vm);
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);  // 回收（残留即泄漏）
+  EXPECT_EQ(ctx, 0, (long long)h->oldBytes);
+  free(vm.stack);
+  vm.stack = NULL;
+  vm.stackTop = 0;
+  msVmFree(&vm);
+}
+
+TEST(safepointOomSyncsErrLine) {  // 复审 Fix 3：回边安全点 OOM 置槽——errLine/frame->ip 同步块
+  //（vm.c OP_JMP 反向 + OP_FOR_ITER 入口）有覆盖：活数据增长越过 MS_GC_HEAP_MAX → full 后
+  // 仍超 → 回边处置错误槽；errLine 须为回边行（旧缺口：滞留 -1）
+  char saved[64];  // 先拷再改：_putenv 可使既有 getenv 指针失效（MSVC CRT 契约）
+  const char* stress = getenv("MS_GC_STRESS");
+  snprintf(saved, sizeof(saved), "%s", stress != NULL ? stress : "");
+  setEnv("MS_GC_STRESS", "");  // 受控非 stress：安全点 full/OOM 分支须可达（stress 诊断门绕行）
+  RunResult r = runSrcHeapCap("var a = []\nfor i in range(100000) {\n    a.append(str(i) * 64)\n}\n", "262144");
+  EXPECT(ctx, r.compileOk);
+  EXPECT(ctx, r.hasError);
+  EXPECT(ctx, strstr(r.err, "out of memory") != NULL);
+  EXPECT(ctx, r.errLine > 0);  // 回边行已同步（缺同步即 -1 / 陈旧值）
+  free(r.out);
+  setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -619,6 +706,9 @@ int main(int argc, char** argv) {
       heapGoalTriggersPendingFull,
       heapMaxOom,
       fullKeepsCardsConsistent,
+      largeSurvivesOneFullNotTwo,
+      permBitOldChainEvacuates,
+      safepointOomSyncsErrLine,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

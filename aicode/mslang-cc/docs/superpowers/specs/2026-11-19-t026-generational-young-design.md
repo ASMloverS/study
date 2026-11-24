@@ -62,7 +62,7 @@ typedef struct GcBlock {
 
 1. 复制阶段（FORWARD 模式，promoteAll）：roots + 脏 card 出发，存活 young 与非永久 old 全部复制到全新 old block 集（旧对象同样置 FORWARDED 修正）；perm block、slab arena 不动。
 2. 释放旧 oldBlocks/large block（freeFn 先行）、双侧 young 重置；slab arena 死 chunk 回收入池。
-3. 清 card；统计 `majorCount/majorTotalNs`；heapGoal = 存活字节 × MS_GC_GOAL。
+3. 清 card；统计 `majorCount`（`majorTotalNs` 归 Task 7 统计输出实装）；heapGoal = 存活字节 × MS_GC_GOAL。
 - 语义：`runtime.gc()`（T036 前 gcCollectAll 即路径）与 OOM 兜底共用；现存 gcCollectAll 测试语义保持（对象数下降、永久存活、freeFn 释放）。
 
 ## 6. 触发与参数
@@ -73,6 +73,8 @@ typedef struct GcBlock {
   - 嵌套重入（生成器恢复、`__init__` 嵌套执行、带回调的内置/方法、dunder 分派、模块导入、defer 回调）使外层 C 帧悬挂于嵌套运行之下：其跨调用存活的裸指针须经 pin 修正表或调用后自 root 槽重取（压测开关 `MS_GC_STRESS`=每安全点强制 minor + from-space 投毒，为该类隐患的验证闸门）。
 - 判定口径：oldActive = oldBytes + slabBytes（可疏散部分，perm 不计）；full 触发 = oldActive ≥ heapGoal（上轮 full 存活字节 × MS_GC_GOAL，默认 2.0）或总字节（young+old+perm+slab）≥ `MS_GC_HEAP_MAX`（默认 8MB→**4GB**）；full 后总字节仍 ≥ 上限 → OOMError（安全点处置错误槽）。
 - env：`MS_GC_YOUNG_KB`（256）、`MS_GC_GOAL`（2.0）、`MS_GC_HEAP_MAX`（4294967296）。
+- 首轮 pacer 下限 `MS_GC_FULL_FLOOR`（16MB）：首个 full 建立存活基线前，heapGoal 以 minor 收尾存活 × MS_GC_GOAL
+  与 16MB 取大初始化——full 不得推迟到 4GB 硬顶才首次发生（old 垃圾无界增长）。
 
 ## 7. 统计输出（MS_VM_STATS=1，stderr，msVmFree）
 

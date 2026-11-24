@@ -1,4 +1,6 @@
-// 过渡版整堆 STW 标记清除 GC（T012，23-gc.md 过渡形态；分代/并发归 T026/T027）
+// GC 核心（T026）：GcHeap 堆布局（young 双半空间/old-perm 块/slab arena/卡表/灰队/pin）+
+// 追踪与触发契约声明（gcMarkSlot 分派、msWriteBarrier、msVmAllocGuard 记账、gcSafepoint 回边回收）；
+// minor/full 实装见 gc/gc_young.c，分配器见 gc/gc_old.c
 #ifndef INCLUDE_MS_GC_GC_H_
 #define INCLUDE_MS_GC_GC_H_
 
