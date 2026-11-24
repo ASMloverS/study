@@ -21,7 +21,7 @@ GcHeap
   3. intern 串（`msInternBytes` 创建路径）→ perm block + `MS_OBJ_PERMANENT`
   4. `size > 32KB`（MS_LARGE_OBJ）→ 独立 large block（整块单对象，挂 oldBlocks）
   5. 其余 → young 当前半空间 bump（仅顶点越界检查，越界先触发 minor 再重试）
-- IC 键（Shape*/Class*/interned String*）、`ConstEntry.strObj`、`fn->owner`（→Class）因此永不变址。IC 字符串键仅来自编译期常量（msInternBytes → perm 路径）；动态 `strings.intern` 的既有 young 串原样入 intern 表（§2 root 扫描覆盖修正），不作 IC 键。
+- IC 键（Shape*/Class*/interned String*）、`ConstEntry.strObj`、`fn->owner`（→Class）因此永不变址。IC 字符串键仅来自编译期常量（msInternBytes → perm 路径）；动态 `strings.intern` 的既有 young 串经 `msInternObj` 落 **perm 副本**入表（实现期裁决：统一 perm 表不变式，保护 ConstEntry.strObj 裸指针；原串弃为垃圾，值相等语义不变；msInternMarkRoots 保留为纵深防御）。
 - `heap->objects` 全堆链表退役；old/perm block 按 `obj->size` 步进枚举，slab arena 按定长 chunk 枚举，young 按半空间活跃区枚举。`gcHeapBytes/gcHeapObjCount` 改计数器（youngBytes/oldBytes/permBytes/slabBytes + 对象数）。
 - 对象头 flags 新位：`MS_OBJ_AGE0|MS_OBJ_AGE1`（年龄 0-3，位 2-3）、`MS_OBJ_FORWARDED`（位 4；`next` 字段复用为转发目标地址）。`size` 字段语义改为"本对象占位字节数"（含头，block 步进用）。
 
