@@ -22,6 +22,8 @@ typedef enum {
 
 #define MS_SLAB_ARENA (64u * 1024u)  // arena 目标容量（T026，23-gc §1）；chunk 数 = 容量 / 定长尺寸
 
+#define MS_GC_FULL_FLOOR (16u * 1024u * 1024u)  // 首轮 pacer 基线：防 old 垃圾在首个 full 前无界增长
+
 // slab arena（T026，22 §9 + 23-gc §1）：池类定长 chunk 数组；in-use 位图供 minor 脏卡扫描
 // 排除死 chunk 与 full 回收判定；arena 整体视为 old 性质（不复制）
 typedef struct GcSlabArena {
@@ -145,17 +147,19 @@ void gcMarkRoots(MsVM* vm);
 void gcMarkChildren(MsVM* vm, MsObj* obj);
 // 类型 freeFn 分发（未注册 = 无独立数据；死对象/heapFree 释放前回调）
 void gcFreeData(MsObj* obj);
+// old/perm 块链逐对象 MARK 位清零（含 large 单对象块；full 收尾复用，gc.c 定义）
+void gcClearBlockMarks(const struct GcBlock* head);
 // pin 修正表（T026，23-gc §2）：跨 GC 持引用的 C 槽位注册，收集尾按转发指针重定向；
 // pins 非 root——对象存活性须另行保证（栈/全局/容器可达）
 void gcPinRegister(MsVM* vm, MsObj** pin);
 void gcPinUnregister(MsVM* vm, MsObj** pin);
 // 整堆回收（T026 里程碑 C 起为疏散式 full GC：gc/gc_young.c 定义）；runtime.gc() 全量路径归 T036
 void gcCollectAll(MsVM* vm);
-// 分配点 guard（msObjAlloc/msObjAllocPerm/msSlabAlloc 入口调）：总字节 >= threshold → gcCollectAll
-// 后仍超 → OOM 置错误槽；oldActive >= heapGoal → gcCollectAll（6 §触发；goal 重算归里程碑 C 疏散式
-// full——此前恒 SIZE_MAX 不触发）
-// 返回 true ⇔ 本次调用置 OOM 错误槽（full 后总量仍 ≥ HEAP_MAX）——分配方据此返回 NULL；
-// 与既有无关错误槽（hasError 已置）解耦：未超限时不干预分配（legacy 语义）
+// 分配点 guard（msObjAlloc/msObjAllocPerm/msSlabAlloc 入口调；2026-11-24 裁决）：总字节
+// （young+old+perm+slab）≥ HEAP_MAX 或 oldActive（old+slab）≥ heapGoal → 仅置 gcPendingFull——
+// 分配点只记账不回收（C 调用方跨窗口持裸指针），由最近回边安全点 gcSafepoint 执行 full，
+// full 后总量仍 ≥ HEAP_MAX 即在该处置 OOM 错误槽。恒返回 false：guard 非 OOM 置槽点
+//（返回值保留给未来分配点即时失败）；未超限时不干预分配（与既有无关错误槽解耦，legacy 语义）
 bool msVmAllocGuard(MsVM* vm);
 // 安全点（T026 触发裁决）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。
 // 分配点自身永不回收：young 满即溢出 old 并置 gcPending，由本函数在最近回边完成 minor；

@@ -121,7 +121,7 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   }
   GcHeap* heap = vm->heap;
   if (msVmAllocGuard(vm)) {  // arena 满 → 新 arena（64KB malloc 非 GC 路径）前的总量/heapGoal 检查
-    return NULL;  // guard 本次置 OOM 槽（沿构造器 NULL→OOM 传播契约）
+    return NULL;  // 前瞻（里程碑 C 后 OOM 在安全点置槽；guard 恒 false——返回值保留给未来分配点即时失败）
   }
   size_t chunkSize = heap->slabChunk[pool];
   MsObj* obj = heap->slabFree[pool];

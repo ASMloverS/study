@@ -130,8 +130,8 @@ static void blocksFreeData(const GcBlock* head) {
   }
 }
 
-// MARK 位清零走查（过渡 full 收集收尾；含 large 单对象块）
-static void clearBlockMarks(const GcBlock* head) {
+// MARK 位清零走查（full 收集收尾复用；含 large 单对象块）
+void gcClearBlockMarks(const GcBlock* head) {
   for (const GcBlock* blk = head; blk != NULL; blk = blk->next) {
     if (blk->large) {
       ((MsObj*)blk->base)->flags &= (ms_u8)~MS_OBJ_MARK;
@@ -308,32 +308,10 @@ void gcPinUnregister(MsVM* vm, MsObj** pin) {
   MS_ASSERT(false);  // 未注册指针不可除名（契约）
 }
 
-void gcCollectAll(MsVM* vm) {
-  // T026 里程碑 B 过渡形态：(1) minor 清空 young 死对象（分代路由后 young 为分配主战场）；
-  // (2) MARK 态补标记 + msSlabSweep 回收不可达 slab chunk（slabRecycle/slabHit 面持续可用）；
-  // (3) 各区 MARK 位清零（防下轮收集锁存误判）。old/large/perm 的疏散式压缩归里程碑 C 改写
-  //（本函数届时移驻 gc_young.c）
-  GcHeap* heap = vm->heap;
-  MS_ASSERT(!heap->collecting);  // D6 纪律：markFn 内不得分配（嵌套收集破坏收集态机）
-  gcMinor(vm);
-  heap->collecting = true;
-  heap->mode = GC_MARK;
-  gcMarkRoots(vm);
-  while (heap->grayCount > 0) {
-    MsObj* obj = heap->gray[--heap->grayCount];
-    gcMarkChildren(vm, obj);
-  }
-  msSlabSweep(heap);  // 在用未标记 chunk 入池（活 chunk MARK 位随 sweep 清除）
-  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
-       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
-    obj->flags &= (ms_u8)~MS_OBJ_MARK;
-  }
-  clearBlockMarks(heap->oldBlocks);
-  clearBlockMarks(heap->permBlocks);
-  heap->mode = GC_MARK;
-  heap->collecting = false;
-  heap->majorCount++;
-}
+// 整堆回收（T026 里程碑 C 起为疏散式 full GC）：实装移驻 gc/gc_young.c（gc.h 声明保留）。
+// 算法（23-gc §5）：old 链让位 deadBlocks → roots 全闭包（gcForwardSlot：young/常规 old 复制转发，
+// perm/slab/large 锁存追踪）→ large 幸存块回挂 → 死面 freeFn → slab sweep → MARK 清位 → pin 修正 →
+// 清卡 → 注册表整体重建（裁决 150ac1d2e）→ heapGoal 按存活重算。runtime.gc() 全量路径归 T036
 
 bool msVmAllocGuard(MsVM* vm) {
   // T026 触发口径：总字节（young+old+perm+slab）≥ HEAP_MAX 或 oldActive（old+slab）≥ heapGoal

@@ -439,6 +439,32 @@ TEST(nestedGcGeneratorMaterialization) {
   free(r.out);
 }
 
+TEST(filterPredicateFalseWithGcChurn) {  // T026 回归：FILTER 谓词假返回 + 谓词内 GC 搅动——slab 壳不可动
+  // 不变量（壳居 arena 恒 old；谓词嵌套运行的回边安全点 GC 移动 young 后，壳内 src/fn 槽经
+  // markFn 修正、元素 C 副本经栈槽重取——旧实现沿用副本即旧址悬垂）。假两次后真：输出恰 [30, 40]
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "var n = 0\n"
+      "func pred(x) {\n"
+      "    churn()\n"
+      "    n = n + 1\n"
+      "    return n > 2\n"
+      "}\n"
+      "print(iter([10, 20, 30, 40]).filter(pred).toList())");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "[30, 40]\n", r.out);
+  free(r.out);
+}
+
 // ---------- GC 压力（Task 7） ----------
 
 TEST(gcSuspendedReachableSurvives) {  // DoD：挂起生成器可达 → 快照/闭包跨多轮回收存活
@@ -492,6 +518,7 @@ int main(int argc, char** argv) {
       genexpCapturesOuterLocal,
       genexpMultiForDependent,
       nestedGcGeneratorMaterialization,
+      filterPredicateFalseWithGcChurn,
       gcSuspendedReachableSurvives,
       gcUnreachableCoroutinesSwept,
   };

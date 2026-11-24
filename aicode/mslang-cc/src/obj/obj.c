@@ -11,7 +11,8 @@
 MsObj* msObjAlloc(MsVM* vm, MsObjType type, size_t size) {
   size_t size16 = (size + 15) & ~(size_t)15;
   // 入口统一 guard：HEAP_MAX/heapGoal 记账对全路由生效（young 路径即四计数加比较，
-  // 便宜于逐路由重复挂点）；仅 guard 本次置 OOM 槽时沿 NULL 返回（构造器既有契约）——
+  // 便宜于逐路由重复挂点）。前瞻（里程碑 C 后 OOM 在安全点置槽；guard 恒 false——
+  // 返回值保留给未来分配点即时失败）：仅 guard 本次置 OOM 槽时沿 NULL 返回（构造器既有契约）——
   // 不读 hasError：既有无关错误槽下分配照常（legacy 语义），防构造器 OOM 译文掩蔽原始错误
   if (msVmAllocGuard(vm)) {
     return NULL;
@@ -39,10 +40,11 @@ MsObj* msObjAlloc(MsVM* vm, MsObjType type, size_t size) {
 }
 
 // perm 路由壳（T026 §1 规则 2/3）：Shape/Class/Module/intern 串直入永久块 + PERMANENT 位；
-// 同过 guard——永久分配须计入 HEAP_MAX 硬上限（full 后仍超即 OOM），故 perm 分配点亦为 GC 点
+// 同过 guard——永久分配须计入 HEAP_MAX 硬上限（full 后仍超即 OOM，安全点置槽）。
+// guard 返回值前瞻保留（未来分配点即时失败），当前恒 false
 MsObj* msObjAllocPerm(MsVM* vm, MsObjType type, size_t size) {
   if (msVmAllocGuard(vm)) {
-    return NULL;
+    return NULL;  // 前瞻（同 msObjAlloc 注记）
   }
   return gcPermAlloc(vm, type, size);
 }

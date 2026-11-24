@@ -2477,8 +2477,9 @@ void msVmRunFrames(MsVM* vm) {
         if (name == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
-        // T026：intern miss 经 guard 可触发收集——value（函数/闭包可 young）自栈槽取用，
-        // 上方取 C 局部副本即旧址（put 存旧址 / owner 写落旧址 → 该方法永久损坏）
+        // T026：嵌套运行窗口（put/push 可再入用户代码命中回边安全点——分配点自身恒不回收，
+        // 安全线由回边回收）——value（函数/闭包可 young）自栈槽取用，上方 C 局部副本即旧址
+        //（put 存旧址 / owner 写落旧址 → 该方法永久损坏）
         const MsValue* value = &vm->stack[vm->stackTop - 1];
         MsValue key = msValueObj(&name->head);
         bool ok = true;
@@ -2519,7 +2520,8 @@ void msVmRunFrames(MsVM* vm) {
           if (name == NULL) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
-          // T026：intern miss 经 guard 可触发收集——obj/value 的上方 C 局部副本即旧址，改自栈槽取用
+          // T026：嵌套运行窗口（fieldSet 可再入用户代码命中回边安全点——分配点自身恒不回收，
+          // 安全线由回边回收）——obj/value 的上方 C 局部副本即旧址，改自栈槽取用
           if (!msShapeFieldSet(vm, (MsObjInstance*)vm->stack[vm->stackTop - 2].as.obj, name,
                                &vm->stack[vm->stackTop - 1])) {
             RUNTIME_ERROR("RuntimeError: out of memory");
@@ -2736,6 +2738,12 @@ void msVmRunFrames(MsVM* vm) {
         READ_OPERAND(t);
         if (t < ip) {
           gcSafepoint(vm);  // 反向跳转即回边：GC 安全点（T026——处理器入口无跨操作码裸指针）
+          if (vm->hasError) {  // 安全点 OOM 置槽：同步顶帧行号/errLine（同 RUNTIME_ERROR 纪律），
+            frame = &vm->frames[vm->frameCount - 1];  // 不重复 raise——PRE_DISPATCH 即收口
+            frame->ip = ip;
+            vm->errLine = chunkLineAt(chunk, instrOff);
+            NEXT();
+          }
         }
         ip = t;
         NEXT();
@@ -2810,6 +2818,12 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_FOR_ITER) {  // <t exit>：有值压值；耗尽弹迭代器并跳出（协议语义等价 nil 哨兵）
         READ_OPERAND(t);
         gcSafepoint(vm);  // 每轮迭代即回边：GC 安全点（T026——处理器入口无跨操作码裸指针）
+        if (vm->hasError) {  // 安全点 OOM 置槽：同步顶帧行号/errLine（同 RUNTIME_ERROR 纪律），
+          frame = &vm->frames[vm->frameCount - 1];  // 不重复 raise——PRE_DISPATCH 即收口
+          frame->ip = ip;
+          vm->errLine = chunkLineAt(chunk, instrOff);
+          NEXT();
+        }
         MsValue it = vm->stack[vm->stackTop - 1];
         if (it.kind == MS_VAL_OBJ && it.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__next__ 协议
           MsValue r = msValueNil();

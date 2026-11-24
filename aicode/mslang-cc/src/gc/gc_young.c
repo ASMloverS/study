@@ -3,7 +3,8 @@
 // （Task 4 复审裁决：slab 构造期 young 存储免挂钩面）→ to-space 复制 / 年龄晋升 /
 // 槽修正 → 交换半空间 + 粘性卡重标（Task 5 复审 I1 裁决：槽修正后仍指 young 的
 // old/perm/slab 宿主保持脏卡，杜绝"下次 minor 失忆"）。
-// full 疏散式 gcCollectAll（里程碑 C）：全量非永久存活对象复制至全新 old 块集。
+// full 疏散式 gcCollectAll（里程碑 C，23-gc §5）：全量非永久存活对象复制至全新 old 块集
+//（young promote-all；常规 old 疏散重定位），large 幸存块原址回挂，perm/slab 锁存不动。
 #include "gc/gc_young.h"
 
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "gc/gc_old.h"
 #include "obj/obj_func.h"
 #include "obj/obj_string.h"
+#include "obj/slab.h"
 
 // 活跃半空间 bump：余量契约由调用方保证（msObjAlloc 路由越界先触发 minor 后重试）
 MsObj* gcYoungAlloc(MsVM* vm, MsObjType type, size_t size) {
@@ -72,7 +74,8 @@ static MsObj* gcCopyOf(MsVM* vm, MsObj* src) {
 }
 
 // FORWARD 模式槽修正：young 复制/转发；minor 下 old/perm/slab/large 不动；
-// fullEvac 下 perm/slab/large 置 MARK 存活（槽不变）、常规 old 疏散复制
+// fullEvac 下非 young 全量追踪——perm 链/slab/large 置 MARK 存活（槽不变）、
+// 常规 old（含 PERMANENT 位而非 perm 链居者——保身副本/测试直构）疏散复制随槽重定向
 void gcForwardSlot(MsVM* vm, MsValue* slot) {
   if (slot->kind != MS_VAL_OBJ) {
     return;
@@ -91,25 +94,25 @@ void gcForwardSlot(MsVM* vm, MsValue* slot) {
     return;  // minor：old/perm/slab/large 由脏卡 + roots + slab 扫描覆盖，槽不动
   }
   // full 疏散：非 young 全量追踪
-  if (t->flags & MS_OBJ_PERMANENT) {
-    if (!(t->flags & MS_OBJ_MARK)) {  // 追踪锁存（重复槽早退）
-      t->flags |= MS_OBJ_MARK;
-      MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, t);
-    }
-    return;  // 永久对象不复制（槽不变）
-  }
   GcRange* r = gcRangeFind(heap, (ms_u8*)t);
   if (r == NULL) {
     return;  // 防御：未注册地址（young 已上方分流，理论不可达）
   }
-  if (r->arena != NULL) {  // slab chunk：置 MARK 存活（msSlabSweep 消费回收判定）
-    if (!(t->flags & MS_OBJ_MARK)) {
+  if (r->block == NULL) {  // slab chunk：置 MARK 存活（msSlabSweep 消费回收判定；槽不变）
+    if (!(t->flags & MS_OBJ_MARK)) {  // 追踪锁存（重复槽早退）
       t->flags |= MS_OBJ_MARK;
       MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, t);
     }
     return;
   }
-  if (r->block->large) {  // 大对象：整块存活标记（不复制）
+  if (r->block->perm) {  // perm 链永久对象：不复制（槽不变；IC 键/ConstEntry 等裸指针稳定性），
+    if (!(t->flags & MS_OBJ_MARK)) {  // 经追踪保其子引用存活（perm 持有的引用不失根）
+      t->flags |= MS_OBJ_MARK;
+      MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, t);
+    }
+    return;
+  }
+  if (r->block->large) {  // 大对象：整块存活标记（不复制，槽不变）
     r->block->live = true;
     if (!(t->flags & MS_OBJ_MARK)) {
       t->flags |= MS_OBJ_MARK;
@@ -268,6 +271,14 @@ void gcMinor(MsVM* vm) {
   for (int32_t i = 0; i < heap->stickyCount; i++) {
     gcCardMark(heap, heap->sticky[i]);  // 幂等：重复宿主无害
   }
+  // 首轮 full 前 pacer 基线（23-gc §9）：heapGoal 尚为 SIZE_MAX（未历 full）时以本轮存活
+  //（old+slab+young）× goalRatio 与 MS_GC_FULL_FLOOR 取大初始化——防 old 垃圾在首个 full 前
+  // 无界增长；后续 full（gcCollectAll）按疏散后存活重算覆盖
+  if (heap->heapGoal == SIZE_MAX) {
+    double goal = (double)(heap->oldBytes + heap->slabBytes + heap->youngBytes) * heap->goalRatio;
+    size_t live = goal >= (double)SIZE_MAX ? SIZE_MAX : (size_t)goal;  // 溢出封顶
+    heap->heapGoal = live < MS_GC_FULL_FLOOR ? MS_GC_FULL_FLOOR : live;
+  }
   struct timespec tsEnd;
   timespec_get(&tsEnd, TIME_UTC);
   heap->mode = GC_MARK;
@@ -311,13 +322,165 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {
   return (unsigned long long)((double)buf[i0] + ((double)buf[i0 + 1] - (double)buf[i0]) * frac);
 }
 
+// ---- full 疏散式整堆回收（T026 里程碑 C，23-gc §5）----
+// old 链整体让位（deadBlocks）：追踪闭包内 gcOldAlloc（gcCopyOf 晋升）重建新链——young 全量
+// 晋升（promote-all，无幸存 young，to-space 不用）；常规 old 对象疏散复制（原头 FORWARDED
+// 重定向）；large 幸存块原址回挂（live 标记）；perm 链/slab arena 不动（MARK 锁存 + 追踪）。
+// 收尾：死面 freeFn → slab sweep → MARK 清位 → pin 修正 → 清卡 → 注册表整体重建（裁决
+// 150ac1d2e：免逐块 Remove）→ heapGoal 按存活重算。仅经安全点（gcSafepoint gcPendingFull
+// 分支）与显式测试/运行时调用进入——同 minor 的调度面安全契约
+
+// 死面保身预扫（两遍纪律第一遍）：非转发非锁存的 PERMANENT 对象自保复制（obj.h"跳过回收"
+// 契约，同 minor from-space 走查；children 经复扫保守保活）。复制入队复扫可将更多对象置
+// FORWARDED——free 遍必须后置于复扫之后，防"先释放后复活"的外部数组悬垂
+static void keepalivePermanent(MsVM* vm, MsObj* obj) {
+  if ((obj->flags & (MS_OBJ_FORWARDED | MS_OBJ_MARK)) == 0 && (obj->flags & MS_OBJ_PERMANENT) != 0) {
+    (void)gcCopyOf(vm, obj);
+  }
+}
+
+void gcCollectAll(MsVM* vm) {
+  GcHeap* heap = vm->heap;
+  MS_ASSERT(!heap->collecting);  // D6 纪律：markFn 内不得分配（嵌套收集破坏疏散状态机）
+  MS_ASSERT(heap->grayCount == 0);
+  heap->collecting = true;
+  heap->fullEvac = true;
+  heap->mode = GC_FORWARD;
+  // (a) 链让位：旧 old 链（含 large 块）整链判死；疏散期 gcOldAlloc 落新链（fresh）
+  heap->deadBlocks = heap->oldBlocks;
+  heap->oldBlocks = NULL;
+  heap->oldTail = NULL;
+  // (b) roots 全闭包：槽经 gcForwardSlot——young/常规 old 复制转发；perm 链/slab/large 锁存追踪
+  heap->cardScanOwner = NULL;
+  gcMarkRoots(vm);
+  gcDrainGray(vm);
+  // (c) 死面保身预扫：dead 链 + young 活跃侧的非转发非锁存 PERMANENT（两遍纪律第一遍）
+  for (GcBlock* blk = heap->deadBlocks; blk != NULL; blk = blk->next) {
+    if (blk->large) {  // 单对象块
+      keepalivePermanent(vm, (MsObj*)blk->base);
+      continue;
+    }
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
+         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      keepalivePermanent(vm, obj);
+    }
+  }
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
+       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+    keepalivePermanent(vm, obj);
+  }
+  gcDrainGray(vm);  // 保身副本出队（重复引用经 FORWARDED 早退，不死循环）
+  // (d) large 幸存块原址回挂新链：追踪全部完成（保身复扫仍可补标 live）后方可走此步——
+  //     先回挂后补标会把幸存者留死链遭释放
+  for (GcBlock** link = &heap->deadBlocks; *link != NULL;) {
+    GcBlock* blk = *link;
+    if (blk->large && blk->live) {
+      *link = blk->next;  // 摘出（对象不复制：大对象存活即整块存活）
+      blk->next = NULL;
+      if (heap->oldBlocks == NULL) {
+        heap->oldBlocks = blk;
+      } else {
+        heap->oldTail->next = blk;
+      }
+      heap->oldTail = blk;
+    } else {
+      link = &blk->next;
+    }
+  }
+  // (e) 死面 free：FORWARDED 跳过（副本接管外部数组——误释放即双重 free）；死对象释放外部
+  //     数组（list items / map slots / coroutine stack）。never 对疏散原件调 freeFn
+  for (GcBlock* blk = heap->deadBlocks; blk != NULL; blk = blk->next) {
+    if (blk->large) {
+      if ((((MsObj*)blk->base)->flags & MS_OBJ_FORWARDED) == 0) {  // 此位仅保身预扫可置（大对象无常规疏散）
+        gcFreeData((MsObj*)blk->base);
+      }
+      continue;
+    }
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
+         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      if (!(obj->flags & MS_OBJ_FORWARDED)) {
+        gcFreeData(obj);
+      }
+    }
+  }
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
+       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+    if (!(obj->flags & MS_OBJ_FORWARDED)) {
+      gcFreeData(obj);  // 死 young（半空间整体废弃，无逐对象 free）
+    }
+  }
+  // (f) young 半空间交换废弃（同 minor 纪律：疏散侧不立即复用——FORWARDED 原头与死面在侧内
+  //     保持可读，防陈旧 C 指针读点被新分配覆写）：活跃侧切至原非活跃侧（full 不用 to-space，
+  //     该侧自上次 minor 起即死面已收/全新），游标复位基址；promote-all ⇒ 无 young 幸存者
+  heap->youngFrom = heap->youngFrom == heap->youngA ? heap->youngB : heap->youngA;
+  heap->youngBump = heap->youngFrom;
+  heap->youngLimit = heap->youngFrom + heap->youngSize;
+  heap->youngBytes = 0;
+  heap->youngCount = 0;
+  // (g) old 记账重算：新链（疏散副本 + 回挂 large + 保身副本）块内 bump 差求和；死链随块释放出账
+  heap->oldBytes = 0;
+  heap->oldCount = 0;
+  for (const GcBlock* blk = heap->oldBlocks; blk != NULL; blk = blk->next) {
+    heap->oldBytes += (size_t)(blk->bump - blk->base);
+    heap->oldCount += blk->objCount;
+  }
+  // (h) slab sweep：在用未标记 chunk 入池（幸存 chunk 的 MARK 位随 sweep 清除）
+  msSlabSweep(heap);
+  // (i) MARK 清位：perm 链对象 + 回挂 large 幸存者（疏散副本 gcCopyOf 建头即清位，同走无害）
+  gcClearBlockMarks(heap->oldBlocks);
+  gcClearBlockMarks(heap->permBlocks);
+  // (j) pin 修正（pins 非 root：存活性由可达性/PERMANENT 语义另行保证）
+  for (int32_t i = 0; i < heap->pinCount; i++) {
+    MsObj* pinned = *heap->pins[i];
+    if ((pinned->flags & MS_OBJ_FORWARDED) != 0) {
+      *heap->pins[i] = pinned->next;
+    }
+  }
+  // (k) 注册表整体重建（裁决 150ac1d2e：不做逐块 Remove）：rangeCount 归零后按幸存链/arena
+  //     重登记（登记参数镜像 gc_old.c blockNew / slab.c arenaNew）；随后死链释放内的
+  //     gcRangeRemove 对已除名地址未命中即静默 no-op
+  heap->rangeCount = 0;
+  for (GcBlock* blk = heap->oldBlocks; blk != NULL; blk = blk->next) {
+    gcRangeAdd(heap, blk->base, blk->limit, blk, NULL);
+  }
+  for (GcBlock* blk = heap->permBlocks; blk != NULL; blk = blk->next) {
+    gcRangeAdd(heap, blk->base, blk->limit, blk, NULL);
+  }
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {
+    size_t chunkSize = heap->slabChunk[p];
+    if (chunkSize == 0) {
+      continue;  // 未注册池类
+    }
+    for (GcSlabArena* a = heap->slabArena[p]; a != NULL; a = a->next) {
+      ms_u8* data = (ms_u8*)(a + 1);
+      gcRangeAdd(heap, data, data + chunkSize * (size_t)a->chunkCount, NULL, a);
+    }
+  }
+  // (l) 死链释放（块内存；区间除名未命中静默）+ 清卡（幸存宿主位图归零）
+  gcBlocksFree(heap, heap->deadBlocks);
+  heap->deadBlocks = NULL;
+  gcCardsClear(heap);
+  // (m) heapGoal 按存活重算（23-gc §9：存活 × goalRatio；溢出封顶 SIZE_MAX）
+  double goal = (double)(heap->oldBytes + heap->permBytes + heap->slabBytes) * heap->goalRatio;
+  heap->heapGoal = goal >= (double)SIZE_MAX ? SIZE_MAX : (size_t)goal;
+  // (n) 收尾态
+  heap->gcPending = false;  // young 已空：溢出待收失义
+  heap->fullEvac = false;
+  heap->mode = GC_MARK;
+  heap->collecting = false;
+  heap->majorCount++;
+  MS_ASSERT(heap->grayCount == 0);
+}
+
 void gcSafepoint(MsVM* vm) {
   GcHeap* heap = vm->heap;
   if (heap->collecting) {
     return;  // 防御：收集期内不得重入（markFn 内无分配，正常不可达）
   }
   if (heap->stress) {
-    gcMinor(vm);  // 诊断压测：每个安全点皆 GC 点（其余分配点恒不回收——压测面即设计安全面）
+    gcMinor(vm);  // 诊断压测：每个安全点皆 GC 点（其余分配点恒不回收——压测面即设计安全面）。
+    // 有意不消费 gcPendingFull（诊断门）：stress 下 full/heap-goal 不经安全点触发——其执行与
+    // OOM 语义由里程碑 C 单测在受控非 stress 环境直调 gcCollectAll/gcSafepoint 验证
     return;
   }
   if (heap->gcPendingFull) {

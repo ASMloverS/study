@@ -27,7 +27,8 @@ void msErrorsMarkRoots(MsVM* vm) {
 // ---- 实例形态（T023，07 §4） ----
 
 // msg 字段读取：未声明/未置归一 nil；intern 失败 false（OOM——形态链 NULL 收口，调用方翻译）
-// T026 移动修正：inst 自栈 root——intern miss 经 guard 可触发收集，窗口后经槽重取
+// T026 移动修正：inst 自栈 root——嵌套运行窗口（安全线由回边回收；分配点自身恒不回收）
+// 窗口后经槽重取
 static bool excMsgValue(MsVM* vm, const MsObjInstance* inst, MsValue* out) {
   *out = msValueNil();
   if (!msVmPush(vm, msValueObj((MsObj*)&inst->head))) {
@@ -100,7 +101,7 @@ MsObjString* msExcReprForm(MsVM* vm, const MsObjInstance* inst, int32_t depth) {
 
 // ---- raise/unwind 核心（T023 Task 3） ----
 
-// trace 字段存在性（T026：inst 自栈 root——intern miss 经 guard 可触发收集）
+// trace 字段存在性（T026：inst 自栈 root——嵌套运行窗口安全线由回边回收；分配点恒不回收）
 bool msExcHasTrace(MsVM* vm, const MsObjInstance* inst) {
   if (!msVmPush(vm, msValueObj((MsObj*)&inst->head))) {
     return false;  // push 槽已置；视同无 trace（attach 容忍失败）

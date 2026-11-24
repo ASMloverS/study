@@ -231,7 +231,8 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
   for (int i = 0; i < 10000; i++) {
     (void)allocNode(&vm, (ms_u64)i);  // 死对象
     // T026 语义迁移：回收仅发生在 VM 回边安全点（分配点永不回收）——纯 C 循环无回边即无回收；
-    // 每轮显式过安全点建模回边：guard 置 gcPendingFull → 此处 full（young 死对象经 minor 清空）
+    // 每轮显式过安全点建模回边：guard 置 gcPendingFull → 此处疏散式 full（里程碑 C：young
+    // promote-all + old 死链整释，不再内部先行 minor）
     gcSafepoint(&vm);
     size_t now = gcHeapBytes(&vm);
     if (now > maxSeen) {
@@ -239,7 +240,10 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
     }
   }
   EXPECT(ctx, !vm.hasError);  // 死对象可收：full 后总量回落，不触 OOM
-  EXPECT(ctx, vm.heap->minorCount > 0);  // 自动触发实证
+  // 自动触发实证（配置相关路径）：缺省 young（256KB）下总量先越 HEAP_MAX → guard 置
+  // gcPendingFull → 安全点 full（majorCount）；微 young（MS_GC_YOUNG_KB=4 套件配置）下
+  // 7/8 主动线（3.5KB）先行于 4KB 阈值 → 安全点 minor 清空 young，guard 恒不越限（minorCount）
+  EXPECT(ctx, vm.heap->majorCount + vm.heap->minorCount > 0);
   EXPECT(ctx, maxSeen < 4096 + 2 * sizeof(TestNode));  // 阈值 + 单次分配余量
   EXPECT(ctx, gcHeapObjCount(&vm) < 200);
   msVmFree(&vm);

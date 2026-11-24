@@ -32,8 +32,8 @@ static void duErr(MsVM* vm, const char* fmt, ...) {
 
 bool msDunderFind(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
                   MsValue* outMethod) {
-  // T026 移动修正：inst 自栈 root——intern miss 经 guard 可触发收集，窗口后经槽重取
-  //（按值/按参传入的 C 指针跨窗即旧址）
+  // T026 移动修正：inst 自栈 root——嵌套运行窗口（调用方可再入用户代码命中回边安全点——
+  // 分配点自身恒不回收，安全线由回边回收）窗口后经槽重取（按值/按参传入的 C 指针跨窗即旧址）
   if (!msVmPush(vm, msValueObj((MsObj*)inst))) {
     return false;  // StackOverflow 槽已置（调用方按 hasError 甄别）
   }
