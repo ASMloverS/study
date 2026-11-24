@@ -397,9 +397,15 @@ TEST(mapGcKeepalive) {  // markChildren：map 根活 → list 值经 seq 链标�
   vm.stackTop--;
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));  // map + list
+  // T026 语义迁移：移动式 GC——map 与 list 的 C 指针均已失效：map 经 root 槽重取后再查；
+  // 查回副本即 list 现址（转发址金丝雀 + 类型/计数验证，断言强度保持）
+  MsObjMap* mNow = (MsObjMap*)vm.stack[0].as.obj;
+  EXPECT(ctx, (MsObj*)mNow != (MsObj*)m);  // map 自身亦已迁移（Cheney 复制）
   MsValue out = msValueNil();
-  EXPECT(ctx, msObjMapGet(m, &k, &out) == MS_MAP_OK);
-  EXPECT(ctx, ((MsObjList*)out.as.obj) == list);  // 幸存金丝雀：指针不变
+  EXPECT(ctx, msObjMapGet(mNow, &k, &out) == MS_MAP_OK);
+  EXPECT(ctx, out.as.obj != (MsObj*)list);
+  EXPECT(ctx, ((MsObj*)list)->flags & MS_OBJ_FORWARDED && ((MsObj*)list)->next == out.as.obj);
+  EXPECT(ctx, out.as.obj->type == MS_OBJ_LIST);
   EXPECT_EQ(ctx, 1, ((MsObjList*)out.as.obj)->count);
   msVmFree(&vm);
 }
@@ -592,10 +598,21 @@ TEST(setGcKeepalive) {  // setMarkChildren → 内层 map → seq 链：堆 stri
   vm.stackTop--;
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 3, gcHeapObjCount(&vm));  // set + 内层 map + string
-  EXPECT(ctx, msObjSetHas(st, &sv));
-  ms_i64 cur = msObjMapFirst(st->map);
-  const MsValue* k = cur >= 0 ? msObjMapKeyAt(st->map, cur) : NULL;
-  EXPECT(ctx, k != NULL && k->as.obj == &str->head);  // 幸存金丝雀：指针不变
+  // T026 语义迁移：移动式 GC——set 的 C 指针与键值 C 副本均失效：set 经 root 槽重取；探测键换等值
+  // 独立新串（原 sv 副本跨回收即旧址，hash 读毒值）。槽键经 seq 链槽修正指向副本（转发址金丝雀）
+  MsObjSet* stNow = (MsObjSet*)vm.stack[0].as.obj;
+  MsObjString* probe = msObjStringNew(&vm, "x", 1);
+  MsValue pv = probe != NULL ? msValueObj(&probe->head) : msValueNil();
+  EXPECT(ctx, probe != NULL && msObjSetHas(stNow, &pv));
+  ms_i64 cur = msObjMapFirst(stNow->map);
+  const MsValue* k = cur >= 0 ? msObjMapKeyAt(stNow->map, cur) : NULL;
+  EXPECT(ctx, k != NULL);
+  if (k == NULL) {
+    msVmFree(&vm);
+    return;
+  }
+  EXPECT(ctx, k->as.obj != &str->head);
+  EXPECT(ctx, ((MsObj*)str)->flags & MS_OBJ_FORWARDED && ((MsObj*)str)->next == k->as.obj);
   EXPECT_EQ(ctx, 1, ((MsObjString*)k->as.obj)->byteLen);
   EXPECT(ctx, ((MsObjString*)k->as.obj)->bytes[0] == 'x');  // 回收后内容可读
   msVmFree(&vm);
@@ -875,6 +892,10 @@ TEST(gcPressureMapsSetsTuples) {  // 小堆 200 轮混合容器：墓碑/再哈�
     t->items[1] = msValueObj(&st->head);
     EXPECT(ctx, !vm.hasError);  // 分配失败即纪律 bug（每轮核查）
     vm.stackTop -= 3;  // 本轮产物出栈不可达（槽位下轮复用）
+    // T026 语义迁移：回收仅发生在 VM 回边安全点（分配点永不回收）——纯 C 循环每轮显式过安全点
+    // 建模回边：young 占用达 7/8 即 minor（本轮死容器当场回收，不外溢 old——里程碑 B 的过渡 full
+    // 不疏散 old，外溢死对象将滞留使末尾"归零"断言失真）
+    gcSafepoint(&vm);
   }
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 0, gcHeapObjCount(&vm));  // 整堆回收后归零：无失根泄漏

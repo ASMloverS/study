@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "gc/gc.h"
 #include "obj/obj_coroutine.h"
 #include "obj/obj_func.h"
 #include "vm/call.h"
@@ -96,7 +97,11 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
   co->parkedCount = 0;
   co->state = MS_CORO_RUNNING;
   vm->callDepth++;
+  // T026：嵌套执行窗口可移动协程——经 pin 修正表随 minor 重定向（pins 非 root：执行期协程居被调槽，
+  // YIELD/RETURN 后由迭代器/调用方引用保持可达）。被调槽不可作重取源：两出口均改写为结果值
+  gcPinRegister(vm, (MsObj**)&co);
   msVmRunFrames(vm);  // YIELD 挂起退出（entry 机制）或 RETURN 耗尽
+  gcPinUnregister(vm, (MsObj**)&co);
   vm->callDepth--;
   if (vm->hasError) {
     co->state = MS_CORO_DONE;  // 出错即终态：后续 next 恒 nil（错误路径不恢复 stackTop，整场 run 废弃）

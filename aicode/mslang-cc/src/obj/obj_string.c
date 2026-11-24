@@ -13,7 +13,8 @@ static size_t runeIndexPad(ms_u32 byteLen) {
 }
 
 // 新建不可变串：一遍扫描 bytes[0..len) 同时算 FNV-1a-32/64、isAscii、charLen（坏序列按 1 字符计）
-static MsObjString* newString(MsVM* vm, const char* bytes, int32_t len) {
+// perm=T026 永久路由（intern 串）：永久块 + PERMANENT——ConstEntry.strObj 裸指针依赖其永不变址
+static MsObjString* newString(MsVM* vm, const char* bytes, int32_t len, bool perm) {
   if (len < 0) {
     return NULL;  // 长度非法视同失败（防 size_t 回绕溢出）
   }
@@ -41,8 +42,9 @@ static MsObjString* newString(MsVM* vm, const char* bytes, int32_t len) {
   }
   size_t pad = isAscii ? 0 : runeIndexPad((ms_u32)len);  // runeIndex 尾区 4 字节对齐填充
   size_t runeArea = isAscii ? 0 : ((size_t)charLen + 1) * sizeof(int32_t);
-  MsObjString* s = (MsObjString*)msObjAlloc(vm, MS_OBJ_STRING,
-                                            sizeof(MsObjString) + (size_t)len + pad + runeArea);
+  size_t total = sizeof(MsObjString) + (size_t)len + pad + runeArea;
+  MsObjString* s = (MsObjString*)(perm ? msObjAllocPerm(vm, MS_OBJ_STRING, total)
+                                       : msObjAlloc(vm, MS_OBJ_STRING, total));
   if (s == NULL) {
     return NULL;
   }
@@ -57,7 +59,12 @@ static MsObjString* newString(MsVM* vm, const char* bytes, int32_t len) {
 }
 
 MsObjString* msObjStringNew(MsVM* vm, const char* bytes, int32_t len) {
-  return newString(vm, bytes, len);
+  return newString(vm, bytes, len, false);
+}
+
+// 永久串（T026 intern 路由）：young 分配语义等价，居永久块永不变址
+MsObjString* msObjStringNewPerm(MsVM* vm, const char* bytes, int32_t len) {
+  return newString(vm, bytes, len, true);
 }
 
 // 分配纪律：源字节先拷入 malloc 缓冲，之后才经 newString 触发 GC——调用方（arithBinary）
@@ -73,7 +80,7 @@ MsObjString* msObjStringConcat(MsVM* vm, const MsObjString* a, const char* bytes
   }
   memcpy(buf, a->bytes, a->byteLen);
   memcpy(buf + a->byteLen, bytesB, (size_t)lenB);
-  MsObjString* s = newString(vm, buf, total);
+  MsObjString* s = newString(vm, buf, total, false);
   free(buf);
   return s;
 }
@@ -82,7 +89,7 @@ MsObjString* msObjStringConcat(MsVM* vm, const MsObjString* a, const char* bytes
 // 持有 C 局部而非栈 root，此序不可倒。
 MsObjString* msObjStringRepeat(MsVM* vm, const MsObjString* a, ms_i64 n) {
   if (n <= 0) {
-    return newString(vm, "", 0);
+    return newString(vm, "", 0, false);
   }
   // 除法式上限检查：等价 (i64)byteLen * n <= INT32_MAX 且免疫 i64 乘法溢出
   if (a->byteLen > 0 && n > (ms_i64)(INT32_MAX / (int32_t)a->byteLen)) {
@@ -96,7 +103,7 @@ MsObjString* msObjStringRepeat(MsVM* vm, const MsObjString* a, ms_i64 n) {
   for (ms_i64 off = 0; off < (ms_i64)total; off += a->byteLen) {
     memcpy(buf + off, a->bytes, a->byteLen);
   }
-  MsObjString* s = newString(vm, buf, total);
+  MsObjString* s = newString(vm, buf, total, false);
   free(buf);
   return s;
 }
@@ -110,7 +117,7 @@ MsObjString* msObjStringFromEscaped(MsVM* vm, const char* src, int32_t len) {
     return NULL;
   }
   int32_t decoded = msTextDecodeEscapes(src, len, buf, len + 1);
-  MsObjString* s = decoded < 0 ? NULL : newString(vm, buf, decoded);
+  MsObjString* s = decoded < 0 ? NULL : newString(vm, buf, decoded, false);
   free(buf);
   return s;
 }

@@ -48,6 +48,7 @@ typedef enum MsHashStatus {
 MsHashStatus msValueHash(const MsValue* v, ms_u64* out);
 
 MsObjMap* msObjMapNew(MsVM* vm);
+MsObjMap* msObjMapNewPerm(MsVM* vm);  // 永久 map（T026 perm 载荷路由）
 MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue);  // outValue 可 NULL
 // T022：键命中返回 ACTIVE 槽指针（IC globals 缓存；槽可随后续 put/再哈希移动，调用方按 version 失效）
 MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSlot);

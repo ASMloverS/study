@@ -504,6 +504,40 @@ TEST(runUnpackTupleRhsCountCap) {  // 星号右值元数 > 255 编译期拦截�
   free(r.out);
 }
 
+TEST(runListHigherOrderUnderNestedGc) {
+  // T026：嵌套运行窗口可移动对象——map/filter/reduce/each 的脚本回调窗口内 GC（churn 每次分配越
+  // young 7/8 线）移动接收者 list 与回调闭包：旧实现按值/按参 C 副本轮即旧址（压测下栈溢出/
+  // 输出残缺）；现每轮经 CALL_METHOD 栈槽重取
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "var lol = [[1], [2, 2], [3], [4, 4]]\n"
+      "var ident = func(x) { churn(); return x }\n"
+      "var all = func(x) { churn(); return true }\n"
+      "var pair = func(a, b) { churn(); return [len(a), len(b)] }\n"
+      "var acc = []\n"
+      "var eachFn = func(v, i) { churn(); return acc.append([len(v), i]) }\n"
+      "print(lol.map(ident))\n"
+      "print(lol.filter(all))\n"
+      "print(lol.reduce(pair))\n"
+      "lol.each(eachFn)\n"
+      "print(acc)");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx,
+               "[[1], [2, 2], [3], [4, 4]]\n[[1], [2, 2], [3], [4, 4]]\n[2, 2]\n"
+               "[[1, 0], [2, 1], [1, 2], [2, 3]]\n",
+               r.out);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   listGrowthDoubling(&ctx);
@@ -524,6 +558,7 @@ int main(void) {
   runListMethodErrors(&ctx);
   runListSortTypeError(&ctx);
   runListHigherOrderNatives(&ctx);
+  runListHigherOrderUnderNestedGc(&ctx);
   runListForIteration(&ctx);
   runListIterConcurrentModify(&ctx);
   runListIterExhaustNoError(&ctx);

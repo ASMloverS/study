@@ -9,6 +9,7 @@
 
 #include "module/module.h"
 #include "gc/gc.h"
+#include "gc/gc_young.h"
 #include "obj/obj_string.h"
 #include "test_harness.h"
 #include "vm/vm.h"
@@ -262,7 +263,7 @@ TEST(importStarRuntimeAllowed) {  // 09 §2：import * 运行时放行（脚本�
 TEST(moduleLoadUnderHeapPressure) {  // 评审 C1 回归：模块加载分配窗口 GC 纪律（fileStr 须落栈 root）
   char dir[MS_TEST_DIR_MAX];        // 40 模块顺序导入 + 成员读取，低堆压逼出标记窗口
   EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
-  char mainSrc[4096];
+  char mainSrc[8192];
   int off = snprintf(mainSrc, sizeof(mainSrc), "var total = 0\n");
   for (int i = 0; i < 40; i++) {
     char name[16];
@@ -270,19 +271,51 @@ TEST(moduleLoadUnderHeapPressure) {  // 评审 C1 回归：模块加载分配窗
     snprintf(name, sizeof(name), "m%d.ms", i);
     snprintf(body, sizeof(body), "var v = %d\nfunc get() { return v }\n", i + 1);
     EXPECT(ctx, testWriteFile(dir, name, body));
-    off += snprintf(mainSrc + off, sizeof(mainSrc) - (size_t)off, "import \"m%d\" as mi%d\ntotal = total + mi%d.get()\n",
-                    i, i, i);
+    // 每导入一行掺死串搅动：模块加载分配窗口与回收交错（T026 压测语义迁移）
+    off += snprintf(mainSrc + off, sizeof(mainSrc) - (size_t)off,
+                    "import \"m%d\" as mi%d\ntotal = total + mi%d.get()\n"
+                    "var sink%d = \"\"\nfor j in range(240) { sink%d = str(j) }\n",
+                    i, i, i, i, i);
   }
   off += snprintf(mainSrc + off, sizeof(mainSrc) - (size_t)off, "print(total)\n");
   EXPECT(ctx, off > 0 && (size_t)off < sizeof(mainSrc));
   EXPECT(ctx, testWriteFile(dir, "main.ms", mainSrc));
-  EXPECT(ctx, testSetEnv("MS_GC_HEAP_MAX", "8192"));
+  // T026 语义迁移：阈 8192 < perm 活集（模块 ns + 异常树）→ OOM-by-design；大阈 + 导入行间
+  // 死串搅动（加载窗口高频触发 minor/full），fileStr 落栈 root 的压测语义保持
+  EXPECT(ctx, testSetEnv("MS_GC_HEAP_MAX", "131072"));
   RunResult r = runMainFile(dir, "main.ms");
   EXPECT(ctx, testUnsetEnv("MS_GC_HEAP_MAX"));
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "820\n", r.out);  // 1+2+...+40
   free(r.out);
+  testRmtree(dir);
+}
+
+TEST(moduleFileStringIsPerm) {  // T026：模块 file 串走 perm 路由——模块对象 perm 且经裸指针字段 m->file
+  // 持有（不经值屏障，"perm 裸字段只指 perm"不变式）：旧实现 file 串 young，minor 移动后仅 ns 槽
+  // 被修正、m->file 即旧址（屏障标的是 ns 的卡：模块只因与 ns 同卡才被顺带复扫，整落前一张卡时悬垂）
+  char dir[MS_TEST_DIR_MAX];
+  EXPECT(ctx, testMkTempDir(dir, sizeof(dir)));
+  EXPECT(ctx, testWriteFile(dir, "m.ms", "var tag = 1\n"));
+  char fromFile[MS_TEST_DIR_MAX + 16];
+  snprintf(fromFile, sizeof(fromFile), "%s/main.ms", dir);
+  MsVM vm;
+  msVmInit(&vm);
+  MsValue mv = msValueNil();
+  EXPECT(ctx, msModuleImport(&vm, "m", 1, fromFile, &mv));
+  MsObjModule* mod = msIsModule(&mv) ? (MsObjModule*)mv.as.obj : NULL;  // 模块 perm：跨 minor 不动
+  EXPECT(ctx, mod != NULL && mod->file != NULL);
+  if (mod == NULL || mod->file == NULL) {
+    msVmFree(&vm);
+    testRmtree(dir);
+    return;
+  }
+  gcMinor(&vm);
+  EXPECT(ctx, (mod->file->head.flags & MS_OBJ_PERMANENT) != 0);  // file 串居永久块：minor 不动
+  // 内容 = 模块绝对路径（fileStr 以 abs 构建）：以 ".ms" 尾名验证载荷完好
+  EXPECT(ctx, mod->file->byteLen > 4 && memcmp(mod->file->bytes + mod->file->byteLen - 4, "m.ms", 4) == 0);
+  msVmFree(&vm);
   testRmtree(dir);
 }
 
@@ -322,6 +355,7 @@ int main(int argc, char** argv) {
       moduleFuncSeesOwnGlobals,
       importStarRuntimeAllowed,
       moduleLoadUnderHeapPressure,
+      moduleFileStringIsPerm,
       failedModuleRetriedOnNextImport,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));

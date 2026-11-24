@@ -1,13 +1,15 @@
 // 类对象族实现（T020）：构造 + GC 标记 + MRO 包含判定
 // GC 纪律（D6）：构造器多次分配（类 + 5 子表/Shape 种子 / 实例 + Shape）间借 VM 栈临时 root；
 // 载荷先全置 NULL——root 期间 GC 经 markFn 走到，children 标记逐指针判空容忍构造窗口
+// T026 perm 路由：类与其载荷子表直入永久块（IC Class* 键/fn->owner 稳定 + 构造窗口裸挂接
+// 未经值屏障——"perm 裸字段只指 perm"使卡记忆集面免挂钩即正确）
 #include "obj/obj_class.h"
 
 #include "gc/gc.h"
 #include "obj/shape.h"
 
 MsObjClass* msObjClassNew(MsVM* vm, MsObjString* name) {
-  MsObjClass* c = (MsObjClass*)msObjAlloc(vm, MS_OBJ_CLASS, sizeof(MsObjClass));
+  MsObjClass* c = (MsObjClass*)msObjAllocPerm(vm, MS_OBJ_CLASS, sizeof(MsObjClass));
   if (c == NULL) {
     return NULL;
   }
@@ -22,16 +24,16 @@ MsObjClass* msObjClassNew(MsVM* vm, MsObjString* name) {
   if (!msVmPush(vm, msValueObj(&c->head))) {  // 构造期临时 root
     return NULL;  // StackOverflow 槽已置；孤儿 c 交 GC 回收
   }
-  c->bases = msObjListNew(vm);  // 后续分配可触发 GC：c 已在栈 root，子表逐个挂入即受护
-  c->methods = msObjMapNew(vm);
-  c->statics = msObjMapNew(vm);
-  c->fieldNames = msObjListNew(vm);
-  c->fieldDefaults = msObjMapNew(vm);
-  c->seed = msShapeNewEmpty(vm);  // T022：空根 Shape（c 已 root，D6 窗口安全）
+  c->bases = msObjListNewPerm(vm);  // 后续分配可触发 GC：c 已在栈 root，子表逐个挂入即受护
+  c->methods = msObjMapNewPerm(vm);
+  c->statics = msObjMapNewPerm(vm);
+  c->fieldNames = msObjListNewPerm(vm);
+  c->fieldDefaults = msObjMapNewPerm(vm);
+  c->seed = msShapeNewEmpty(vm);  // T022：空根 Shape（c 已 root，D6 窗口安全；shape 同 perm 路由）
   vm->stackTop--;  // 弹临时 root（c 由调用方持有/转存）
   if (c->bases == NULL || c->methods == NULL || c->statics == NULL || c->fieldNames == NULL ||
       c->fieldDefaults == NULL || c->seed == NULL) {
-    return NULL;  // 失败子对象由 GC 回收（c 已挂堆链）
+    return NULL;  // 失败子对象由 GC 回收（c 已居永久块，heapFree 兜底）
   }
   return c;
 }
@@ -51,7 +53,10 @@ MsObjInstance* msObjInstanceNew(MsVM* vm, MsObjClass* klass) {
     return NULL;
   }
   // T022：类实例挂类种子（同类共享转移链）；klass==NULL（C 直构）/防御窗口 → 私有种子
-  i->shape = klass != NULL && klass->seed != NULL ? klass->seed : msShapeNewEmpty(vm);
+  MsShape* seed = klass != NULL && klass->seed != NULL ? klass->seed : msShapeNewEmpty(vm);
+  // T026：msShapeNewEmpty 经 perm guard 可触发收集——i 已栈 root，经槽重取后再挂接（写落旧址即实例永失 shape）
+  i = (MsObjInstance*)vm->stack[vm->stackTop - 1].as.obj;
+  i->shape = seed;
   vm->stackTop--;
   if (i->shape == NULL) {
     return NULL;  // 孤儿 i 交 GC 回收

@@ -54,7 +54,7 @@ TEST(excGlobalLookupRuns) {  // 端到端：LOAD_GLOBAL builtin 回查命中类�
   EXPECT(ctx, !a.hasError);
   EXPECT_STREQ(ctx, "class\n", a.out);
   free(a.out);
-  RunResult b = runSrcHeapCap("print(ValueError)", "1");  // 阈值 1B：每次分配前整堆回收
+  RunResult b = runSrcGcStress("print(ValueError)");  // T026 语义迁移：GC 压强见 runSrcGcStress
   EXPECT(ctx, b.compileOk);
   EXPECT(ctx, !b.hasError);
   EXPECT_STREQ(ctx, "<class ValueError>\n", b.out);
@@ -478,7 +478,7 @@ TEST(bareThrowReraise) {  // catch 体内裸 throw：excTemp 经 catchStack 重�
 }
 
 TEST(catchUnderHeapPressure) {  // GC 压力（1B 阈值）：MATCH_CATCH 名解析 intern 窗口内异常值栈 root
-  RunResult r = runSrcHeapCap("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch ValueError, TypeError { print(\"vt\") } catch e { print(e.msg) }\n", "1");
+  RunResult r = runSrcGcStress("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch ValueError, TypeError { print(\"vt\") } catch e { print(e.msg) }\n");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "vt\n", r.out);
@@ -631,12 +631,12 @@ TEST(rethrowErrLinePreserved) {  // M2 直证：uncaught 链尾重抛 errLine �
 }
 
 TEST(finallyUnderHeapPressure) {  // GC 压力（1B 阈值）：finally 状态机纯栈操作（无分配窗口）钉
-  RunResult a = runSrcHeapCap("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch e { print(e.msg) } finally { print(\"fin\") }\n", "1");
+  RunResult a = runSrcGcStress("func f() {\n    throw ValueError(\"x\")\n}\ntry { f() } catch e { print(e.msg) } finally { print(\"fin\") }\n");
   EXPECT(ctx, a.compileOk);
   EXPECT(ctx, !a.hasError);
   EXPECT_STREQ(ctx, "x\nfin\n", a.out);
   free(a.out);
-  RunResult b = runSrcHeapCap("func g() { try { throw ValueError(\"y\") } finally { print(\"fin\") } }\ntry { g() } catch e { print(\"caught:\" + e.msg) }\n", "1");
+  RunResult b = runSrcGcStress("func g() { try { throw ValueError(\"y\") } finally { print(\"fin\") } }\ntry { g() } catch e { print(\"caught:\" + e.msg) }\n");
   EXPECT(ctx, b.compileOk);
   EXPECT(ctx, !b.hasError);
   EXPECT_STREQ(ctx, "fin\ncaught:y\n", b.out);  // VM 直入 L_fin_body：excTemp 存取 + state=1 重抛
@@ -728,7 +728,7 @@ TEST(deferWithArgsSnapshotOrder) {  // 多实参各自注册时快照（v 两读
 }
 
 TEST(deferUnderHeapPressure) {  // GC 压力（1B 阈值）：defer 调度表经帧 root 标记常驻（Task 1 同款面）
-  RunResult r = runSrcHeapCap("func f() {\n    var s = \"payload\"\n    defer print(s)\n    return 0\n}\nf()\n", "1");
+  RunResult r = runSrcGcStress("func f() {\n    var s = \"payload\"\n    defer print(s)\n    return 0\n}\nf()\n");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "payload\n", r.out);
@@ -750,13 +750,69 @@ TEST(deferFinallyOrder) {  // defer 注册于 try 体：finally 先（try 出口
 
 TEST(deferReturnValueRooted) {  // 回归（review High）：堆对象返回值在 defer 调用 GC 窗口内保持 root
   //（OP_RETURN peek 不先弹——pop 入 C 局部即脱离 root 面，1B 堆压下被扫成悬垂指针）
-  RunResult r = runSrcHeapCap(
+  RunResult r = runSrcGcStress(
       "func mk() { return \"p\" + \"q\" }\n"
       "func f() { defer mk(); return [1, 2] }\n"
-      "var r = f()\nprint(r)\n", "1");
+      "var r = f()\nprint(r)\n");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "[1, 2]\n", r.out);
+  free(r.out);
+}
+
+TEST(deferReturnValueUnderNestedGc) {
+  // T026：嵌套运行窗口可移动对象——defer 回调窗口内 GC（churn 每次分配越 young 7/8 线）移动返回值
+  // 对象：OP_RETURN 须在回调后经栈顶 root 槽重取返回值（旧实现回写入口 peek 的 C 副本 = 旧址：
+  // 压测投毒下调用方读到毒值/倾印内存）。上例 defer 回调无回边，窗口内不触发 GC，未覆盖此路径
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "class Box {\n"
+      "    func __init__(v) { churn(); this.v = v }\n"
+      "}\n"
+      "func f() {\n"
+      "    defer churn()\n"
+      "    return [1, 2, 3]\n"
+      "}\n"
+      "func g() {\n"
+      "    defer churn()\n"
+      "    defer churn()\n"
+      "    return \"ret\"\n"
+      "}\n"
+      "func h() {\n"
+      "    defer churn()\n"
+      "    return Box(7)\n"
+      "}\n"
+      "var b = f()\n"
+      "print(b, g())\n"
+      "print(h().v)\n"
+      "func deep(n) {\n"
+      "    if n == 0 {\n"
+      "        return \"leaf\"\n"
+      "    }\n"
+      "    defer churn()\n"
+      "    return deep(n - 1)\n"
+      "}\n"
+      "print(deep(12))\n"
+      "func fail() {\n"
+      "    defer churn()\n"
+      "    throw Error(\"boom\")\n"
+      "}\n"
+      "try {\n"
+      "    fail()\n"
+      "} catch e {\n"
+      "    print(\"caught\", e.msg)\n"
+      "}");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "[1, 2, 3] ret\n7\nleaf\ncaught boom\n", r.out);
   free(r.out);
 }
 
@@ -860,9 +916,9 @@ TEST(generatorRethrowInCatchAcrossYield) {  // Task 8：inCatch 相位跨挂起�
 }
 
 TEST(generatorDeferAcrossYieldHeapPressure) {  // GC 压力（1B 阈值）：挂起期 defer 表经协程 markChildren 常驻
-  RunResult r = runSrcHeapCap(
+  RunResult r = runSrcGcStress(
       "func g() {\n    defer print(\"dd\")\n    yield 1\n    yield 2\n}\n"
-      "var it = g()\nprint(next(it))\nprint(next(it))\nprint(next(it))\n", "1");
+      "var it = g()\nprint(next(it))\nprint(next(it))\nprint(next(it))\n");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "1\n2\ndd\nnil\n", r.out);
@@ -973,6 +1029,7 @@ int main(int argc, char** argv) {
       deferUnderHeapPressure,
       deferFinallyOrder,
       deferReturnValueRooted,
+      deferReturnValueUnderNestedGc,
       deferInLoopPerIteration,
       deferSuperMethod,
       deferSpreadRejected,

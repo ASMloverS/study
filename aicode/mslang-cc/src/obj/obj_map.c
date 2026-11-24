@@ -87,6 +87,23 @@ MsObjMap* msObjMapNew(MsVM* vm) {
   return m;
 }
 
+// 永久 map（T026 perm 载荷路由：perm 容器的构造窗口裸挂接不经值屏障——载荷须同 perm）；
+// slots 数组仍为外部 calloc（随 freeFn/heapFree 释放）
+MsObjMap* msObjMapNewPerm(MsVM* vm) {
+  MsObjMap* m = (MsObjMap*)msObjAllocPerm(vm, MS_OBJ_MAP, sizeof(MsObjMap));
+  if (m == NULL) {
+    return NULL;
+  }
+  m->slots = NULL;
+  m->cap = 0;
+  m->liveCount = 0;
+  m->usedCount = 0;
+  m->seqHead = -1;
+  m->seqTail = -1;
+  m->version = 0;
+  return m;
+}
+
 // 探测（线性步进 1）：命中返回 active 槽下标（*outFound=true）；未命中 *outFound=false 且
 // *outInsert 为首个墓穴（复用免 usedCount 虚增，无墓穴则 EMPTY 落点）；满表无 EMPTY → -1
 // （负载门控下不可达，防御路径）

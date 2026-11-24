@@ -58,15 +58,17 @@ static char* absPathDup(const char* p) {
 }
 
 MsObjModule* msObjModuleNew(MsVM* vm, MsObjString* name, MsObjString* file) {
-  MsObjModule* m = (MsObjModule*)msObjAlloc(vm, MS_OBJ_MODULE, sizeof(MsObjModule));
+  MsObjModule* m = (MsObjModule*)msObjAllocPerm(vm, MS_OBJ_MODULE, sizeof(MsObjModule));  // T026 perm 路由
   if (m == NULL) {
     return NULL;
   }
+  // "perm 裸字段只指 perm"（T026）：name/file 经裸指针挂接、不经值屏障——young 串经 minor 移动后即旧址
+  MS_ASSERT(name != NULL && (name->head.flags & MS_OBJ_PERMANENT) != 0);
+  MS_ASSERT(file == NULL || (file->head.flags & MS_OBJ_PERMANENT) != 0);
   m->name = name;
   m->file = file;
   m->loading = false;
-  m->head.flags |= MS_OBJ_PERMANENT;  // 23 §7：运行期不卸载（children 仍需 root——注册表标记）
-  m->ns = msObjMapNew(vm);
+  m->ns = msObjMapNewPerm(vm);  // T026：perm 载荷（注册表 root 覆盖 + 免屏障面）
   if (m->ns == NULL) {
     return NULL;
   }
@@ -486,7 +488,10 @@ static bool finishModuleLoad(MsVM* vm, const char* abs, const char* modName, int
   } else if (!msVmPush(vm, msValueNil())) {  // GC 纪律（评审 C1）：fileStr 为普通新串，分配窗口内
     snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");  // 须在栈 root——
   } else {  // msObjModuleNew 内 msObjAlloc/msObjMapNew、dunder put 再哈希均可触发 GC
-    MsObjString* fileStr = msObjStringNew(vm, abs, (int32_t)strlen(abs));
+    // fileStr 须为 perm 串：模块对象属 perm 且经裸指针字段 m->file 持有（不经值屏障）——"perm 裸字段
+    // 只指 perm"不变式（同 obj_class.c）。T026：young 串经 minor 移动后仅 ns 槽被修正，m->file 即旧址
+    //（屏障标的是 ns 的卡：模块只因与 ns 同卡/跨入其卡才"碰巧"被复扫，整落前一张卡时永不复扫）
+    MsObjString* fileStr = msObjStringNewPerm(vm, abs, (int32_t)strlen(abs));
     MsObjModule* m = NULL;
     if (fileStr != NULL) {
       vm->stack[vm->stackTop - 1] = msValueObj(&fileStr->head);  // 占位槽即刻回填（root 生效）

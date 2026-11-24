@@ -24,7 +24,9 @@ MsShape* msShapeNewEmpty(MsVM* vm);
 
 // 字段读取：命中写 *out 返回 true；未命中 false（无错误场景）
 bool msShapeFieldGet(const struct MsObjInstance* inst, const MsObjString* name, MsValue* out);
-// 字段写入（首赋转移 Shape）；OOM 返回 false。纪律：inst 须由调用方 root（溢出/子 Shape 分配窗口）
+// 字段写入（首赋转移 Shape）；OOM 返回 false。
+// GC 纪律（T026）：函数内自建 root 组 [inst, value] 跨分配窗口（形状迁移/溢出 list），v 可指向 VM 栈槽；
+// 调用方契约：返回后不得再沿用传入的 inst 指针——inst 可已在窗口内移动，须经调用方自身 root 槽重取
 bool msShapeFieldSet(struct MsVM* vm, struct MsObjInstance* inst, const MsObjString* name, const MsValue* v);
 // 名 → 槽位（fields 命中时写 *slotOut 返回 true；IC 填充路径共用）
 bool msShapeSlotOf(const struct MsObjInstance* inst, const MsObjString* name, int32_t* slotOut);

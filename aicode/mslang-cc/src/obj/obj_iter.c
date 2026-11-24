@@ -55,36 +55,57 @@ MsObjIter* msObjIterRangeNew(MsVM* vm, ms_i64 start, ms_i64 stop, ms_i64 step) {
   return it;
 }
 
-MsObjIter* msObjIterMapNew(MsVM* vm, struct MsObjMap* m) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_MAP);
+// ---- T026 移动修正：构造族源值 root 纪律 ----
+// 壳分配（slab guard）是 GC 窗口：按值/按参传入的源引用（C 副本）跨窗即旧址——直接存入壳字段，迭代器
+// 自诞生起指向失效对象。源值先落栈 root，分配后经槽取现值再弹。
+// vals[0..n) 落栈 root（n ≤ 2）；返回 root 组基址下标，-1 = 栈溢出（槽已置，已弹净）
+static int32_t iterRoot(MsVM* vm, const MsValue* vals, int32_t n) {
+  for (int32_t i = 0; i < n; i++) {
+    if (!msVmPush(vm, vals[i])) {
+      vm->stackTop -= i;
+      return -1;
+    }
+  }
+  return vm->stackTop - n;
+}
+
+// 单源构造公共面：vals[0] 落栈 root → 分配 kind 壳 → 写入窗口后现值
+static MsObjIter* iterNewOver(MsVM* vm, ms_u8 kind, const MsValue* src) {
+  const int32_t base = iterRoot(vm, src, 1);
+  if (base < 0) {
+    return NULL;
+  }
+  MsObjIter* it = iterAlloc(vm, kind);
+  MsValue srcNow = vm->stack[base];
+  vm->stackTop -= 1;
   if (it == NULL) {
     return NULL;
   }
-  it->src = msValueObj(&m->head);  // m 由调用方 root
+  it->src = srcNow;
   return it;
+}
+
+MsObjIter* msObjIterMapNew(MsVM* vm, struct MsObjMap* m) {
+  MsValue src = msValueObj(&m->head);  // m 由调用方 root
+  return iterNewOver(vm, MS_ITER_MAP, &src);
 }
 
 MsObjIter* msObjIterSetNew(MsVM* vm, struct MsObjSet* st) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_SET);
-  if (it == NULL) {
-    return NULL;
-  }
-  it->src = msValueObj(&st->head);  // st 由调用方 root
-  return it;
+  MsValue src = msValueObj(&st->head);  // st 由调用方 root
+  return iterNewOver(vm, MS_ITER_SET, &src);
 }
 
 MsObjIter* msObjIterTupleNew(MsVM* vm, struct MsObjTuple* t) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_TUPLE);
-  if (it == NULL) {
-    return NULL;
+  MsValue src = msValueObj(&t->head);  // t 由调用方 root
+  MsObjIter* it = iterNewOver(vm, MS_ITER_TUPLE, &src);
+  if (it != NULL) {
+    it->i = 0;
   }
-  it->src = msValueObj(&t->head);  // t 由调用方 root
-  it->i = 0;
   return it;
 }
 
 MsObjIter* msObjIterReverseNew(MsVM* vm, MsValue seq) {
-  // 仅 list/string/tuple；其余返回 NULL（调用方可预校验，错误翻译自负）
+  // 仅 list/string/tuple；其余返回 NULL（调用方可预验证，错误翻译自负）
   if (seq.kind != MS_VAL_OBJ) {
     return NULL;
   }
@@ -92,81 +113,93 @@ MsObjIter* msObjIterReverseNew(MsVM* vm, MsValue seq) {
   if (t != MS_OBJ_LIST && t != MS_OBJ_STRING && t != MS_OBJ_TUPLE) {
     return NULL;
   }
-  MsObjIter* it = iterAlloc(vm, MS_ITER_REVERSE);  // seq 由调用方 root
+  ms_i64 i = 0;
+  ms_u32 version = 0;
+  if (t == MS_OBJ_LIST) {  // 初值先于分配窗口取（窗口后 seq 即旧址）
+    const MsObjList* list = (const MsObjList*)seq.as.obj;
+    i = list->count - 1;
+    version = list->version;
+  } else if (t == MS_OBJ_STRING) {
+    i = (ms_i64)((const MsObjString*)seq.as.obj)->charLen - 1;
+  } else {
+    i = (ms_i64)((const MsObjTuple*)seq.as.obj)->count - 1;
+  }
+  MsObjIter* it = iterNewOver(vm, MS_ITER_REVERSE, &seq);  // seq 由调用方 root
   if (it == NULL) {
     return NULL;
   }
-  if (t == MS_OBJ_LIST) {
-    MsObjList* list = (MsObjList*)seq.as.obj;
-    it->i = list->count - 1;
-    it->version = list->version;
-  } else if (t == MS_OBJ_STRING) {
-    it->i = (ms_i64)((const MsObjString*)seq.as.obj)->charLen - 1;
-  } else {
-    it->i = (ms_i64)((const MsObjTuple*)seq.as.obj)->count - 1;
-  }
-  it->src = seq;
+  it->i = i;
+  it->version = version;
   return it;
 }
 
 MsObjIter* msObjIterEnumerateNew(MsVM* vm, MsValue srcIter, ms_i64 start) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_ENUMERATE);
-  if (it == NULL) {
-    return NULL;
+  MsObjIter* it = iterNewOver(vm, MS_ITER_ENUMERATE, &srcIter);  // srcIter 由调用方 root
+  if (it != NULL) {
+    it->cur = start;
   }
-  it->src = srcIter;  // srcIter 由调用方 root
-  it->cur = start;
   return it;
 }
 
 MsObjIter* msObjIterZipNew(MsVM* vm, MsValue a, MsValue b, bool strict) {
+  MsValue vals[2] = {a, b};  // a/b 由调用方 root
+  const int32_t base = iterRoot(vm, vals, 2);
+  if (base < 0) {
+    return NULL;
+  }
   MsObjIter* it = iterAlloc(vm, MS_ITER_ZIP);
+  a = vm->stack[base];
+  b = vm->stack[base + 1];
+  vm->stackTop -= 2;
   if (it == NULL) {
     return NULL;
   }
-  it->src = a;  // a/b 由调用方 root
+  it->src = a;
   it->src2 = b;
   it->flags = (ms_u8)(strict ? 1 : 0);
   return it;
 }
 
-MsObjIter* msObjIterMapFnNew(MsVM* vm, MsValue srcIter, MsValue fn) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_MAPFN);
+// 适配器公共构造（map/filter）：vals = [srcIter, fn] → src/fn（二者由调用方 root）
+static MsObjIter* iterAdaptNew(MsVM* vm, ms_u8 kind, MsValue srcIter, MsValue fn) {
+  MsValue vals[2] = {srcIter, fn};
+  const int32_t base = iterRoot(vm, vals, 2);
+  if (base < 0) {
+    return NULL;
+  }
+  MsObjIter* it = iterAlloc(vm, kind);
+  srcIter = vm->stack[base];
+  fn = vm->stack[base + 1];
+  vm->stackTop -= 2;
   if (it == NULL) {
     return NULL;
   }
-  it->src = srcIter;  // srcIter/fn 由调用方 root
+  it->src = srcIter;
   it->fn = fn;
   return it;
+}
+
+MsObjIter* msObjIterMapFnNew(MsVM* vm, MsValue srcIter, MsValue fn) {
+  return iterAdaptNew(vm, MS_ITER_MAPFN, srcIter, fn);
 }
 
 MsObjIter* msObjIterFilterNew(MsVM* vm, MsValue srcIter, MsValue fn) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_FILTER);
-  if (it == NULL) {
-    return NULL;
-  }
-  it->src = srcIter;
-  it->fn = fn;
-  return it;
+  return iterAdaptNew(vm, MS_ITER_FILTER, srcIter, fn);
 }
 
 MsObjIter* msObjIterTakeNew(MsVM* vm, MsValue srcIter, ms_i64 n) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_TAKE);
-  if (it == NULL) {
-    return NULL;
+  MsObjIter* it = iterNewOver(vm, MS_ITER_TAKE, &srcIter);
+  if (it != NULL) {
+    it->cur = n;
   }
-  it->src = srcIter;
-  it->cur = n;
   return it;
 }
 
 MsObjIter* msObjIterDropNew(MsVM* vm, MsValue srcIter, ms_i64 n) {
-  MsObjIter* it = iterAlloc(vm, MS_ITER_DROP);
-  if (it == NULL) {
-    return NULL;
+  MsObjIter* it = iterNewOver(vm, MS_ITER_DROP, &srcIter);
+  if (it != NULL) {
+    it->i = n;
   }
-  it->src = srcIter;
-  it->i = n;
   return it;
 }
 
@@ -486,10 +519,17 @@ bool msIterNext(MsVM* vm, MsValue it, MsValue* out) {
         if (!msIterNext(vm, p->src, &v)) {
           return false;  // 内层耗尽/错误直通
         }
+        // T026：嵌套运行窗口可移动对象——谓词（脚本函数）运行期可命中回边 GC，v 的 C 副本跨窗即旧址；
+        // 先落栈 root，调用后经槽重取（v 作实参首压即 root，调用时刻仍新鲜）
+        if (!msVmPush(vm, v)) {
+          return false;  // StackOverflow 槽已置
+        }
         MsValue keep;
         if (!msVmCallValue(vm, &p->fn, &v, 1, &keep)) {
-          return false;  // v C 局部安全：首压即 root
+          return false;  // 错误路径不恢复 stackTop（整场 run 经 unwind 废弃）
         }
+        v = vm->stack[vm->stackTop - 1];
+        vm->stackTop--;  // 弹 v root
         if (msValueIsTruthy(&keep)) {
           *out = v;  // keep 消费后窗口内无分配：v 寄存器值安全
           return true;
@@ -528,11 +568,16 @@ bool msIterNext(MsVM* vm, MsValue it, MsValue* out) {
 }
 
 bool msIterCollectList(MsVM* vm, MsValue it, MsValue* out) {
-  // it 由调用方 root；元素逐个压栈（推进途中分配窗口内全部存活）
+  // T026：嵌套运行窗口可移动对象——推进可恢复生成器/调实例 __next__（嵌套运行命中回边即 GC）：
+  // 按值传入的迭代器 C 副本轮即旧址（次轮推进读毒值即崩）。自身先落栈 root 槽，每轮经槽下标重取
+  if (!msVmPush(vm, it)) {
+    return false;  // StackOverflow 槽已置
+  }
+  const int32_t itSlot = vm->stackTop - 1;
   int32_t startTop = vm->stackTop;
   for (;;) {
-    MsValue item;
-    if (!msIterNext(vm, it, &item)) {
+    MsValue item;  // 元素逐个压栈（推进途中分配窗口内全部存活）
+    if (!msIterNext(vm, vm->stack[itSlot], &item)) {
       if (vm->hasError) {
         return false;  // 错误：stackTop 不恢复（同 seqForm 纪律）
       }
@@ -544,5 +589,6 @@ bool msIterCollectList(MsVM* vm, MsValue it, MsValue* out) {
   }
   // 收集契约（value.c）：消费栈顶 n 个源值、返回 list（寄存器安全）；OOM/溢出置槽返回 nil
   *out = msVmCollectStackToList(vm, vm->stackTop - startTop);
+  vm->stackTop--;  // 弹迭代器 root 槽（结果已物化：此后无分配）
   return !vm->hasError;
 }

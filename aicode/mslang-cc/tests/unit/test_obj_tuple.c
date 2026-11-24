@@ -184,9 +184,15 @@ TEST(tupleGcKeepalive) {  // markChildren 递归链：list 仅经 tuple items �
   vm.stackTop--;
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));  // tuple + list
-  EXPECT_EQ(ctx, 2, t->count);
-  EXPECT(ctx, ((MsObjList*)t->items[0].as.obj) == list);  // 幸存金丝雀（误收则 UAF）
-  EXPECT_EQ(ctx, 1, ((MsObjList*)t->items[0].as.obj)->count);
+  // T026 语义迁移：移动式 GC——tuple 与 list 的 C 指针均已失效：tuple 经 root 槽重取；
+  // list 现址取自修正后的 tuple 槽（转发址金丝雀：旧头 FORWARDED 且 next 即槽内现址）
+  MsObjTuple* tNow = (MsObjTuple*)vm.stack[0].as.obj;
+  EXPECT(ctx, (MsObj*)tNow != (MsObj*)t);
+  EXPECT_EQ(ctx, 2, tNow->count);
+  MsObj* listNow = tNow->items[0].as.obj;
+  EXPECT(ctx, ((MsObj*)list)->flags & MS_OBJ_FORWARDED && ((MsObj*)list)->next == listNow);  // 幸存金丝雀
+  EXPECT(ctx, listNow->type == MS_OBJ_LIST);
+  EXPECT_EQ(ctx, 1, ((MsObjList*)listNow)->count);
   msVmFree(&vm);
 }
 

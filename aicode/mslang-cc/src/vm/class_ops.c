@@ -62,7 +62,7 @@ bool msClassBuildMro(MsVM* vm, MsObjClass* klass) {
   const char* nptr = klassName(klass, &nlen);
   int32_t nBases = klass->bases->count;
   if (nBases == 0) {  // 无基类：mro = [self]
-    MsObjList* mro = msObjListNew(vm);  // klass 已 root：分配窗口安全
+    MsObjList* mro = msObjListNewPerm(vm);  // T026 perm 载荷（挂入 perm klass；klass 已 root：分配窗口安全）
     if (mro == NULL) {
       return failOom(vm);
     }
@@ -97,6 +97,7 @@ bool msClassBuildMro(MsVM* vm, MsObjClass* klass) {
     return false;  // StackOverflow 槽已置；孤儿 seq 交 GC 回收
   }
   roots = 1;
+  const int32_t seqSlot = vm->stackTop - 1;  // seq root 槽下标（perm 分配窗口后经槽重取）
   bool ok = msObjListPush(vm, seq, msValueObj(&klass->head));  // [本类]
   for (int32_t i = nBases - 1; ok && i >= 1; i--) {  // mixin 逆序（末位 mixin 先入）
     ok = msObjListPush(vm, seq, klass->bases->items[i]);
@@ -112,13 +113,14 @@ bool msClassBuildMro(MsVM* vm, MsObjClass* klass) {
   }
   MsObjList* mro = NULL;
   if (ok) {
-    mro = msObjListNew(vm);  // seq 已在栈 root
+    mro = msObjListNewPerm(vm);  // T026 perm 载荷（挂入 perm klass）；seq 已在栈 root
     ok = mro != NULL;
     if (ok && !msVmPush(vm, msValueObj(&mro->head))) {
       vm->stackTop -= roots;
       return false;  // StackOverflow 槽已置；seq/mro 交 GC 回收
     }
     roots = 2;
+    seq = (MsObjList*)vm->stack[seqSlot].as.obj;  // T026：mro 分配窗口（perm guard）后重取（seq 可已移动）
   }
   if (ok) {
     for (int32_t i = 0; ok && i < seq->count; i++) {  // 去重保首

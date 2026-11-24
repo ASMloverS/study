@@ -2,7 +2,8 @@
 // GC 纪律（设计 §3 / T021 review）：inst 与 argv 全部先压栈 root 再做任何可分配操作
 // （intern miss 首次分配可触发 GC，调用方 C 局部 argv 在该窗口内不失根）；
 // 调用实参自 root 槽复制入 C 数组——跨 msVmCallValue 内栈扩容搬移稳定（栈指针作 argv 即悬垂）；
-// 非 moving GC 下 C 局部 MsValue 跨调用稳定，但对象存活性依赖栈 root
+// 非 moving GC 下 C 局部 MsValue 跨调用稳定，但对象存活性依赖栈 root；
+// T026：移动式 minor 下 C 局部 MsValue/裸指针跨用户代码窗口即旧址——窗口后一律经 root 槽重取
 #include "vm/dunder.h"
 
 #include <stdarg.h>
@@ -31,18 +32,27 @@ static void duErr(MsVM* vm, const char* fmt, ...) {
 
 bool msDunderFind(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
                   MsValue* outMethod) {
+  // T026 移动修正：inst 自栈 root——intern miss 经 guard 可触发收集，窗口后经槽重取
+  //（按值/按参传入的 C 指针跨窗即旧址）
+  if (!msVmPush(vm, msValueObj((MsObj*)inst))) {
+    return false;  // StackOverflow 槽已置（调用方按 hasError 甄别）
+  }
   MsObjString* n = msInternBytes(vm, name, (int32_t)nameLen);  // 永久代：命中纯哈希无分配
+  bool found = false;
   if (n == NULL) {
     duErr(vm, "RuntimeError: out of memory");
-    return false;
+  } else {
+    MsValue m;
+    bool isMethod;
+    // 字段/静态值命中不算 dunder（06 §5）
+    found = msInstanceFindAttr((const MsObjInstance*)vm->stack[vm->stackTop - 1].as.obj, n, &m, &isMethod) &&
+            isMethod && msIsCallableObj(&m);
+    if (found) {
+      *outMethod = m;
+    }
   }
-  MsValue m;
-  bool isMethod;
-  if (!msInstanceFindAttr(inst, n, &m, &isMethod) || !isMethod || !msIsCallableObj(&m)) {
-    return false;  // 字段/静态值命中不算 dunder（06 §5）
-  }
-  *outMethod = m;
-  return true;
+  vm->stackTop--;  // 弹 inst root
+  return found;
 }
 
 MsDuStatus msDunderInvoke(MsVM* vm, const MsObjInstance* inst, const char* name, size_t nameLen,
@@ -99,12 +109,9 @@ bool msDunderEqual(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
     *out = true;
     return true;
   }
-  if (!msVmPush(vm, *a) || !msVmPush(vm, *b)) {  // root：深递归 __eq__ 窗口内两操作数可达
-    return false;  // StackOverflow 槽已置（错误路径整场废弃，不恢复 stackTop）
-  }
-  bool ok = msValueEqualVm(vm, a, b, out);  // 传原始指针（C 局部稳定；栈槽地址会随扩容搬移悬垂）
-  vm->stackTop -= 2;  // 弹 root 对（嵌套 push/pop 均在本对之上）
-  return ok;
+  // T026：嵌套运行窗口可移动对象——公共面内 a/b 先落栈 root 槽再递归（深相等期间两操作数可达；
+  // 调用方存储可为 C 局部/栈内指针，跨 __eq__ 窗口即旧址，不可透传）
+  return msValueEqualVm(vm, a, b, out);
 }
 
 MsDuStatus msDunderOrder(MsVM* vm, MsDuCmp k, const MsValue* a, const MsValue* b, bool* out) {
@@ -193,7 +200,8 @@ static bool duHashKey(MsVM* vm, const MsValue* key, ms_u64* out, bool* unhashabl
     return false;
   }
   MsValue r = msValueNil();
-  if (msDunderInvoke(vm, inst, "__hash__", 8, NULL, 0, &r) != MS_DU_OK) {
+  // T026：key 须为 root 槽（契约）——上方查找窗口可移动其实例，经槽重取现址
+  if (msDunderInvoke(vm, (const MsObjInstance*)key->as.obj, "__hash__", 8, NULL, 0, &r) != MS_DU_OK) {
     return false;  // 用户错误槽已置
   }
   if (r.kind == MS_VAL_I64) {
@@ -226,15 +234,20 @@ typedef enum { DU_MAP_GET = 0, DU_MAP_PUT, DU_MAP_REMOVE } DuMapKind;
 // 每次用户窗口后校验快照（cap/usedCount/槽 state+hash+占据者身份），失守整体重启（不设上限，同 CPython）；
 // 记录墓穴提交前复验（窗口内复用即重启）。key/value 须由调用方 root（OP peek 栈槽/natives args/
 // 容器内部）——本函数不再压栈
-static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value, MsValue* outOld,
-                       DuMapKind kind) {
+// root 组体：基址 root 处 [map, key(, value)]（mapOpVm 压栈）——__hash__/__eq__ 用户窗口可
+// 触发 GC（对象移动）或值栈扩容，窗口后一律经下标重取（C 指针旧址即悬垂；下标跨搬移稳定）
+static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind kind) {
+  const bool put = kind == DU_MAP_PUT;
   ms_u64 hash = 0;
   bool unhashable = false;
-  if (!duHashKey(vm, key, &hash, &unhashable)) {
+  if (!duHashKey(vm, &vm->stack[root + 1], &hash, &unhashable)) {
     return MS_MAP_UNHASHABLE;  // 用户错误：hasError 已置（调用方先查）
   }
+  MsObjMap* m = (MsObjMap*)vm->stack[root].as.obj;  // hash 窗口后重取（m 可被移动）
+  const MsValue* key = &vm->stack[root + 1];        // 槽内指针已被 GC 槽修正
+  const MsValue* value = put ? &vm->stack[root + 2] : NULL;
   for (;;) {
-    if (kind == DU_MAP_PUT && !msMapEnsureRoom(vm, m)) {
+    if (put && !msMapEnsureRoom(vm, m)) {
       return MS_MAP_OOM;
     }
     if (m->cap == 0) {
@@ -263,9 +276,24 @@ static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue*
         }
       } else if (s->hash == hash) {
         MsValue sk = s->key;  // 拷贝：__eq__ 内再哈希可迁/清槽载荷
+        // T026：嵌套运行窗口可移动对象——sk 落栈 root：下方占据者身份复验须与 GC 槽修正同步
+        //（C 副本不随移动前移 → 窗口内 GC 移动槽键后，活键被误判"占据者被换"而整体重启：
+        // 用户 __hash__/__eq__ 白跑一轮，压测下每个含回边的 __eq__ 皆如此）
+        if (!msVmPush(vm, sk)) {
+          return MS_MAP_OOM;  // StackOverflow 槽已置（沿 OOM 通道上抛）
+        }
         bool eq = false;
-        if (!msDunderEqual(vm, &sk, key, &eq)) {
+        if (!msDunderEqual(vm, &vm->stack[vm->stackTop - 1], key, &eq)) {
+          vm->stackTop--;  // 弹 sk root（错误路径对称收口）
           return MS_MAP_UNHASHABLE;  // hasError 已置
+        }
+        sk = vm->stack[vm->stackTop - 1];  // 窗口后经槽重取
+        vm->stackTop--;                     // 弹 sk root
+        // T026 移动修正：__eq__ 用户窗口可触发 GC/栈扩容——map/key/value 经 root 槽重取
+        m = (MsObjMap*)vm->stack[root].as.obj;
+        key = &vm->stack[root + 1];
+        if (put) {
+          value = &vm->stack[root + 2];
         }
         if (m->cap != cap0 || m->usedCount != used0 || m->slots[idx].state != MS_MSS_ACTIVE ||
             m->slots[idx].hash != hash || m->slots[idx].key.kind != sk.kind ||
@@ -348,6 +376,27 @@ static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue*
     }
     return MS_MAP_NOENT;
   }
+}
+
+// T026 root 组入口：[map, key(, value)] 先落栈——__hash__/__eq__ 用户窗口可触发 GC，C 形参与
+// 调用方局部皆旧址；窗口后经 root 槽重取（mapOpRooted 内完成）。outOld 写回发生在无窗口区
+static MsMapOp mapOpVm(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value, MsValue* outOld,
+                       DuMapKind kind) {
+  const bool put = kind == DU_MAP_PUT;
+  if (!msVmPush(vm, msValueObj(&m->head))) {
+    return MS_MAP_OOM;  // StackOverflow 槽已置（沿 OOM 通道上抛）
+  }
+  if (!msVmPush(vm, *key)) {
+    vm->stackTop--;
+    return MS_MAP_OOM;
+  }
+  if (put && !msVmPush(vm, *value)) {
+    vm->stackTop -= 2;
+    return MS_MAP_OOM;
+  }
+  MsMapOp ret = mapOpRooted(vm, vm->stackTop - (put ? 3 : 2), outOld, kind);
+  vm->stackTop -= put ? 3 : 2;  // 弹 root 组
+  return ret;
 }
 
 MsMapOp msDunderMapGet(MsVM* vm, const MsObjMap* m, const MsValue* key, MsValue* outValue) {

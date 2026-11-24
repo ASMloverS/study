@@ -1013,26 +1013,30 @@ MsBigErr msBigPow(MsVM* vm, const MsBigView* a, ms_i64 exp, MsObjBigInt** out) {
     return MS_BIG_OOM;
   }
   ms_i64 k = exp;
+  // T026：r/base 已居 root 槽 mark/mark+1，而 bigFromViewCopy 与各 mulObjects 皆为分配窗口——C 局部
+  // r/base 跨窗即旧址（读其 limbs 即垃圾位长）；循环内一律经槽重取
   while (k > 0 && e == MS_BIG_OK) {
     if ((k & 1) != 0) {
-      e = mulObjects(vm, r, base, &r);
+      e = mulObjects(vm, (MsObjBigInt*)vm->stack[mark].as.obj, (MsObjBigInt*)vm->stack[mark + 1].as.obj, &r);
       if (e == MS_BIG_OK) {
-        vm->stack[mark] = msValueObj(&r->head);
+        vm->stack[mark] = msValueObj(&r->head);  // r 刚返回未历窗口
       }
     }
     k >>= 1;
     if (k > 0 && e == MS_BIG_OK) {
-      e = mulObjects(vm, base, base, &base);
+      e = mulObjects(vm, (MsObjBigInt*)vm->stack[mark + 1].as.obj, (MsObjBigInt*)vm->stack[mark + 1].as.obj,
+                     &base);
       if (e == MS_BIG_OK) {
         vm->stack[mark + 1] = msValueObj(&base->head);
       }
     }
   }
+  MsObjBigInt* result = (MsObjBigInt*)vm->stack[mark].as.obj;  // 终值现址（弹栈前读取）
   vm->stackTop = mark;
   if (e != MS_BIG_OK) {
     return e;
   }
-  *out = r;
+  *out = result;
   return MS_BIG_OK;
 }
 

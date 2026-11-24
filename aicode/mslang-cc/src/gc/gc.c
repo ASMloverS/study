@@ -5,12 +5,14 @@
 
 #include <errno.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/common.h"
 #include "gc/card_table.h"
 #include "gc/gc_old.h"
+#include "gc/gc_young.h"
 #include "module/module.h"
 #include "obj/obj_func.h"
 #include "obj/obj_map.h"
@@ -35,9 +37,6 @@ void gcSetFreeFn(MsObjType type, FreeDataFn fn) {
 }
 
 void gcHeapInit(GcHeap* heap) {
-  heap->objects = NULL;
-  heap->bytes = 0;
-  heap->count = 0;
   heap->threshold = MS_GC_HEAP_MAX_DEFAULT;
   const char* env = getenv("MS_GC_HEAP_MAX");  // 先行尊重（T012 §2）：十进制字节数
   if (env != NULL && env[0] != '-') {  // 负数/溢出/尾随垃圾/0 一律回落默认
@@ -50,6 +49,10 @@ void gcHeapInit(GcHeap* heap) {
   }
   const char* slabEnv = getenv("MS_SLAB_OFF");  // T022 调试开关：非空置位（缺省 false）
   heap->slabOff = slabEnv != NULL && slabEnv[0] != '\0';
+  // 诊断压测开关（T026）：非空置位——每分配点强制 minor + 失效 from-space 载荷投毒（gc_young.c）
+  const char* stressEnv = getenv("MS_GC_STRESS");
+  heap->stress = stressEnv != NULL && stressEnv[0] != '\0';
+  heap->gcPending = heap->gcPendingFull = false;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
@@ -83,8 +86,8 @@ void gcHeapInit(GcHeap* heap) {
   heap->oldBlocks = heap->oldTail = NULL;
   heap->permBlocks = heap->permTail = NULL;
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
-  heap->oldCount = heap->permCount = 0;
-  heap->mode = GC_MARK;  // 分代机制接管前维持标记清除（T026 后续任务切换）
+  heap->oldCount = heap->permCount = heap->slabCount = 0;
+  heap->mode = GC_MARK;  // 收集期外恒 MARK（收集入口置 FORWARD）
   heap->fullEvac = false;
   heap->ranges = NULL;  // T026：区间注册表空基（块/arena 创建时登记）
   heap->rangeCount = heap->rangeCap = 0;
@@ -113,16 +116,40 @@ void gcHeapInit(GcHeap* heap) {
   }
 }
 
-void gcHeapFree(GcHeap* heap) {
-  MsObj* obj = heap->objects;
-  while (obj != NULL) {
-    MsObj* next = obj->next;
-    FreeDataFn freeFn = g_freeFns[obj->type];
-    if (freeFn != NULL) {
-      freeFn(obj);  // 先释放对象内独立数据（如 list items）
+// old/perm 块链逐对象 freeFn（释放外部数组；块本体随后 gcBlocksFree 整链释放）
+static void blocksFreeData(const GcBlock* head) {
+  for (const GcBlock* blk = head; blk != NULL; blk = blk->next) {
+    if (blk->large) {  // 单对象块
+      gcFreeData((MsObj*)blk->base);
+      continue;
     }
-    free(obj);
-    obj = next;
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
+         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      gcFreeData(obj);
+    }
+  }
+}
+
+// MARK 位清零走查（过渡 full 收集收尾；含 large 单对象块）
+static void clearBlockMarks(const GcBlock* head) {
+  for (const GcBlock* blk = head; blk != NULL; blk = blk->next) {
+    if (blk->large) {
+      ((MsObj*)blk->base)->flags &= (ms_u8)~MS_OBJ_MARK;
+      continue;
+    }
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
+         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      obj->flags &= (ms_u8)~MS_OBJ_MARK;
+    }
+  }
+}
+
+void gcHeapFree(GcHeap* heap) {
+  // young 活跃侧步进 freeFn（对象自持外部数组：items/slots 等）；半空间整体废弃免逐对象 free，
+  // 非活跃侧自上次 minor 起即空（T026 分代布局）
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
+       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+    gcFreeData(obj);
   }
   free(heap->gray);
   for (int p = 0; p < MS_SLAB_COUNT; p++) {  // T026：arena 整体释放（chunk 不可独立 free；free-list 头随之失效清空）
@@ -136,9 +163,6 @@ void gcHeapFree(GcHeap* heap) {
     }
     heap->slabArena[p] = heap->slabArenaTail[p] = NULL;
   }
-  heap->objects = NULL;
-  heap->bytes = 0;
-  heap->count = 0;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
@@ -149,7 +173,9 @@ void gcHeapFree(GcHeap* heap) {
   heap->youngFrom = heap->youngBump = heap->youngLimit = NULL;
   heap->youngSize = heap->youngBytes = 0;
   heap->youngCount = 0;
-  gcBlocksFree(heap, heap->oldBlocks);  // old/perm 块链整链释放（块内对象暂无外部数据；freeFn 遍历归 Task 6）
+  blocksFreeData(heap->oldBlocks);  // old/perm 对象外部数组先释放（list items/map slots 等）
+  blocksFreeData(heap->permBlocks);
+  gcBlocksFree(heap, heap->oldBlocks);  // 块链整链释放 + 区间除名
   gcBlocksFree(heap, heap->permBlocks);
   MS_ASSERT(heap->rangeCount == 0);  // 块/arena 全数除名后注册表必空（防悬挂区间）
   free(heap->ranges);
@@ -157,9 +183,10 @@ void gcHeapFree(GcHeap* heap) {
   heap->rangeCount = heap->rangeCap = 0;
   heap->oldBlocks = heap->oldTail = heap->permBlocks = heap->permTail = NULL;
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
-  heap->oldCount = heap->permCount = 0;
+  heap->oldCount = heap->permCount = heap->slabCount = 0;
   heap->mode = GC_MARK;
   heap->fullEvac = false;
+  heap->gcPending = heap->gcPendingFull = false;
   free(heap->pins);  // pin 修正表（槽位属调用方，仅释放数组）
   heap->pins = NULL;
   heap->pinCount = heap->pinCap = 0;
@@ -174,9 +201,15 @@ void gcHeapFree(GcHeap* heap) {
   heap->minorNsCount = 0;
 }
 
-size_t gcHeapBytes(const MsVM* vm) { return vm->heap->bytes; }
+size_t gcHeapBytes(const MsVM* vm) {
+  const GcHeap* h = vm->heap;
+  return h->youngBytes + h->oldBytes + h->permBytes + h->slabBytes;  // 四计数汇总（T026 §1）
+}
 
-int32_t gcHeapObjCount(const MsVM* vm) { return vm->heap->count; }
+int32_t gcHeapObjCount(const MsVM* vm) {
+  const GcHeap* h = vm->heap;
+  return h->youngCount + h->oldCount + h->permCount + h->slabCount;
+}
 
 // ---- 标记清除（root = 栈 + 全局表；模块帧值栈即整个栈，无 native 帧）----
 
@@ -276,40 +309,41 @@ void gcPinUnregister(MsVM* vm, MsObj** pin) {
 }
 
 void gcCollectAll(MsVM* vm) {
+  // T026 里程碑 B 过渡形态：(1) minor 清空 young 死对象（分代路由后 young 为分配主战场）；
+  // (2) MARK 态补标记 + msSlabSweep 回收不可达 slab chunk（slabRecycle/slabHit 面持续可用）；
+  // (3) 各区 MARK 位清零（防下轮收集锁存误判）。old/large/perm 的疏散式压缩归里程碑 C 改写
+  //（本函数届时移驻 gc_young.c）
   GcHeap* heap = vm->heap;
-  MS_ASSERT(!heap->collecting);  // markFn 内再分配触发嵌套回收会在 drain/sweep 中途破坏链表（T013+ 扩展点纪律）
+  MS_ASSERT(!heap->collecting);  // D6 纪律：markFn 内不得分配（嵌套收集破坏收集态机）
+  gcMinor(vm);
   heap->collecting = true;
+  heap->mode = GC_MARK;
   gcMarkRoots(vm);
-  while (heap->grayCount > 0) {  // 迭代 worklist（灰队列方向；防爆栈）
+  while (heap->grayCount > 0) {
     MsObj* obj = heap->gray[--heap->grayCount];
     gcMarkChildren(vm, obj);
   }
-  MsObj** link = &heap->objects;
-  while (*link != NULL) {  // sweep：摘白释放，黑/永久保留
-    MsObj* obj = *link;
-    if (obj->flags & (MS_OBJ_MARK | MS_OBJ_PERMANENT)) {
-      obj->flags &= (ms_u8)~MS_OBJ_MARK;
-      link = &obj->next;
-      continue;
-    }
-    *link = obj->next;
-    heap->bytes -= obj->size;
-    heap->count--;
-    FreeDataFn freeFn = g_freeFns[obj->type];
-    if (freeFn != NULL) {
-      freeFn(obj);  // 白对象释放前先释放对象内独立数据（如 list items）
-    }
-    if (!msSlabRecycle(heap, obj)) {  // 链表对象兜底判定（arena chunk 不入链表，此分支恒非池类 → 真 free）
-      free(obj);
-    }
+  msSlabSweep(heap);  // 在用未标记 chunk 入池（活 chunk MARK 位随 sweep 清除）
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
+       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+    obj->flags &= (ms_u8)~MS_OBJ_MARK;
   }
-  msSlabSweep(heap);  // T026：arena 死 chunk 回收（slab 对象不挂链表，in-use 位图为枚举面）
+  clearBlockMarks(heap->oldBlocks);
+  clearBlockMarks(heap->permBlocks);
+  heap->mode = GC_MARK;
   heap->collecting = false;
+  heap->majorCount++;
 }
 
-void msVmAllocGuard(MsVM* vm) {
-  // 固定阈值无退避：活集贴近阈值时每次分配都触发整堆回收（平方退化）；heapGoal 增长策略归 T026/T027
-  if (vm->heap->bytes >= vm->heap->threshold) {
-    gcCollectAll(vm);
+bool msVmAllocGuard(MsVM* vm) {
+  // T026 触发口径：总字节（young+old+perm+slab）≥ HEAP_MAX 或 oldActive（old+slab）≥ heapGoal
+  // 即置 gcPendingFull——分配点只记账不回收（C 调用方跨窗口持裸指针），由最近回边安全点
+  // gcSafepoint 执行 full；full 后仍超 HEAP_MAX 即在该处置 OOM 错误槽。
+  // 恒返回 false：guard 不再是 OOM 置槽点（错误掩蔽面随之消失——hasError 与分配解耦）
+  GcHeap* heap = vm->heap;
+  size_t total = heap->youngBytes + heap->oldBytes + heap->permBytes + heap->slabBytes;
+  if (total >= heap->threshold || heap->oldBytes + heap->slabBytes >= heap->heapGoal) {
+    heap->gcPendingFull = true;
   }
+  return false;
 }

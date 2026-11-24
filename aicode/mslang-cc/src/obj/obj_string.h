@@ -30,6 +30,8 @@ typedef struct MsObjString {
 
 // 运行时新建（拷贝 bytes；不 intern）
 MsObjString* msObjStringNew(MsVM* vm, const char* bytes, int32_t len);
+// 永久串（T026 intern 路由）：永久块 + PERMANENT，永不变址（ConstEntry.strObj 裸指针依赖）
+MsObjString* msObjStringNewPerm(MsVM* vm, const char* bytes, int32_t len);
 // 拼接（a + bytes[0..lenB)）；失败（长度溢出/分配失败）返回 NULL
 MsObjString* msObjStringConcat(MsVM* vm, const MsObjString* a, const char* bytesB, int32_t lenB);
 // 重复 n 次（n <= 0 返回空串）；失败返回 NULL

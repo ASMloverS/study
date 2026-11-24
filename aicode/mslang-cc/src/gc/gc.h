@@ -39,13 +39,10 @@ struct GcRange;  // 地址区间注册表项（T026 定义于 gc/card_table.h；
 typedef enum { GC_MARK, GC_FORWARD } GcMode;  // 追踪模式（T026）：标记清除 / 复制转发
 
 typedef struct GcHeap {
-  MsObj* objects;    // 全堆链表头（头插）
-  size_t bytes;      // 在堆字节数（分配量 - 回收量）
-  int32_t count;     // 在堆对象数
   size_t threshold;  // 触发全量回收阈值（MS_GC_HEAP_MAX 或缺省 4G，23-gc §9）
-  MsObj** gray;      // 标记 worklist（容量跨次复用；23-gc §4 灰队列方向）
+  MsObj** gray;      // 标记 worklist（容量跨次复用；23-gc §4 灰队列方向；FORWARD 期兼作扫描队列）
   int32_t grayCount, grayCap;
-  bool collecting;   // gcCollectAll 进行中：嵌套重入守卫
+  bool collecting;   // gcCollectAll/gcMinor 进行中：嵌套重入守卫
   void* slabFree[MS_SLAB_COUNT];  // 池头（块首字 = next 指针）
   // 口径注记：slab 三计数无条件累加（非 MS_VM_STATS 门控）——池操作本已廉价，门控徒增分支
   ms_u64 slabHit[MS_SLAB_COUNT];      // 池弹出复用
@@ -68,6 +65,7 @@ typedef struct GcHeap {
   GcSlabArena* slabArenaTail[MS_SLAB_COUNT];  // arena 尾（bump 追加侧）
   size_t slabChunk[MS_SLAB_COUNT];            // 定长 chunk 尺寸（= 池类 sizeof；gcSlabInit 填充）
   size_t slabBytes;                          // slab arena 在用字节（oldActive 组成；回收对称递减）
+  int32_t slabCount;                         // slab 在用 chunk 数（gcHeapObjCount 组成）
   GcMode mode;                 // 追踪模式（gcMarkSlot 分派；MARK=标记清除）
   bool fullEvac;               // FORWARD 模式下是否疏散 old（full GC）
   struct GcRange* ranges;      // 地址区间注册表（T026 Task 5：块/arena 创建登记；gc/card_table.h 定义）
@@ -85,6 +83,9 @@ typedef struct GcHeap {
   int minorNsCount;
   size_t heapGoal;             // full 触发目标（上轮存活 × goalRatio）
   double goalRatio;            // MS_GC_GOAL（缺省 2.0）
+  bool stress;                 // 诊断开关：env MS_GC_STRESS——安全点强制 minor + 失效 from-space 载荷投毒
+  bool gcPending;              // young 溢出待收（分配点不回收：置位后由最近安全点 gcSafepoint 执行 minor）
+  bool gcPendingFull;          // HEAP_MAX/heapGoal 待处理（安全点处 full；仍超即 OOM）
 } GcHeap;
 
 // young 活跃半空间判定（T026，22 §2）：slab/old/large/perm 对象恒 false——天然免复制
@@ -148,14 +149,22 @@ void gcFreeData(MsObj* obj);
 // pins 非 root——对象存活性须另行保证（栈/全局/容器可达）
 void gcPinRegister(MsVM* vm, MsObj** pin);
 void gcPinUnregister(MsVM* vm, MsObj** pin);
-// 整堆 STW 标记清除（root = 栈 + 全局表）；保留为 runtime.gc() 全量路径（归 T036）
+// 整堆回收（T026 里程碑 C 起为疏散式 full GC：gc/gc_young.c 定义）；runtime.gc() 全量路径归 T036
 void gcCollectAll(MsVM* vm);
-// 分配点 guard：bytes >= threshold → gcCollectAll（msObjAlloc 调用）
-void msVmAllocGuard(MsVM* vm);
+// 分配点 guard（msObjAlloc/msObjAllocPerm/msSlabAlloc 入口调）：总字节 >= threshold → gcCollectAll
+// 后仍超 → OOM 置错误槽；oldActive >= heapGoal → gcCollectAll（6 §触发；goal 重算归里程碑 C 疏散式
+// full——此前恒 SIZE_MAX 不触发）
+// 返回 true ⇔ 本次调用置 OOM 错误槽（full 后总量仍 ≥ HEAP_MAX）——分配方据此返回 NULL；
+// 与既有无关错误槽（hasError 已置）解耦：未超限时不干预分配（legacy 语义）
+bool msVmAllocGuard(MsVM* vm);
+// 安全点（T026 触发裁决）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。
+// 分配点自身永不回收：young 满即溢出 old 并置 gcPending，由本函数在最近回边完成 minor；
+// gcPendingFull 则 full 后仍超 HEAP_MAX 即置 OOM 错误槽
+void gcSafepoint(MsVM* vm);
 
 void gcHeapInit(GcHeap* heap);  // 阈值解析 MS_GC_HEAP_MAX（十进制字节），缺省 4G（23-gc §9）；MS_GC_YOUNG_KB/MS_GC_GOAL 见 gc.c
 void gcHeapFree(GcHeap* heap);  // 释放全部对象（含 permanent）与 worklist
-size_t gcHeapBytes(const MsVM* vm);
-int32_t gcHeapObjCount(const MsVM* vm);
+size_t gcHeapBytes(const MsVM* vm);    // 总字节 = young + old + perm + slab 四计数汇总
+int32_t gcHeapObjCount(const MsVM* vm);  // 总对象数 = young + old + perm + slab 四计数汇总
 
 #endif  // INCLUDE_MS_GC_GC_H_

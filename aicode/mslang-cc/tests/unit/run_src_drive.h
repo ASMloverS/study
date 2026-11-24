@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "binder/binder.h"
+#include "common/common.h"
 #include "compiler/chunk.h"
 #include "compiler/compiler.h"
 #include "parser/parser.h"
@@ -94,5 +95,27 @@ static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
 static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
+
+// T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
+// 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
+// minor）——回收与构建交错的压测语义保持
+static RunResult runSrcGcStress(const char* src) {
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+#else
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+#endif
+  char* buf = malloc(strlen(src) + 64);
+  MS_ASSERT(buf != NULL);
+  snprintf(buf, strlen(src) + 64, "var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n%s", src);
+  RunResult r = runSrcCommon(buf, "131072");
+  free(buf);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
+#else
+  unsetenv("MS_GC_YOUNG_KB");
+#endif
+  return r;
+}
 
 #endif  // INCLUDE_MS_TESTS_UNIT_RUN_SRC_DRIVE_H_

@@ -128,9 +128,13 @@ static MsValue mapUpdate(MsVM* vm, int32_t argc, const MsValue* args) {
   if (dst == other) {
     return msValueNil();  // 自别名：按语义 no-op（put 再哈希会失效遍历下标，obj_map.h 契约）
   }
+  const ms_i64 mbase = vm->stackTop - argc;  // CALL_METHOD 实参基址（recv=mbase, other=mbase+1）
   const MsMapSlot* slots0 = other->slots;  // 结构快照：__hash__/__eq__ 窗口内源可被再哈希/增删
   int32_t live0 = other->liveCount;
   for (ms_i64 cur = msObjMapFirst(other); cur >= 0;) {
+    // T026 移动修正：put 用户窗口可触发 GC——dst/other 经 CALL_METHOD root 槽重取
+    dst = (MsObjMap*)vm->stack[mbase].as.obj;
+    other = (const MsObjMap*)vm->stack[mbase + 1].as.obj;
     if (other->slots != slots0 || other->liveCount != live0 || cur >= other->cap ||
         other->slots[cur].state != MS_MSS_ACTIVE) {  // 防御纵深：游标非活亦失守
       methodError(vm, "RuntimeError: container changed during update");
@@ -143,6 +147,8 @@ static MsValue mapUpdate(MsVM* vm, int32_t argc, const MsValue* args) {
       return msValueNil();  // StackOverflow 槽已置
     }
     MsMapOp mop = msDunderMapPut(vm, dst, &k, &v);  // dst/other 均在 CALL_METHOD 栈
+    k = vm->stack[vm->stackTop - 2];  // T026：root 槽重取（put 用户窗口可移动键/值对象）
+    v = vm->stack[vm->stackTop - 1];
     vm->stackTop -= 2;  // 弹 root 对
     if (vm->hasError) {
       return msValueNil();  // 键 __hash__/__eq__ 用户错误槽已置
@@ -226,6 +232,7 @@ static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: copy expects 0 arguments");
     return msValueNil();
   }
+  const ms_i64 mbase = vm->stackTop - argc;  // CALL_METHOD 实参基址（recv=mbase；T026 重取锚点）
   const MsObjMap* src = recvMap(args);  // 接收者在 CALL_METHOD 栈 root
   MsObjMap* r = msObjMapNew(vm);
   if (r == NULL) {
@@ -235,10 +242,14 @@ static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!msVmPush(vm, msValueObj(&r->head))) {  // 结果 root：put 窗口用户代码可触发 GC
     return msValueNil();  // StackOverflow 槽已置；孤儿 r 交 GC 回收
   }
+  const ms_i64 rslot = vm->stackTop - 1;  // 结果 root 槽下标（跨扩容稳定）
   const MsMapSlot* slots0 = src->slots;  // 结构快照（mapUpdate 同款）
   int32_t live0 = src->liveCount;
   bool ok = true;
   for (ms_i64 cur = msObjMapFirst(src); ok && cur >= 0;) {
+    // T026 移动修正：put 用户窗口可触发 GC——src/r 经各自 root 槽重取
+    src = (const MsObjMap*)vm->stack[mbase].as.obj;
+    r = (MsObjMap*)vm->stack[rslot].as.obj;
     if (src->slots != slots0 || src->liveCount != live0 || cur >= src->cap ||
         src->slots[cur].state != MS_MSS_ACTIVE) {
       methodError(vm, "RuntimeError: container changed during copy");
@@ -252,6 +263,8 @@ static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
       break;
     }
     MsMapOp mop = msDunderMapPut(vm, r, &k, &v);
+    k = vm->stack[vm->stackTop - 2];  // T026：root 槽重取（put 用户窗口可移动键/值对象）
+    v = vm->stack[vm->stackTop - 1];
     vm->stackTop -= 2;  // 弹 root 对
     if (vm->hasError) {
       ok = false;  // 键 __hash__/__eq__ 用户错误槽已置
@@ -269,6 +282,7 @@ static MsValue mapCopy(MsVM* vm, int32_t argc, const MsValue* args) {
     }
     cur = next;
   }
+  r = (MsObjMap*)vm->stack[rslot].as.obj;  // T026：末次重取（循环体窗口后返回值须现址）
   vm->stackTop--;  // 弹 root（失败：孤儿 r 交 GC；成功：此后无分配）
   return ok ? msValueObj(&r->head) : msValueNil();
 }

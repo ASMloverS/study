@@ -94,6 +94,28 @@ static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
 static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
 
+// T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
+// 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
+// minor）——回收与构建交错的压测语义保持
+static RunResult runSrcGcStress(const char* src) {
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+#else
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+#endif
+  char* buf = malloc(strlen(src) + 64);
+  MS_ASSERT(buf != NULL);
+  snprintf(buf, strlen(src) + 64, "var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n%s", src);
+  RunResult r = runSrcCommon(buf, "131072");
+  free(buf);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
+#else
+  unsetenv("MS_GC_YOUNG_KB");
+#endif
+  return r;
+}
+
 TEST(strReprFallback) {  // __str__ 未定义回落 __repr__（06 §5）；都未定义默认形态带地址
   RunResult r = runSrc(
       "class P {\n"
@@ -292,12 +314,11 @@ TEST(bitwiseDunders) {  // & | ^ << >>（03 §6 位族）
 }
 
 TEST(binarySlowPathGcStress) {  // intern miss 分配窗口内 argv 保持 root（T021 review UAF 回归）
-  RunResult r = runSrcHeapCap(
+  RunResult r = runSrcGcStress(
       "class V {\n"
       "    func __init_() -> nil\n"
       "}\n"
-      "var x = V() + V()\n",
-      "1");
+      "var x = V() + V()\n");
   EXPECT(ctx, r.hasError);
   EXPECT(ctx, strstr(r.err, "TypeError: unsupported operand types for '+'") == r.err);
   EXPECT(ctx, strstr(r.err, "'instance' and 'instance'") != NULL);  // b 未被清扫（否则 'object'）
@@ -516,8 +537,8 @@ TEST(setWithInstanceKeys) {  // set.add/in/相等/remove（元素为实例键）
   free(r.out);
 }
 
-TEST(hashKeyGcStress) {  // __hash__ 调用窗口内键值保活（GC 每分配触发；T2 UAF 同类回归）
-  RunResult r = runSrcHeapCap(
+TEST(hashKeyGcStress) {  // __hash__ 调用窗口内键值保活（GC 压强回归；T026 语义迁移见 runSrcGcStress）
+  RunResult r = runSrcGcStress(
       "class K {\n"
       "    func __init__(x) { this.x = x }\n"
       "    func __eq__(o) -> this.x == o.x\n"
@@ -526,8 +547,7 @@ TEST(hashKeyGcStress) {  // __hash__ 调用窗口内键值保活（GC 每分配�
       "var m = {}\n"
       "m[K(7)] = \"val\"\n"
       "print(m[K(7)])\n"
-      "print(len(m))\n",
-      "1");
+      "print(len(m))\n");
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "val\n1\n", r.out);
   free(r.out);
@@ -603,8 +623,9 @@ TEST(mapOccupantSwapDuringEq) {  // 候选槽占据者被 __eq__ 窗口内同位
 
 TEST(mapUpdateValueGcStress) {  // C1 回归：update/copy 源值跨 put 窗口 root——武装 __hash__ 删当次条目
   // + 净计数再平衡（绕过快照守卫）+ 垃圾分配触发 GC；墓碑载荷不标记 → 未 root 的值被回收
-  // （修前 dst[K(1)] 类型混淆；修后原样列表）。cap 8192，update/copy 两相全覆盖
-  RunResult r = runSrcHeapCap(
+  // （修前 dst[K(1)] 类型混淆；修后原样列表）。T026 语义迁移：微阈 8192 < perm 活集 →
+  // runSrcGcStress（update/copy 两相全覆盖）
+  RunResult r = runSrcGcStress(
       "var armed = false\n"
       "var armAt = 0\n"
       "var victim = nil\n"
@@ -644,8 +665,7 @@ TEST(mapUpdateValueGcStress) {  // C1 回归：update/copy 源值跨 put 窗口 
       "armed = true\n"
       "var cp = src2.copy()\n"
       "print(cp[K(4)])\n"
-      "print(len(cp[K(4)]))\n",
-      "8192");
+      "print(len(cp[K(4)]))\n");
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "[11, 22, 33]\n3\n[44, 55]\n2\n", r.out);
   free(r.out);
@@ -992,6 +1012,74 @@ TEST(nextOnInstanceWithoutNext) {  // T7 遗留：nativeNext 实例 MISS 分支
   free(r.out);
 }
 
+TEST(dunderWindowsUnderNestedGc) {
+  // T026：嵌套运行窗口可移动对象——dunder 用户窗口内 GC（churn 每次分配越 young 7/8 线）移动
+  // 操作数/容器/接收者：indexOf/contains/in/remove、tuple 方法、容器深相等、map/set 字面量、
+  // set 运算、str/repr 形态均须跨窗有效（旧实现：容器裸指针与键 C 副本轮即旧址——堆损坏/
+  // 探测结果错/set 运算无界重启挂起）。L 的 dunder 以 heavy 门控：构造期不触发 GC，使运算时
+  // 元素仍居 young（否则键在自身 hash 窗口内即晋升 old，掩盖运算族的旧址键路径）
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "class K {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __eq__(o) { churn(); return o.v == this.v }\n"
+      "    func __hash__() { churn(); return this.v }\n"
+      "}\n"
+      "class R {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __repr__() { churn(); return \"R\" + str(this.v) }\n"
+      "    func __str__() { churn(); return \"s\" + str(this.v) }\n"
+      "    func __eq__(o) { churn(); return o.v == this.v }\n"
+      "    func __hash__() { churn(); return this.v }\n"
+      "}\n"
+      "var ks = [K(1), K(2), K(3)]\n"
+      "print(ks.indexOf(K(2)), ks.contains(K(3)), K(1) in ks, K(9) in ks)\n"
+      "var kt = (K(1), K(2), K(3))\n"
+      "print(kt.indexOf(K(3)), kt.contains(K(1)), kt.count(K(1)))\n"
+      "print([[K(1)], [K(2)]] == [[K(1)], [K(2)]], ([K(1)], K(2)) == ([K(1)], K(2)), "
+      "{1: K(1)} == {1: K(1)})\n"
+      "var m = {K(1): \"a\", K(2): \"b\", K(3): \"c\"}\n"
+      "print(len(m), m[K(2)], m.get(K(3)))\n"
+      "var s1 = {K(1), K(2), K(3)}\n"
+      "var s2 = {K(2), K(3), K(4)}\n"
+      "print(len(s1), len(s1 & s2), len(s1 - s2), len(s1 ^ s2), s1.has(K(3)), s2.has(K(1)))\n"
+      "var rs = [R(1), R(2), R(3)]\n"
+      "print(str(rs), repr(rs), \"${rs}\")\n"
+      "print({1: R(1), 2: R(2)})\n"
+      "print({R(1), R(2)})\n"
+      "ks.remove(K(2))\n"
+      "print(len(ks))\n"
+      "var heavy = false\n"
+      "class L {\n"
+      "    func __init__(v) { this.v = v }\n"
+      "    func __eq__(o) { if heavy { churn() }; return o.v == this.v }\n"
+      "    func __hash__() { if heavy { churn() }; return this.v }\n"
+      "}\n"
+      "var t1 = {L(1), L(2), L(3)}\n"
+      "var t2 = {L(2), L(3), L(4)}\n"
+      "heavy = true\n"
+      "var dd = t1 - t2\n"
+      "var ii = t1 & t2\n"
+      "var xx = t1 ^ t2\n"
+      "print(len(dd), len(ii), len(xx), dd.has(L(1)), ii.has(L(2)), xx.has(L(4)))");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx,
+               "1 true true false\n2 true 1\ntrue true true\n3 b c\n3 2 1 2 true false\n"
+               "[R1, R2, R3] [R1, R2, R3] [R1, R2, R3]\n{1: R1, 2: R2}\n{R1, R2}\n2\n"
+               "1 2 2 true true true\n",
+               r.out);
+  free(r.out);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   strReprFallback(&ctx);
@@ -1047,6 +1135,7 @@ int main(void) {
   callNotCallable(&ctx);
   callInheritedFromBase(&ctx);
   nextOnInstanceWithoutNext(&ctx);
+  dunderWindowsUnderNestedGc(&ctx);
   if (ctx.failures > 0) {
     fprintf(stderr, "dunder: %d failure(s)\n", ctx.failures);
     return 1;

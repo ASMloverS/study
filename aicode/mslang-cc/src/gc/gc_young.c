@@ -6,6 +6,7 @@
 // full 疏散式 gcCollectAll（里程碑 C）：全量非永久存活对象复制至全新 old 块集。
 #include "gc/gc_young.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -28,9 +29,6 @@ MsObj* gcYoungAlloc(MsVM* vm, MsObjType type, size_t size) {
   obj->flags = 0;
   obj->size = size;
   obj->next = NULL;  // 转发指针位清零（FORWARDED 置位前 next 不可读）
-  // 过渡口径：young 计入 heap->bytes/count 保 gcHeapBytes/ObjCount 全量一致（里程碑 B 退役）
-  heap->bytes += size;
-  heap->count++;
   return obj;
 }
 
@@ -204,6 +202,16 @@ static void gcScanRemembered(MsVM* vm) {
   }
 }
 
+// 诊断投毒（MS_GC_STRESS）：minor 后 from-space 全数失效（幸存者已复制，转发址在头）——
+// 载荷区覆写毒值，令越窗沿用旧 C 指针的读写当场显形；头 24B 保留（FORWARDED/next 可读）
+static void poisonFromSpace(ms_u8* from, ms_u8* bump) {
+  for (ms_u8* p = from; p < bump; p += ((MsObj*)p)->size) {
+    size_t size = ((MsObj*)p)->size;
+    MS_ASSERT(size >= sizeof(MsObj) && (size & 15) == 0);  // walk 协议：头未失效即可步进
+    memset(p + sizeof(MsObj), (ms_u8)0xDD, size - sizeof(MsObj));
+  }
+}
+
 void gcMinor(MsVM* vm) {
   GcHeap* heap = vm->heap;
   MS_ASSERT(!heap->collecting);  // D6 纪律：markFn 内不得分配（嵌套收集破坏半空间状态机）
@@ -237,9 +245,7 @@ void gcMinor(MsVM* vm) {
       (void)gcCopyOf(vm, obj);  // 复制保身（入队，下方复扫）
       continue;
     }
-    heap->bytes -= obj->size;  // 过渡口径（里程碑 B 随字段退役删除）
-    heap->count--;
-    gcFreeData(obj);
+    gcFreeData(obj);  // 死 young 释放外部数组（半空间整体废弃，无逐对象 free）
   }
   gcDrainGray(vm);  // PERMANENT 副本出队（重复引用经 FORWARDED 早退，不死循环）
   // (e) pin 修正（pins 非 root：对象存活性须另行保证）
@@ -250,6 +256,8 @@ void gcMinor(MsVM* vm) {
     }
   }
   // (f) 交换半空间 + 计数重算（from-space 整体废弃，幸存者全数居 to-space/old）
+  ms_u8* deadFrom = heap->youngFrom;  // 诊断投毒用快照（stress 关闭时零成本）
+  ms_u8* deadBump = heap->youngBump;
   heap->youngFrom = heap->toBase;
   heap->youngBump = heap->toBump;
   heap->youngLimit = heap->toLimit;
@@ -272,6 +280,9 @@ void gcMinor(MsVM* vm) {
     heap->minorNsCount++;
   }
   MS_ASSERT(heap->grayCount == 0);
+  if (heap->stress) {
+    poisonFromSpace(deadFrom, deadBump);  // 计时外：投毒非收集成本
+  }
 }
 
 // minor 耗时样本分位（µs）：拷贝 ≤64 样本插入排序后线性插值（样本小，排序代价可忽略）
@@ -298,4 +309,31 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {
   }
   double frac = pos - (double)i0;
   return (unsigned long long)((double)buf[i0] + ((double)buf[i0 + 1] - (double)buf[i0]) * frac);
+}
+
+void gcSafepoint(MsVM* vm) {
+  GcHeap* heap = vm->heap;
+  if (heap->collecting) {
+    return;  // 防御：收集期内不得重入（markFn 内无分配，正常不可达）
+  }
+  if (heap->stress) {
+    gcMinor(vm);  // 诊断压测：每个安全点皆 GC 点（其余分配点恒不回收——压测面即设计安全面）
+    return;
+  }
+  if (heap->gcPendingFull) {
+    heap->gcPendingFull = false;
+    gcCollectAll(vm);
+    size_t total = heap->youngBytes + heap->oldBytes + heap->permBytes + heap->slabBytes;
+    if (total >= heap->threshold) {
+      snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory (MS_GC_HEAP_MAX=%llu)",
+               (unsigned long long)heap->threshold);
+      vm->hasError = true;  // 安全点处置槽：PRE_DISPATCH 即接管，无分配方 NULL 传播面
+      return;
+    }
+  }
+  // 待收（曾溢出）或主动线（young ≥ 7/8：先于溢出回收，短命对象不外溢 old）
+  if (heap->gcPending || heap->youngBytes >= heap->youngSize - (heap->youngSize >> 3)) {
+    heap->gcPending = false;
+    gcMinor(vm);
+  }
 }

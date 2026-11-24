@@ -581,7 +581,9 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
   }
   bool freshGlobals = vm->globals == NULL;  // T024：入口 __name__/__file__ 仅首建命名空间时定义（复跑不重置）
   if (freshGlobals) {  // 全局表首入落堆（T015）：值栈此时为空，分配窗口无未根对象
-    vm->globals = msObjMapNew(vm);
+    // T026 perm 路由：chunk->ns 与 IC GLOBAL gslot 为未经追踪的裸指针（chunk 属编译器内存）——
+    // 全局表须永不变址（同模块 ns map 先例）；值写入经 msObjMapPut 屏障标卡，minor 扫描覆盖
+    vm->globals = msObjMapNewPerm(vm);
     if (vm->globals == NULL) {
       snprintf(vm->errMsg, sizeof(vm->errMsg), "RuntimeError: out of memory");
       vm->errLine = -1;
@@ -1447,10 +1449,15 @@ void msVmRunFrames(MsVM* vm) {
                   (h->bytes[i] == n->bytes[0] && memcmp(h->bytes + i, n->bytes, n->byteLen) == 0);
           }
         } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_LIST) {  // T021：vm-ful 元素相等
-          const MsObjList* l = (const MsObjList*)b.as.obj;
-          for (int32_t i = 0; !hit && i < l->count; i++) {
+          // T026：嵌套运行窗口可移动对象——__eq__ 用户窗口内 GC 可移动列表/probe：二者仍在栈顶两槽
+          // root（[top-2]=probe、[top-1]=container），每轮经槽重取（上方 peek 的 C 副本跨窗即旧址）
+          for (int32_t i = 0; !hit; i++) {
+            const MsObjList* l = (const MsObjList*)vm->stack[vm->stackTop - 1].as.obj;
+            if (i >= l->count) {
+              break;
+            }
             bool eq = false;
-            if (!msDunderEqual(vm, &l->items[i], &a, &eq)) {
+            if (!msDunderEqual(vm, &l->items[i], &vm->stack[vm->stackTop - 2], &eq)) {
               break;  // RUNTIME_ERROR 尾含 NEXT()（switch=break）循环内禁直用——出循环收口
             }
             hit = eq;
@@ -1459,10 +1466,13 @@ void msVmRunFrames(MsVM* vm) {
             RUNTIME_ERROR("%s", vm->errMsg);
           }
         } else if (b.kind == MS_VAL_OBJ && b.as.obj->type == MS_OBJ_TUPLE) {
-          const MsObjTuple* t = (const MsObjTuple*)b.as.obj;
-          for (int32_t i = 0; !hit && i < t->count; i++) {
+          for (int32_t i = 0; !hit; i++) {  // T026：tuple/probe 每轮经栈顶两槽重取（同 list 分支）
+            const MsObjTuple* t = (const MsObjTuple*)vm->stack[vm->stackTop - 1].as.obj;
+            if (i >= t->count) {
+              break;
+            }
             bool eq = false;
-            if (!msDunderEqual(vm, &t->items[i], &a, &eq)) {
+            if (!msDunderEqual(vm, &t->items[i], &vm->stack[vm->stackTop - 2], &eq)) {
               break;  // 同上：出循环收口
             }
             hit = eq;
@@ -1751,17 +1761,21 @@ void msVmRunFrames(MsVM* vm) {
         int capFail = 0;  // 0 = 无、1 = OOM、2 = 闭包外捕获（RUNTIME_ERROR 尾含 NEXT()：循环内禁直用）
         for (int32_t i = 0; i < proto->nUpvalues; i++) {  // 捕获装配（每项可为分配点：fn/cl/帧槽均 root）
           const MsUpvalDesc* d = &proto->upvalDescs[i];
+          // T026：capture 分配点可移动闭包——每项经 root 槽（栈顶）重取后再挂接
+          //（旧址写即活闭包该项恒 NULL，后续 upvalue 读取即崩）
+          MsObjClosure* clNow = (MsObjClosure*)vm->stack[vm->stackTop - 1].as.obj;
           if (d->isLocal != 0) {  // 直接捕获定义帧（=当前执行帧）栈槽
-            cl->upvalues[i] = msVmCaptureUpvalue(vm, &vm->stack[frame->base + d->index]);
-            if (cl->upvalues[i] == NULL) {
+            MsObjUpvalue* u = msVmCaptureUpvalue(vm, &vm->stack[frame->base + d->index]);
+            if (u == NULL) {
               capFail = 1;
               break;
             }
+            ((MsObjClosure*)vm->stack[vm->stackTop - 1].as.obj)->upvalues[i] = u;
           } else if (frame->closure == NULL) {  // 间接透传：取宿主闭包对应项（防御：模块帧）
             capFail = 2;
             break;
           } else {
-            cl->upvalues[i] = frame->closure->upvalues[d->index];
+            clNow->upvalues[i] = frame->closure->upvalues[d->index];
           }
         }
         if (capFail == 1) {
@@ -1812,6 +1826,8 @@ void msVmRunFrames(MsVM* vm) {
             MsObjClass* mc = (MsObjClass*)klass->mro->items[mi].as.obj;
             for (int32_t i = 0; i < mc->fieldNames->count; i++) {
               MsObjString* fname = (MsObjString*)mc->fieldNames->items[i].as.obj;
+              // T026：上轮 fieldSet 窗口可移动实例——每字段经 callee 槽重取（旧址读写即字段静默丢失）
+              inst = (MsObjInstance*)vm->stack[vm->stackTop - argc - 1].as.obj;
               MsValue dflt;
               if (msShapeFieldGet(inst, fname, &dflt)) {
                 continue;  // 近类已预置：遮蔽（不覆盖）
@@ -1828,6 +1844,7 @@ void msVmRunFrames(MsVM* vm) {
           if (fieldOom) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
+          inst = (MsObjInstance*)vm->stack[vm->stackTop - argc - 1].as.obj;  // T026：预置窗口后重取
           MsObjString* initName = msInternBytes(vm, "__init__", 8);
           if (initName == NULL) {
             RUNTIME_ERROR("RuntimeError: out of memory");
@@ -1846,6 +1863,7 @@ void msVmRunFrames(MsVM* vm) {
             MsValue* slot0 = &vm->stack[vm->stackTop - argc - 2];
             memmove(slot0 + 1, slot0, sizeof(MsValue) * (size_t)(argc + 1));
             *slot0 = initFn;
+            const int32_t instSlot = vm->stackTop - argc - 1;  // 实例（帧 slot 0 = this）下标：跨扩容稳定
             frame->ip = ip;
             vm->callDepth++;
             if (!msVmSetupCall(vm, argc + 1)) {
@@ -1854,10 +1872,15 @@ void msVmRunFrames(MsVM* vm) {
               UNWIND_OR_EXIT();  // T023：__init__ arity 错可捕获（callErr 已产真实异常）
               NEXT();
             }
+            // T026：__init__ 嵌套执行窗口内实例可移动（旧址回写结果槽即实例丢失）——经帧槽重取现址后
+            // 以 pin 修正表随 minor 重定向（实例经帧 slot 0 保持可达；pins 非 root）；两出口前除名
+            inst = (MsObjInstance*)vm->stack[instSlot].as.obj;
+            gcPinRegister(vm, (MsObj**)&inst);
             if ((vm->frames[vm->frameCount - 1].chunk->flags & MS_CHUNK_GENERATOR) != 0) {
               // 防御：生成器 __init__ 入口即挂起（体不执行）；协程弃置，实例仍为实例化结果
               msVmGeneratorSuspendEntry(vm);
               vm->callDepth--;
+              gcPinUnregister(vm, (MsObj**)&inst);
               if (vm->hasError) {
                 goto dispatchExit;  // OOM 槽已置
               }
@@ -1865,12 +1888,13 @@ void msVmRunFrames(MsVM* vm) {
             } else {
               msVmRunFrames(vm);  // 嵌套执行至 __init__ RETURN（entry 收口；返回值在栈顶）
               vm->callDepth--;
+              gcPinUnregister(vm, (MsObj**)&inst);
               if (vm->hasError) {
                 // T023：嵌套执行错误（raise 已置 curExc）→ 外层捕获可续跑；resume 跳过结果槽回写
                 UNWIND_OR_EXIT();
                 NEXT();
               }
-              // RETURN 将整窗折叠为返回值（实例槽已死）：实例回写结果槽（窗口内无分配，指针安全）
+              // RETURN 将整窗折叠为返回值（实例槽已死）：实例回写结果槽（inst 为 pin 修正后的现址）
               vm->stack[vm->stackTop - 1] = msValueObj(&inst->head);
             }
             frame = &vm->frames[vm->frameCount - 1];
@@ -1896,6 +1920,7 @@ void msVmRunFrames(MsVM* vm) {
               RUNTIME_ERROR("RuntimeError: out of memory");
             }
             MsValue msg = argc == 1 ? vm->stack[vm->stackTop - 1] : msValueNil();  // args[0] 实时读
+            inst = (MsObjInstance*)vm->stack[vm->stackTop - argc - 1].as.obj;  // T026：intern 窗口后重取
             if (!msShapeFieldSet(vm, inst, mn, &msg)) {  // inst/args 均栈 root
               if (!vm->hasError) {
                 RUNTIME_ERROR("RuntimeError: out of memory");
@@ -2380,6 +2405,9 @@ void msVmRunFrames(MsVM* vm) {
           }
           cur = &vm->frames[vm->frameCount - 1];  // defer 调用可嵌套扩 frames（realloc 搬移）：重取
           base = cur->base;
+          // T026：嵌套运行窗口可移动对象——defer 回调窗口内 GC 可移动返回值对象：入口 peek 的 C 副本
+          // 即旧址（旧址回写结果槽 = 调用方拿到失效对象）；值始终留栈顶 root，窗口后重取
+          ret = vm->stack[vm->stackTop - 1];
         }
         vm->stackTop--;  // 弹返回值（defers 净尽后；成功路径各调用对称，栈顶即返回值位）
         // T023 防御：弹本帧 try 记录（编译器 Task 5/6 发射 POP_TRY 配对；此处兜早退/穿透路径残留
@@ -2444,25 +2472,27 @@ void msVmRunFrames(MsVM* vm) {
       OPCODE(OP_DEFINE_METHOD) {  // <const name> <u8 flags>：栈 [class, value] → [class]
         READ_OPERAND(k);
         ms_u8 flags = code[ip++];
-        MsObjClass* klass = (MsObjClass*)vm->stack[vm->stackTop - 2].as.obj;
-        MsValue value = vm->stack[vm->stackTop - 1];  // klass/value 均在栈 root（下方 put 无 GC 点）
+        MsObjClass* klass = (MsObjClass*)vm->stack[vm->stackTop - 2].as.obj;  // 类为 perm：跨 intern 窗口稳定
         MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
         if (name == NULL) {
           RUNTIME_ERROR("RuntimeError: out of memory");
         }
+        // T026：intern miss 经 guard 可触发收集——value（函数/闭包可 young）自栈槽取用，
+        // 上方取 C 局部副本即旧址（put 存旧址 / owner 写落旧址 → 该方法永久损坏）
+        const MsValue* value = &vm->stack[vm->stackTop - 1];
         MsValue key = msValueObj(&name->head);
         bool ok = true;
         if ((flags & MS_DEFM_STATIC) != 0) {
-          ok = msObjMapPut(vm, klass->statics, &key, &value) == MS_MAP_OK;
+          ok = msObjMapPut(vm, klass->statics, &key, value) == MS_MAP_OK;
         } else if ((flags & MS_DEFM_FIELD) != 0) {
           ok = msObjListPush(vm, klass->fieldNames, key);
           if (ok && (flags & MS_DEFM_FIELD_DEF) != 0) {
-            ok = msObjMapPut(vm, klass->fieldDefaults, &key, &value) == MS_MAP_OK;
+            ok = msObjMapPut(vm, klass->fieldDefaults, &key, value) == MS_MAP_OK;
           }
         } else {
-          ok = msObjMapPut(vm, klass->methods, &key, &value) == MS_MAP_OK;
-          if (ok && msIsCallableObj(&value)) {  // 普通方法回填 owner（super 用）
-            msCallableFn(&value)->owner = klass;
+          ok = msObjMapPut(vm, klass->methods, &key, value) == MS_MAP_OK;
+          if (ok && msIsCallableObj(value)) {  // 普通方法回填 owner（super 用）
+            msCallableFn(value)->owner = klass;
           }
         }
         if (!ok) {
@@ -2483,15 +2513,15 @@ void msVmRunFrames(MsVM* vm) {
 
       OPCODE(OP_SET_ATTR) {  // <const name>：弹 [obj, value]（无压栈，SET_INDEX 同款）
         READ_OPERAND(k);
-        MsValue obj = vm->stack[vm->stackTop - 2];  // obj/value 均在栈 root（intern/put 窗口安全）
-        MsValue value = vm->stack[vm->stackTop - 1];
+        MsValue obj = vm->stack[vm->stackTop - 2];  // 类型分派即时读（value 一律自栈槽取用，见下）
         if (obj.kind == MS_VAL_OBJ && obj.as.obj->type == MS_OBJ_INSTANCE) {  // 实例字段写（首赋创建）
-          MsObjInstance* inst = (MsObjInstance*)obj.as.obj;
           MsObjString* name = msInternBytes(vm, consts[k].as.text.start, consts[k].as.text.len);
           if (name == NULL) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
-          if (!msShapeFieldSet(vm, inst, name, &value)) {
+          // T026：intern miss 经 guard 可触发收集——obj/value 的上方 C 局部副本即旧址，改自栈槽取用
+          if (!msShapeFieldSet(vm, (MsObjInstance*)vm->stack[vm->stackTop - 2].as.obj, name,
+                               &vm->stack[vm->stackTop - 1])) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           vm->stackTop -= 2;
@@ -2504,7 +2534,8 @@ void msVmRunFrames(MsVM* vm) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           MsValue key = msValueObj(&name->head);
-          if (msObjMapPut(vm, klass->statics, &key, &value) != MS_MAP_OK) {
+          // T026：value 自栈槽取用（intern 窗口可移动其对象；上方 C 局部副本即旧址）
+          if (msObjMapPut(vm, klass->statics, &key, &vm->stack[vm->stackTop - 1]) != MS_MAP_OK) {
             RUNTIME_ERROR("RuntimeError: out of memory");
           }
           vm->stackTop -= 2;
@@ -2703,6 +2734,9 @@ void msVmRunFrames(MsVM* vm) {
 
       OPCODE(OP_JMP) {
         READ_OPERAND(t);
+        if (t < ip) {
+          gcSafepoint(vm);  // 反向跳转即回边：GC 安全点（T026——处理器入口无跨操作码裸指针）
+        }
         ip = t;
         NEXT();
       }
@@ -2775,6 +2809,7 @@ void msVmRunFrames(MsVM* vm) {
 
       OPCODE(OP_FOR_ITER) {  // <t exit>：有值压值；耗尽弹迭代器并跳出（协议语义等价 nil 哨兵）
         READ_OPERAND(t);
+        gcSafepoint(vm);  // 每轮迭代即回边：GC 安全点（T026——处理器入口无跨操作码裸指针）
         MsValue it = vm->stack[vm->stackTop - 1];
         if (it.kind == MS_VAL_OBJ && it.as.obj->type == MS_OBJ_INSTANCE) {  // T021：__next__ 协议
           MsValue r = msValueNil();
@@ -2929,7 +2964,8 @@ void msVmRunFrames(MsVM* vm) {
           // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
           MsValue mk = vm->stack[vm->stackTop - 1 - 2 * n + 2 * i];  // C 局部拷贝（禁持栈内指针过窗口）
           MsValue mv = vm->stack[vm->stackTop - 2 * n + 2 * i];
-          MsMapOp mop = msDunderMapPut(vm, map, &mk, &mv);
+          // T026：嵌套运行窗口可移动对象——键 __hash__/__eq__ 窗口内 GC 可移动 map：经栈顶 root 槽重取
+          MsMapOp mop = msDunderMapPut(vm, (MsObjMap*)vm->stack[vm->stackTop - 1].as.obj, &mk, &mv);
           if (vm->hasError) {
             vm->errLine = chunkLineAt(chunk, instrOff);
             goto dispatchExit;  // 键用户错误
@@ -2987,7 +3023,8 @@ void msVmRunFrames(MsVM* vm) {
         for (int32_t i = 0; i < n; i++) {  // T021 vm-ful add：元素 __hash__/__eq__ 可触发 GC/扩栈搬移——
           // 逐轮自 stackTop 实时取源槽（旧 src 指针跨调用可悬垂；成功路径调用前后栈平衡，索引稳定）
           MsValue ev = vm->stack[vm->stackTop - 1 - n + i];  // C 局部拷贝（禁持栈内指针过窗口）
-          MsMapOp mop = msDunderSetAdd(vm, set, &ev);
+          // T026：嵌套运行窗口可移动对象——元素 __hash__/__eq__ 窗口内 GC 可移动 set：经栈顶 root 槽重取
+          MsMapOp mop = msDunderSetAdd(vm, (MsObjSet*)vm->stack[vm->stackTop - 1].as.obj, &ev);
           if (vm->hasError) {
             vm->errLine = chunkLineAt(chunk, instrOff);
             goto dispatchExit;  // 元素用户错误

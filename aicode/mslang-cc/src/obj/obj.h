@@ -41,14 +41,17 @@ typedef enum MsObjType {
 #define MS_OBJ_AGE_OF(f) ((int)(((f) >> 2) & 3))
 
 typedef struct MsObj {
-  ms_u8 type;          // MsObjType
-  ms_u8 flags;         // MS_OBJ_* 位集
-  struct MsObj* next;  // 全堆链表（GC 枚举）
-  size_t size;         // 过渡：malloc 尺寸（sweep 按 size 递减 bytes；T026 块分配器重整头部）
+  ms_u8 type;   // MsObjType
+  ms_u8 flags;  // MS_OBJ_* 位集
+  struct MsObj* next;  // FORWARDED 置位后复用为转发目标地址（收集期外无链表语义，T026）
+  size_t size;  // 本对象 16 对齐占位字节数（含头；半空间/块按 size 步进枚举，T026 walk 协议）
 } MsObj;
 
-// 分配整体 size 字节（含 MsObj 头；调用方传 sizeof(具体对象类型)）；失败返回 NULL
+// 分配整体 size 字节（含 MsObj 头；调用方传 sizeof(具体对象类型)）；OOM 置错误槽时返回 NULL
 MsObj* msObjAlloc(MsVM* vm, MsObjType type, size_t size);
+// perm 路由（T026，23-gc §1）：永久块 bump + MS_OBJ_PERMANENT（Shape/Class/Module/intern 串；
+// 永不移动永不回收——IC 键/ConstEntry.strObj/fn->owner 等裸指针稳定性依赖此）
+MsObj* msObjAllocPerm(MsVM* vm, MsObjType type, size_t size);
 
 // 原生方法对象（T013，D5）：实例方法表条目的堆形态（GET_ATTR 物化用；CALL_METHOD 零分配直调不经此）
 typedef struct MsObjNative {

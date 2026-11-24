@@ -10,6 +10,7 @@
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
+#include "obj/obj_tuple.h"
 #include "obj/shape.h"
 #include "obj/slab.h"
 #include "test_harness.h"
@@ -25,6 +26,9 @@ static void setEnv(const char* k, const char* v) {
 }
 
 TEST(envParams) {  // MS_GC_YOUNG_KB/MS_GC_GOAL/MS_GC_HEAP_MAX 解析、缺省与回落
+  // T026 语义迁移：缺省断言须在受控环境下成立——清外部 MS_GC_YOUNG_KB（套件级配置可注入 4KB 等
+  // 非缺省值；空值 = 未设置，回落缺省），下文各分支再显式置值
+  setEnv("MS_GC_YOUNG_KB", "");
   MsVM vm;
   msVmInit(&vm);
   EXPECT_EQ(ctx, 256 * 1024, (long long)vm.heap->youngSize);  // 默认 256KB
@@ -313,6 +317,50 @@ TEST(barrierCrossGen) {  // 跨代引用：old list 持 young 串（屏障标卡
   msVmFree(&vm);
 }
 
+TEST(largeTupleBornOldTracksYoungRefs) {  // T026 回归：大对象（>32KB）诞生即 old——FAM 直填的 young 元素
+  // 须经诞生卡纳入下轮 minor 记忆集（旧实现 large 路由不标卡：元素移动后大 tuple 槽即旧址悬垂）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  vm.stack = malloc(sizeof(MsValue) * 2);
+  vm.stackTop = 2;
+  vm.stack[0] = msValueNil();  // 串 root 槽
+  vm.stack[1] = msValueNil();  // 大 tuple root 槽
+  MsObjString* s = msObjStringNew(&vm, "y", 1);
+  EXPECT(ctx, s != NULL);
+  int32_t n = (int32_t)(MS_LARGE_OBJ / sizeof(MsValue)) + 16;  // > 2048 元素：FAM 超过 32KB 线
+  MsObjTuple* t = msObjTupleNew(&vm, n);
+  EXPECT(ctx, t != NULL);
+  if (s == NULL || t == NULL) {
+    free(vm.stack);
+    vm.stack = NULL;
+    vm.stackTop = 0;
+    msVmFree(&vm);
+    return;
+  }
+  vm.stack[0] = msValueObj(&s->head);
+  vm.stack[1] = msValueObj(&t->head);
+  EXPECT(ctx, !gcIsYoung(h, &t->head));  // large：独立块单对象，诞生即 old
+  for (int32_t i = 0; i < n; i++) {
+    t->items[i] = vm.stack[0];  // 构造期直填（不经值屏障）
+  }
+  gcMinor(&vm);
+  MsObjTuple* tNow = (MsObjTuple*)vm.stack[1].as.obj;  // large 不复制：tNow == t
+  MsObj* sNow = (MsObj*)vm.stack[0].as.obj;            // 串经 root 复制迁移（sNow != s）
+  EXPECT(ctx, tNow == t);
+  EXPECT(ctx, sNow != &s->head);
+  EXPECT(ctx, tNow->items[0].as.obj == sNow && tNow->items[n - 1].as.obj == sNow);  // 槽随 minor 修正
+  vm.stack[0] = msValueNil();  // 弃串 root：串仅经大 tuple（粘性卡）可达 → 再 minor 仍存活并晋升
+  gcMinor(&vm);
+  MsObj* s2 = ((MsObjTuple*)vm.stack[1].as.obj)->items[0].as.obj;
+  EXPECT(ctx, ((MsObj*)sNow)->flags & MS_OBJ_FORWARDED && ((MsObj*)sNow)->next == s2);  // 未漏扫
+  EXPECT(ctx, s2->type == MS_OBJ_STRING && !gcIsYoung(h, s2) && MS_OBJ_AGE_OF(s2->flags) == 2);
+  free(vm.stack);
+  vm.stack = NULL;
+  vm.stackTop = 0;
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -327,6 +375,7 @@ int main(int argc, char** argv) {
       youngCycleCollected,
       promoteAfterTwo,
       barrierCrossGen,
+      largeTupleBornOldTracksYoungRefs,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

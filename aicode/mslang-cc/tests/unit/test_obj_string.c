@@ -223,8 +223,15 @@ TEST(strIterators) {  // chars/bytes 迭代与 charLen/s[i] 自洽（DoD）
   vm.stackTop = 1;
   vm.stack[0] = msValueObj(&it->head);
   gcCollectAll(&vm);
-  EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));  // it + s 存活（bt 无根被收）：markFn 漏标 str 即败
-  EXPECT(ctx, it->str == s);  // 误收则 ASan UAF
+  // T026 语义迁移：移动式 GC——str 经 markFn 槽修正指向副本；过渡 full 的 msSlabSweep 回收
+  // 无根 bt（计数 2 = it + s 副本；slab 不动，it 裸字段已重定向）
+  EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));
+  MsObjString* s2 = it->str;  // slab 本体不动，裸字段已被 markFn 重定向（旧 C 指针 s 失效）
+  EXPECT(ctx, (MsObj*)&s2->head != &s->head);
+  EXPECT(ctx, s2->byteLen == 5 && memcmp(s2->bytes, "a中b", 5) == 0);  // 载荷完好（误收/漏拷即败）
+  EXPECT(ctx, it->kind == MS_ITER_STR);  // 迭代器状态保持（耗尽位不变）
+  MsValue tail = msValueNil();
+  EXPECT(ctx, !msStrIterNext(&vm, it, &tail));  // 仍处耗尽态
   free(vm.stack);
   vm.stack = NULL;
   vm.stackTop = 0;
@@ -260,11 +267,16 @@ TEST(gcStressStrings) {  // DoD：字符串循环分配无泄漏（ASan 门禁�
     if (i % 7 == 0) {
       bool zero = false;
       MsObjString* sliced = msObjStringSlice(&vm, s, false, 0, true, 1, true, 2, &zero);
-      EXPECT(ctx, s->runeIndex != NULL);  // 非 ASCII 切片物化惰性 runeIndex（退回 ASCII 种子即败）
+      s = (MsObjString*)vm.stack[0].as.obj;  // T026：root 槽重取（slice 分配可触发回收移动源串）
+      // 非 ASCII 切片物化 runeIndex；移动副本按 D1 惰性重建（复制即重置）——两态皆须可用
+      EXPECT(ctx, msObjStringRuneIndex(&vm, s) != NULL);
       if (sliced != NULL) {
         vm.stack[0] = msValueObj(&sliced->head);  // 带已物化 runeIndex 的对象失引用后统一回收
       }
     }
+    // T026 语义迁移：回收仅发生在 VM 回边安全点（分配点永不回收）——纯 C 循环每轮显式过安全点
+    // 建模回边：小阈值经 guard 置 gcPendingFull → full（上一轮产物仅经 stack[0] 可达，随失引用回收）
+    gcSafepoint(&vm);
     size_t now = gcHeapBytes(&vm);
     if (now > maxSeen) {
       maxSeen = now;

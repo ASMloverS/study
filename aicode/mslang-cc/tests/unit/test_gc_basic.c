@@ -1,4 +1,6 @@
 // T012：堆/GC 单测（docs/tasks/T012 §5.1）
+// T026 语义迁移：分配路由 young 半空间、gcCollectAll 移动对象——回收后经 root 槽/pin 重取
+// 指针再解引用（spec §8：不再持旧 C 指针跨回收）；断言强度保持（对象数/字节/金丝雀同构）
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,10 +46,11 @@ TEST(allocAndStats) {
   TestNode* b = allocNode(&vm, 2);
   EXPECT(ctx, a != NULL && b != NULL);
   EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));
-  EXPECT_EQ(ctx, 2 * (long long)sizeof(TestNode), (long long)gcHeapBytes(&vm));
+  EXPECT_EQ(ctx, 2 * (long long)((sizeof(TestNode) + 15) & ~(size_t)15), (long long)gcHeapBytes(&vm));  // T026：16 对齐占位口径
   EXPECT_EQ(ctx, MS_OBJ_ITERATOR, (MsObjType)a->head.type);
   EXPECT_EQ(ctx, 0, a->head.flags);
-  EXPECT(ctx, vm.heap->objects == &b->head && b->head.next == &a->head);  // 头插
+  EXPECT(ctx, gcIsYoung(vm.heap, &a->head) && gcIsYoung(vm.heap, &b->head));  // T026：默认路由 young bump
+  EXPECT(ctx, (char*)b > (char*)a);  // 同半空间内地址递增
   msVmFree(&vm);
 }
 
@@ -98,7 +101,7 @@ TEST(collectDeadObjects) {  // 分配回收：死对象全收、字节回落（D
   msVmFree(&vm);
 }
 
-TEST(stackKeepalive) {  // 栈保活：模块帧值栈即整个栈（23-gc §1 过渡）
+TEST(stackKeepalive) {  // 栈保活：模块帧值栈即整个栈（23-gc §1 过渡）；T026：回收移动对象经 root 槽重取
   MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
@@ -111,7 +114,9 @@ TEST(stackKeepalive) {  // 栈保活：模块帧值栈即整个栈（23-gc §1 �
   vm.stack[0] = msValueObj(&live->head);
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 1, gcHeapObjCount(&vm));
-  EXPECT_EQ(ctx, 0xC0FFEE, (long long)live->magic);  // 误收则 ASan UAF
+  TestNode* survivor = (TestNode*)vm.stack[0].as.obj;  // root 槽重取（移动式 GC 后旧 C 指针失效）
+  EXPECT(ctx, survivor != live);  // Cheney 复制：幸存者迁移新址
+  EXPECT_EQ(ctx, 0xC0FFEE, (long long)survivor->magic);  // 误收/漏拷则失败（ASan 门禁兜底）
   free(vm.stack);
   vm.stack = NULL;
   vm.stackTop = 0;
@@ -133,11 +138,14 @@ TEST(globalKeepalive) {  // 全局表保活（T015 map 承载：map 自身为 ro
   vm.stackTop = 0;  // 清栈：live 仅经 globals map 可达
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 3, gcHeapObjCount(&vm));  // globals map + TestNode + PERMANENT intern 键
-  EXPECT_EQ(ctx, 0xABCD, (long long)live->magic);  // 误收则 ASan UAF
+  MsValue got = msValueNil();  // T026：回收移动对象——经 globals map（root 槽已修正）重取
+  MsValue kq = msValueObj(&k->head);
+  EXPECT(ctx, msObjMapGet(vm.globals, &kq, &got) == MS_MAP_OK);
+  EXPECT_EQ(ctx, 0xABCD, (long long)((TestNode*)got.as.obj)->magic);  // 误收则 ASan UAF
   msVmFree(&vm);  // globals map 归堆释放
 }
 
-TEST(chainReference) {  // A→B→C：A 可达全活；不可达则同收
+TEST(chainReference) {  // A→B→C：A 可达全活；不可达则同收；T026：链上指针经槽修正后重取
   MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
@@ -151,8 +159,11 @@ TEST(chainReference) {  // A→B→C：A 可达全活；不可达则同收
   vm.stack[0] = msValueObj(&a->head);
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 3, gcHeapObjCount(&vm));  // A 活则 B C 活
-  EXPECT_EQ(ctx, 2, (long long)b->magic);  // 幸存者金丝雀（误收则 ASan UAF）
-  EXPECT_EQ(ctx, 3, (long long)c->magic);
+  TestNode* a2 = (TestNode*)vm.stack[0].as.obj;   // root 槽重取
+  TestNode* b2 = (TestNode*)a2->child.as.obj;     // 子槽已被 FORWARD 修正
+  TestNode* c2 = (TestNode*)b2->child.as.obj;
+  EXPECT_EQ(ctx, 2, (long long)b2->magic);  // 幸存者金丝雀（误收/漏修则 ASan UAF/失败）
+  EXPECT_EQ(ctx, 3, (long long)c2->magic);
   free(vm.stack);
   vm.stack = NULL;
   vm.stackTop = 0;
@@ -195,18 +206,20 @@ TEST(freeFnReleasesListData) {  // T013：sweep/heapFree 经 freeFn 释放 list 
   msVmFree(&vm);
 }
 
-TEST(permanentSurvives) {  // permanent：无 root 引用也不回收；heapFree 释放
+TEST(permanentSurvives) {  // permanent：无 root 引用也不回收（T026：dead-walk 自保复制 + pin 修正表重定向）
   MsVM vm;
   msVmInit(&vm);
   MsObj* perm = &allocNode(&vm, 0x1234)->head;
   perm->flags |= MS_OBJ_PERMANENT;  // intern/常量池雏形（intern 表归 T013）
+  gcPinRegister(&vm, &perm);  // 不可达永久对象经 pin 槽持引用（pins 非 root：存活性由 PERMANENT 语义保）
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 1, gcHeapObjCount(&vm));
-  EXPECT_EQ(ctx, 0x1234, (long long)((TestNode*)perm)->magic);  // 金丝雀：统计与释放失同步时兜底（误收则 ASan UAF）
+  EXPECT_EQ(ctx, 0x1234, (long long)((TestNode*)perm)->magic);  // 金丝雀：pin 已重定向至保身副本
+  gcPinUnregister(&vm, &perm);
   msVmFree(&vm);  // 含 permanent 全释放（ASan 无泄漏）
 }
 
-TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳定（DoD）
+TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳定（DoD）；T026：guard=full(OOM 语义)后回
 #ifdef _MSC_VER
   _putenv("MS_GC_HEAP_MAX=4096");
 #else
@@ -216,12 +229,17 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
   msVmInit(&vm);  // gcHeapInit 读 env
   size_t maxSeen = 0;
   for (int i = 0; i < 10000; i++) {
-    (void)allocNode(&vm, (ms_u64)i);  // 死对象：guard 触发全量回收
+    (void)allocNode(&vm, (ms_u64)i);  // 死对象
+    // T026 语义迁移：回收仅发生在 VM 回边安全点（分配点永不回收）——纯 C 循环无回边即无回收；
+    // 每轮显式过安全点建模回边：guard 置 gcPendingFull → 此处 full（young 死对象经 minor 清空）
+    gcSafepoint(&vm);
     size_t now = gcHeapBytes(&vm);
     if (now > maxSeen) {
       maxSeen = now;
     }
   }
+  EXPECT(ctx, !vm.hasError);  // 死对象可收：full 后总量回落，不触 OOM
+  EXPECT(ctx, vm.heap->minorCount > 0);  // 自动触发实证
   EXPECT(ctx, maxSeen < 4096 + 2 * sizeof(TestNode));  // 阈值 + 单次分配余量
   EXPECT(ctx, gcHeapObjCount(&vm) < 200);
   msVmFree(&vm);
@@ -244,8 +262,9 @@ TEST(listChildrenKeepalive) {  // T014：list 子引用标记（markChildren 递
   EXPECT(ctx, msObjListPush(&vm, outer, msValueObj(&inner->head)));
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));
+  outer = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;  // T026：root 槽重取（移动式 GC）
   EXPECT_EQ(ctx, 1, outer->count);
-  EXPECT(ctx, ((MsObjList*)outer->items[0].as.obj) == inner);  // inner 存活且未被误收
+  EXPECT(ctx, outer->items[0].as.obj != NULL && outer->items[0].as.obj->type == MS_OBJ_LIST);  // inner 存活且未被误收
   msVmFree(&vm);
 }
 

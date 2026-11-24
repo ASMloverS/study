@@ -220,21 +220,26 @@ TEST(stringValueMigration) {  // T013：string 即 MS_VAL_OBJ；值相等（inte
   free(r.out);
 }
 
-TEST(stringConstLoadUnderGcPressure) {  // 回归：低阈值下字面量经 LOAD_CONST 不被误收（C1 消费式 intern）
-  // runSrc 每 VM 重建：窗口前累计分配仅一个临时串（~90B），阈值须 ≤ 该值才在 intern 拷贝分配点武装 guard；
-  // 取 1 = 任意平台确定复现（reviewer 探针同值）。gcCollectAll 不使分配失败，无 OOM 环风险
-#ifdef _MSC_VER
-  _putenv("MS_GC_HEAP_MAX=1");
+TEST(stringConstLoadUnderGcPressure) {  // 回归：GC 压强下字面量经 LOAD_CONST 不被误收（C1 消费式 intern）
+  // T026 语义迁移：阈值 1 → full 后仍超即 OOM（perm 活集常在）——改为大阈 + 死串搅动跨阈多次
+  // full + 最小 young（4KB：LOAD_CONST/intern 分配窗口高频触发 minor），压测语义保持
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+  _putenv("MS_GC_HEAP_MAX=131072");
 #else
-  setenv("MS_GC_HEAP_MAX", "1", 1);
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+  setenv("MS_GC_HEAP_MAX", "131072", 1);
 #endif
-  RunResult r = runSrc("var s = \"abcdefghijklmnopqrstuvwxyz0123456789\"\nprint(s)\nprint(s)");
+  RunResult r = runSrc("var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n"
+                       "var s = \"abcdefghijklmnopqrstuvwxyz0123456789\"\nprint(s)\nprint(s)");
   EXPECT(ctx, r.compileOk);
   EXPECT_STREQ(ctx, "abcdefghijklmnopqrstuvwxyz0123456789\nabcdefghijklmnopqrstuvwxyz0123456789\n", r.out);
   free(r.out);
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
   _putenv("MS_GC_HEAP_MAX=");
 #else
+  unsetenv("MS_GC_YOUNG_KB");
   unsetenv("MS_GC_HEAP_MAX");
 #endif
 }
@@ -403,20 +408,26 @@ TEST(formatStringInterp) {  // 03 §9：任意表达式 + 嵌套 + str 形态
 }
 
 TEST(strFormGcPressure) {  // D10 GC 纪律：list/插值 form 构建的分配窗口内值与产物均在栈 root
-#ifdef _MSC_VER
-  _putenv("MS_GC_HEAP_MAX=1");
+  // T026 语义迁移：阈值 1 → OOM-by-design；改为大阈 + 死串搅动 + 最小 young（压测语义保持）
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+  _putenv("MS_GC_HEAP_MAX=131072");
 #else
-  setenv("MS_GC_HEAP_MAX", "1", 1);
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+  setenv("MS_GC_HEAP_MAX", "131072", 1);
 #endif
   // 临时 list 仅经 OP_CALL 实参槽/FORMAT_STRING 表达式槽存活：回收窗口误收即 ASan UAF
-  RunResult r = runSrc("var xs = [1, [2, \"a\"], \"b\"]\nprint([xs, 3])\nprint(str([xs]))\nprint(\"${[xs, 1]}\")");
+  RunResult r = runSrc("var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n"
+                       "var xs = [1, [2, \"a\"], \"b\"]\nprint([xs, 3])\nprint(str([xs]))\nprint(\"${[xs, 1]}\")");
   EXPECT(ctx, r.compileOk);
   EXPECT_STREQ(ctx, "[[1, [2, \"a\"], \"b\"], 3]\n[[1, [2, \"a\"], \"b\"]]\n[[1, [2, \"a\"], \"b\"], 1]\n",
                r.out);
   free(r.out);
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
   _putenv("MS_GC_HEAP_MAX=");
 #else
+  unsetenv("MS_GC_YOUNG_KB");
   unsetenv("MS_GC_HEAP_MAX");
 #endif
 }

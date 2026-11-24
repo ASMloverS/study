@@ -96,6 +96,28 @@ static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
 static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
 
+// T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
+// 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
+// minor）——回收与构建交错的压测语义保持
+static RunResult runSrcGcStress(const char* src) {
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+#else
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+#endif
+  char* buf = malloc(strlen(src) + 64);
+  MS_ASSERT(buf != NULL);
+  snprintf(buf, strlen(src) + 64, "var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n%s", src);
+  RunResult r = runSrcCommon(buf, "131072");
+  free(buf);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
+#else
+  unsetenv("MS_GC_YOUNG_KB");
+#endif
+  return r;
+}
+
 // ---------- 编译层（Task 1） ----------
 
 TEST(genStarFuncCompiles) {  // func* 声明：AST_YIELD 可编译（今日 default 分支报"不支持"→ compileOk false）
@@ -375,26 +397,66 @@ TEST(genexpMultiForDependent) {  // 依赖型第二 iterable：fors[i≥1] 逐�
   free(r.out);
 }
 
+// ---------- 嵌套运行窗口回归（T026：嵌套运行窗口可移动对象） ----------
+
+TEST(nestedGcGeneratorMaterialization) {
+  // churn 每次调用分配越 young 7/8 线（缺省 256KB 下亦真实触发 minor）：生成器恢复/谓词调用等嵌套
+  // 运行窗口内 GC 移动 young 对象——窗口后沿用 C 副本（迭代器/回调/元素）即旧址
+  //（旧实现：toList 排干生成器时次轮推进读旧址即崩；each 同理）
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "func* gen(n) {\n"
+      "    for i in range(n) {\n"
+      "        churn()\n"
+      "        yield [i, i * 10]\n"
+      "    }\n"
+      "}\n"
+      "var xs = [1, 2, 3, 4, 5, 6]\n"
+      "print(gen(4).toList())\n"
+      "var evens = (x for x in xs if x % 2 == 0)\n"
+      "print(evens.drop(1).take(2).toList())\n"
+      "gen(3).each(func(x) { churn(); return nil })\n"
+      "print(\"each-ok\")\n"
+      "var total = 0\n"
+      "for v in gen(3) {\n"
+      "    churn()\n"
+      "    total = total + v[1]\n"
+      "}\n"
+      "print(total)\n"
+      "print(sum(x for x in xs if x < 5), min(x * 10 for x in xs), "
+      "max(x * 10 for x in xs), len(set(x % 3 for x in xs)))");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "[[0, 0], [1, 10], [2, 20], [3, 30]]\n[4, 6]\neach-ok\n30\n10 10 60 3\n", r.out);
+  free(r.out);
+}
+
 // ---------- GC 压力（Task 7） ----------
 
 TEST(gcSuspendedReachableSurvives) {  // DoD：挂起生成器可达 → 快照/闭包跨多轮回收存活
-  RunResult r = runSrcHeapCap(
+  RunResult r = runSrcGcStress(
       "func* nums() {\n    yield 1\n    yield 2\n    yield 3\n}\n"
       "var g = nums()\nprint(next(g))\n"
       "for i in range(100) {\n    var junk = range(50).toList()\n}\n"
-      "print(next(g), next(g), next(g))",
-      "1024");
+      "print(next(g), next(g), next(g))");
   EXPECT(ctx, r.compileOk);
   EXPECT_STREQ(ctx, "1\n2 3 nil\n", r.out);
   free(r.out);
 }
 
 TEST(gcUnreachableCoroutinesSwept) {  // DoD：不可达挂起协程连同快照清扫（freeData 路径）
-  RunResult r = runSrcHeapCap(
+  RunResult r = runSrcGcStress(
       "func* nums() {\n    var big = range(20).toList()\n    yield len(big)\n    yield 99\n}\n"
       "var total = 0\nfor i in range(200) {\n    var junk = nums()\n    next(junk)\n    total = total + 1\n}\n"
-      "print(total)",
-      "1024");
+      "print(total)");
   EXPECT(ctx, r.compileOk);
   EXPECT_STREQ(ctx, "200\n", r.out);
   free(r.out);
@@ -429,6 +491,7 @@ int main(int argc, char** argv) {
       genexpMultiFor,
       genexpCapturesOuterLocal,
       genexpMultiForDependent,
+      nestedGcGeneratorMaterialization,
       gcSuspendedReachableSurvives,
       gcUnreachableCoroutinesSwept,
   };

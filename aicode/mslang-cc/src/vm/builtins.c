@@ -696,11 +696,13 @@ static void sortRec(SortCtx* c, int32_t* idx, int32_t* tmp, int32_t lo, int32_t 
 
 // sorted 键物化（专设）：L（栈 base 槽 root）逐元素调 key 压栈 → CollectStackToList → keys list 压栈；
 // 返回 false 时错误槽已置（key 调用/栈溢出/OOM），错误路径 stackTop 不恢复
-static bool sortedCollectKeys(MsVM* vm, const MsValue* keyFn, int32_t base, int32_t n) {
-  MsObjList* L = (MsObjList*)vm->stack[base].as.obj;
+// T026：嵌套运行窗口可移动对象——key 脚本闭包运行期可命中回边 GC：keySlot 为其在 OP_CALL 实参区的
+// 栈槽下标（key 闭包仍居栈 root），每次调用经槽取值；L 同理逐元素重取（按参 C 副本跨窗即旧址）
+static bool sortedCollectKeys(MsVM* vm, int32_t keySlot, int32_t base, int32_t n) {
   for (int32_t i = 0; i < n; i++) {
     MsValue k;
-    if (!msVmCallValue(vm, keyFn, &L->items[i], 1, &k)) {  // 实参首压即 root（call.c 公共面）
+    if (!msVmCallValue(vm, &vm->stack[keySlot], &((const MsObjList*)vm->stack[base].as.obj)->items[i], 1,
+                       &k)) {  // 实参首压即 root（call.c 公共面）
       if (!vm->hasError) {
         bErr(vm, "RuntimeError: out of memory");
       }
@@ -734,12 +736,14 @@ static MsValue nativeSorted(MsVM* vm, int32_t argc, const MsValue* args) {
     reverse = args[2].as.b;
   }
   MsValue keyFn = msValueNil();
+  int32_t keySlot = -1;
   if (argc >= 2) {
     if (args[1].kind != MS_VAL_NIL && args[1].kind != MS_VAL_NATIVE && !msIsCallableObj(&args[1])) {
       bErr(vm, "TypeError: sorted key must be a function");
       return msValueNil();
     }
     keyFn = args[1];
+    keySlot = (int32_t)(&args[1] - vm->stack);  // key 实参栈槽下标（T026：调用窗口后经槽取值）
   }
   MsValue it;
   if (!msIterFromValue(vm, args[0], &it)) {
@@ -761,10 +765,11 @@ static MsValue nativeSorted(MsVM* vm, int32_t argc, const MsValue* args) {
   int32_t n = L->count;
   const MsValue* keys = L->items;  // key 缺省：元素自身即键
   if (keyFn.kind != MS_VAL_NIL && n > 0) {
-    if (!sortedCollectKeys(vm, &keyFn, base, n)) {
+    if (!sortedCollectKeys(vm, keySlot, base, n)) {
       return msValueNil();
     }
     keys = ((const MsObjList*)vm->stack[vm->stackTop - 1].as.obj)->items;
+    L = (MsObjList*)vm->stack[base].as.obj;  // T026：key 调用窗口后重取（L 可已移动）
   }
   int32_t* idx = NULL;
   int32_t* tmp = NULL;

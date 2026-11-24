@@ -63,7 +63,7 @@ bool msExceptionsEnsure(MsVM* vm) {
   if (!msVmPush(vm, msValueObj(&root->head))) {  // mro 构建窗口的栈 root
     return false;  // StackOverflow 槽已置
   }
-  root->mro = msObjListNew(vm);  // root 已栈 root：分配窗口安全；返回即挂入随 root 可达
+  root->mro = msObjListNewPerm(vm);  // T026 perm 载荷（挂入 perm root）；root 已栈 root：分配窗口安全
   if (root->mro == NULL || !msObjListPush(vm, root->mro, msValueObj(&root->head))) {
     return failOom(vm);  // 半成品 root 交 GC 回收
   }
@@ -81,7 +81,7 @@ bool msExceptionsEnsure(MsVM* vm) {
       return false;  // StackOverflow 槽已置
     }
     MsObjClass* parent = vm->excClasses[kExcTree[i].parent];  // 已登记：常驻 root
-    k->mro = msObjListNew(vm);  // k 已栈 root
+    k->mro = msObjListNewPerm(vm);  // T026 perm 载荷（挂入 perm k）；k 已栈 root
     bool ok = k->mro != NULL && msObjListPush(vm, k->bases, msValueObj(&parent->head)) &&
               msObjListPush(vm, k->mro, msValueObj(&k->head));  // push 非 GC 点（obj_list.c 头注）
     for (int32_t m = 0; ok && m < parent->mro->count; m++) {  // 单继承链直拷（无合并）

@@ -361,12 +361,17 @@ TEST(sumListNoInitTypeError) {  // 缺省 init 为 int 0：0+[1] 不可加 → T
 }
 
 TEST(gcPressureBuiltins) {  // 小堆重复回收窗口下聚合族正确性（env 同款见 test_obj_map.c）
+  // T026 语义迁移：阈 4096 < perm 活集（异常树 ~17KB）→ OOM-by-design；大阈 + 死串搅动 +
+  // 最小 young（4KB）等价压测（full 跨阈多次触发 + minor 高频），断言不变
 #ifdef _MSC_VER
-  _putenv("MS_GC_HEAP_MAX=4096");
+  _putenv("MS_GC_YOUNG_KB=4");
+  _putenv("MS_GC_HEAP_MAX=131072");
 #else
-  setenv("MS_GC_HEAP_MAX", "4096", 1);
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+  setenv("MS_GC_HEAP_MAX", "131072", 1);
 #endif
-  RunResult r = runSrc("print(sum(range(200)))\nprint(len(set(range(50))))\n"
+  RunResult r = runSrc("var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n"
+                       "print(sum(range(200)))\nprint(len(set(range(50))))\n"
                        "var xs = [9, 1, 8, 2, 7, 3, 6, 4, 5, 0]\n"
                        "print(sorted(xs, nil, false))\nprint(sorted(xs, nil, true))\n"
                        "print(sum([[1], [2], [3]], []))");
@@ -377,8 +382,10 @@ TEST(gcPressureBuiltins) {  // 小堆重复回收窗口下聚合族正确性（e
                r.out);
   free(r.out);
 #ifdef _MSC_VER
+  _putenv("MS_GC_YOUNG_KB=");
   _putenv("MS_GC_HEAP_MAX=");
 #else
+  unsetenv("MS_GC_YOUNG_KB");
   unsetenv("MS_GC_HEAP_MAX");
 #endif
 }
@@ -627,6 +634,46 @@ TEST(iterEmptySource) {  // 空源惰性：排干即空 list
   free(r.out);
 }
 
+TEST(nestedGcIterAdaptersAndAggregates) {
+  // T026：嵌套运行窗口可移动对象——回调/生成器恢复窗口内 GC（churn 每次分配越 young 7/8 线）
+  // 移动 young 对象：filter 保留下来的元素、each 的迭代器/回调、zip/enumerate 源、sorted 的 key
+  // 闭包与源表均须跨窗有效（旧实现：filter 回传旧址元素、sorted 次轮起以旧址闭包为被调即崩）
+  RunResult r = runSrc(
+      "func churn() {\n"
+      "    var junk = \"\"\n"
+      "    for k in range(600) {\n"
+      "        junk = \"junk-\" + str(k)\n"
+      "        junk = junk + \"-suffix-\" + str(k)\n"
+      "        junk = junk + junk\n"
+      "        junk = junk + junk\n"
+      "    }\n"
+      "    return len(junk)\n"
+      "}\n"
+      "func* gen(n) {\n"
+      "    for i in range(n) {\n"
+      "        churn()\n"
+      "        yield [i, i * 10]\n"
+      "    }\n"
+      "}\n"
+      "var xs = [1, 2, 3, 4, 5, 6]\n"
+      "var objs = [[1], [2, 2], [3]]\n"
+      "print(iter(objs).filter(func(x) { churn(); return true }).toList())\n"
+      "print(iter(objs).map(func(x) { churn(); return [len(x)] }).toList())\n"
+      "iter(objs).each(func(x) { churn(); return nil })\n"
+      "print(\"each-ok\")\n"
+      "print(zip(gen(3), gen(3)).toList())\n"
+      "print(enumerate(gen(2)).toList())\n"
+      "print(sorted([[3], [1], [2]], func(x) { churn(); return len(x) }, false))\n"
+      "print(sorted(xs, func(x) { churn(); return -x }, false))");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx,
+               "[[1], [2, 2], [3]]\n[[1], [2], [1]]\neach-ok\n"
+               "[([0, 0], [0, 0]), ([1, 10], [1, 10]), ([2, 20], [2, 20])]\n"
+               "[(0, [0, 0]), (1, [1, 10])]\n[[3], [1], [2]]\n[6, 5, 4, 3, 2, 1]\n",
+               r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -686,6 +733,7 @@ int main(int argc, char** argv) {
       mapScriptFnExecutes,
       iterDeepChain,
       iterEmptySource,
+      nestedGcIterAdaptersAndAggregates,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

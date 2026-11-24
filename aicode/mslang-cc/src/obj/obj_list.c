@@ -23,6 +23,20 @@ MsObjList* msObjListNew(MsVM* vm) {
   return list;
 }
 
+// 永久 list（T026 perm 载荷路由：perm 容器的构造窗口裸挂接不经值屏障——载荷须同 perm，
+// 使 perm 裸字段只指 perm）；items 数组仍为外部 malloc（随 freeFn/heapFree 释放）
+MsObjList* msObjListNewPerm(MsVM* vm) {
+  MsObjList* list = (MsObjList*)msObjAllocPerm(vm, MS_OBJ_LIST, sizeof(MsObjList));
+  if (list == NULL) {
+    return NULL;
+  }
+  list->items = NULL;
+  list->count = 0;
+  list->cap = 0;
+  list->version = 0;
+  return list;
+}
+
 bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
   if (list->count == list->cap) {
     int32_t cap = list->cap == 0 ? 8 : list->cap * 2;

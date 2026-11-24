@@ -8,12 +8,22 @@
 #include "obj/obj_list.h"
 
 MsObjCoroutine* msObjCoroutineNew(MsVM* vm, const Chunk* chunk, MsObjClosure* closure) {
+  // T026 移动修正：closure（可 young）自栈 root——分配点可触发收集，窗口后经槽重取再挂接
+  //（存旧址即协程闭包字段自诞生起失效）
+  const bool rooted = closure != NULL;
+  if (rooted && !msVmPush(vm, msValueObj(&closure->head))) {
+    return NULL;  // StackOverflow 槽已置
+  }
   MsObjCoroutine* co = (MsObjCoroutine*)msObjAlloc(vm, MS_OBJ_COROUTINE, sizeof(MsObjCoroutine));
+  MsObjClosure* closureNow = rooted ? (MsObjClosure*)vm->stack[vm->stackTop - 1].as.obj : NULL;
+  if (rooted) {
+    vm->stackTop--;  // 弹 closure root（成败路径皆收口）
+  }
   if (co == NULL) {
     return NULL;
   }
   co->chunk = chunk;
-  co->closure = closure;
+  co->closure = closureNow;
   co->stack = NULL;
   co->stackTop = co->stackCap = 0;
   co->ip = 0;

@@ -23,17 +23,22 @@ static const MsObjTuple* recvTuple(const MsValue* args) {
   return (const MsObjTuple*)args[0].as.obj;
 }
 
+// T026：嵌套运行窗口可移动对象——带 __eq__ 用户窗口的方法须每轮经 CALL_METHOD 栈槽重取接收者
+//（args 即 vm->stack 内部；栈基下标跨压栈搬移稳定，按值/按参的 C 副本跨窗即旧址）
+static const MsObjTuple* recvTupleSlot(const MsVM* vm, int32_t base) {
+  return (const MsObjTuple*)vm->stack[base].as.obj;
+}
+
 static MsValue tupCount(MsVM* vm, int32_t argc, const MsValue* args) {
   if (argc != 2) {
     methodError(vm, "ArgumentError: count expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
-  const MsObjTuple* t = recvTuple(args);
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：tuple/needle 每轮经栈槽重取（[base+1]=needle）
   int32_t n = 0;
-  for (int32_t i = 0; i < t->count; i++) {  // T021 vm-ful（tuple 定长，无实时界问题）
+  for (int32_t i = 0; i < recvTupleSlot(vm, base)->count; i++) {  // T021 vm-ful（tuple 定长，无实时界问题）
     bool eq = false;
-    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &recvTupleSlot(vm, base)->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {
@@ -49,11 +54,10 @@ static MsValue tupIndexOf(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: indexOf expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝（同 tupCount 纪律）
-  const MsObjTuple* t = recvTuple(args);
-  for (int32_t i = 0; i < t->count; i++) {
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：tuple/needle 每轮经栈槽重取（tupCount 同款）
+  for (int32_t i = 0; i < recvTupleSlot(vm, base)->count; i++) {
     bool eq = false;
-    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &recvTupleSlot(vm, base)->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {
@@ -68,11 +72,10 @@ static MsValue tupContains(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: contains expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝（同 tupCount 纪律）
-  const MsObjTuple* t = recvTuple(args);
-  for (int32_t i = 0; i < t->count; i++) {
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：tuple/needle 每轮经栈槽重取（tupCount 同款）
+  for (int32_t i = 0; i < recvTupleSlot(vm, base)->count; i++) {
     bool eq = false;
-    if (!msDunderEqual(vm, &t->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &recvTupleSlot(vm, base)->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {

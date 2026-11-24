@@ -33,12 +33,19 @@ MsObjClosure* msObjClosureNew(MsVM* vm, MsObjFunction* fn) {
   if (n < 0 || (size_t)n > (SIZE_MAX - sizeof(MsObjClosure)) / sizeof(MsObjUpvalue*)) {
     return NULL;
   }
+  // T026 移动修正：fn（可 young）自栈 root——分配点可触发收集，窗口后经槽重取再挂接
+  //（存旧址即闭包自诞生起指向失效对象）
+  if (!msVmPush(vm, msValueObj(&fn->head))) {
+    return NULL;  // StackOverflow 槽已置
+  }
   MsObjClosure* c = (MsObjClosure*)msObjAlloc(vm, MS_OBJ_CLOSURE,
                                               sizeof(MsObjClosure) + sizeof(MsObjUpvalue*) * (size_t)n);
+  MsObjFunction* fnNow = (MsObjFunction*)vm->stack[vm->stackTop - 1].as.obj;  // 分配窗口后 fn 现址
+  vm->stackTop--;  // 弹 fn root（成败路径皆收口）
   if (c == NULL) {
     return NULL;
   }
-  c->fn = fn;
+  c->fn = fnNow;
   for (int32_t i = 0; i < n; i++) {
     c->upvalues[i] = NULL;  // 零初始化即 GC 安全（CLOSURE 填充归 Task 4）
   }
@@ -100,8 +107,11 @@ bool msFuncAttrGet(MsVM* vm, const MsValue* f, const char* name, int32_t nameLen
       return false;  // StackOverflow 槽已置
     }
     int32_t start = (chunk->flags & MS_CHUNK_METHOD) != 0 ? 1 : 0;  // 方法首参 this 为隐式接收者，不入表
+    const int32_t listSlot = vm->stackTop - 1;  // list root 槽下标（intern 窗口后经槽重取）
     for (int32_t i = start; i < chunk->paramCount; i++) {
       MsObjString* s = msInternBytes(vm, chunk->params[i].name, chunk->params[i].len);
+      // T026：intern miss 经 guard 可触发收集——list 经 root 槽重取（旧址 push/回写即参数表残缺）
+      list = (MsObjList*)vm->stack[listSlot].as.obj;
       if (s == NULL || !msObjListPush(vm, list, msValueObj(&s->head))) {
         vm->stackTop--;  // 弹 list（错误路径恢复栈）
         attrErr(vm);

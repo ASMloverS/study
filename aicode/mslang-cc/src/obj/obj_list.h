@@ -17,6 +17,8 @@ typedef struct MsObjList {
 } MsObjList;
 
 MsObjList* msObjListNew(MsVM* vm);  // 空表（items NULL）
+// 永久空表（T026 perm 载荷路由：perm 容器子表同 perm，保"perm 裸字段只指 perm"）
+MsObjList* msObjListNewPerm(MsVM* vm);
 // 尾加（倍增；结构性修改 version++；分配失败返回 false 且列表不变）
 bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v);
 // 预留容量（容量变化非结构修改，不 bump；失败 false 且列表不变；BUILD_LIST 直填/split 收集前调用）

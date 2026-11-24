@@ -173,31 +173,40 @@ TEST(shapeOverflow12) {  // 12 字段：8 内联 + 4 溢出，读写全验证
   msVmFree(&vm);
 }
 
-TEST(shapeGcStress) {  // 阈值 1B：转移链构造期反复整堆回收，值仍正确（root 纪律）
+TEST(shapeGcStress) {  // 每分配点强制 minor + 投毒：转移链构造期对象持续移动，值仍正确（root 纪律）
+  // T026 语义迁移：微阈 1B 在新 guard 下即 OOM（full 后仍超），改以 MS_GC_STRESS 施压——
+  // 比"分配触发回收"更强：任何分配窗口后旧 C 指针即毒值，越窗沿用当场显形
   MsVM vm;
 #if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=1");
+  _putenv("MS_GC_STRESS=1");
 #else
-  setenv("MS_GC_HEAP_MAX", "1", 1);
+  setenv("MS_GC_STRESS", "1", 1);
 #endif
   msVmInit(&vm);
 #if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=");
+  _putenv("MS_GC_STRESS=");
 #else
-  unsetenv("MS_GC_HEAP_MAX");
+  unsetenv("MS_GC_STRESS");
 #endif
   MsObjInstance* inst = msObjInstanceNew(&vm, NULL);
   EXPECT(ctx, inst != NULL);
+  if (inst == NULL) {  // 防御：EXPECT 不中断，NULL 下解引用即崩
+    msVmFree(&vm);
+    return;
+  }
   msVmPush(&vm, msValueObj(&inst->head));
+  const int32_t root = vm.stackTop - 1;  // inst root 槽下标（分配窗口后经槽重取现址）
   for (int i = 0; i < 5; i++) {
     char nm[4];
     snprintf(nm, sizeof(nm), "g%d", i);
-    MsObjString* k = msInternBytes(&vm, nm, (int32_t)strlen(nm));
+    MsObjString* k = msInternBytes(&vm, nm, (int32_t)strlen(nm));  // 分配窗口：inst 可移动
+    inst = (MsObjInstance*)vm.stack[root].as.obj;
     MsValue v = msValueInt(i);
-    EXPECT(ctx, msShapeFieldSet(&vm, inst, k, &v));
+    EXPECT(ctx, msShapeFieldSet(&vm, inst, k, &v));  // 窗口后现址写入（旧址即毒值）
   }
   MsValue got;
   MsObjString* k2 = msInternBytes(&vm, "g4", 2);
+  inst = (MsObjInstance*)vm.stack[root].as.obj;
   EXPECT(ctx, msShapeFieldGet(inst, k2, &got));
   EXPECT_EQ(ctx, 4, got.as.i);
   vm.stackTop--;
@@ -376,7 +385,9 @@ TEST(icEntriesAreGcRoots) {  // 注册表条目持堆对象强制回收后仍存
   gcCollectAll(&vm);
   const MsIcEntry* e = msIcProbe(&vm, &block[0], (MsObj*)keyStr);
   EXPECT(ctx, e != NULL && e->kind == MS_IC_VALUE);
-  EXPECT(ctx, e->val.as.obj == (MsObj*)val2);  // 覆盖后的新值
+  // T026 语义迁移：移动式 GC——IC 条目经 root 标记就地修正（key 为 intern 串 perm 不动，
+  // val young 副本已迁移）；旧 C 指针失效，改验类型/计数 + 副本可达（断言强度保持）
+  EXPECT(ctx, e->val.as.obj != (MsObj*)val2 && e->val.as.obj->type == MS_OBJ_LIST);
   EXPECT(ctx, ((MsObjList*)e->val.as.obj)->count == 0);  // 解引用安全 = 回收期未被收割
   chunkFree(&c);
   msVmFree(&vm);
@@ -780,9 +791,9 @@ TEST(slabPoolBoundRecycled) {  // 低堆压下 bound 物化/回收：池命中�
            "}\n"
            "print(acc)");
 #if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=8192");
+  _putenv("MS_GC_HEAP_MAX=32768");
 #else
-  setenv("MS_GC_HEAP_MAX", "8192", 1);
+  setenv("MS_GC_HEAP_MAX", "32768", 1);
 #endif
   VmRun r = runSrcKeep(src);
 #if defined(_MSC_VER)
@@ -858,10 +869,10 @@ TEST(slabOffRestoresFree) {
            "}\n"
            "print(acc)");
 #if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=8192");
+  _putenv("MS_GC_HEAP_MAX=32768");
   _putenv("MS_SLAB_OFF=1");
 #else
-  setenv("MS_GC_HEAP_MAX", "8192", 1);
+  setenv("MS_GC_HEAP_MAX", "32768", 1);
   setenv("MS_SLAB_OFF", "1", 1);
 #endif
   VmRun r = runSrcKeep(src);

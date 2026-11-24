@@ -6,6 +6,7 @@
 
 #include "common/common.h"
 #include "gc/gc.h"
+#include "gc/gc_old.h"
 
 #define INTERN_INIT_CAP 256  // 初始容量（2^n；负载 > 75% 倍容再哈希）
 
@@ -72,14 +73,18 @@ MsObjString* msInternBytes(MsVM* vm, const char* bytes, int32_t len) {
       return hit;
     }
   }
-  // 消费式：New 的 memcpy 源为调用方缓冲（非 GC 管理，guard 收集无窗口）；入表路径零分配
-  MsObjString* s = msObjStringNew(vm, bytes, len);
+  // 消费式：New 的 memcpy 源为调用方缓冲（非 GC 管理，guard 收集无窗口）；新串直落永久块
+  // （T026 intern 路由：表 ⊆ perm ⇒ ConstEntry.strObj/IC GLOBAL 键永不变址）
+  MsObjString* s = msObjStringNewPerm(vm, bytes, len);
   return s == NULL ? NULL : msInternObj(vm, s);
 }
 
 // 消费式 intern（C1）：probe 命中既有等值串则返回之（s 未入表，无引用待回收）；
-// miss 则 s 本身标永久入表。全程零 GC 分配——调用方未扎根的临时串在窗口内不可能被回收；
-// grow 仅 calloc 槽位数组再哈希（非 GC 路径，只搬指针不读对象本体）
+// miss 则入表——s 若非永久块对象（LOAD_CONST 的 young 串）先落永久副本再插表
+// （T026：intern 表 ⊆ perm 不变式 ⇒ ConstEntry.strObj 裸指针永不变址）。
+// GC 窗口：永久副本分配经 guard 可触发收集——源字节先拷 malloc 缓冲（s 可为调用方未扎根的
+// young 串，收集后其内嵌 bytes 不可再读）；grow 仅 calloc 槽位数组再哈希（只搬指针）。
+// 失败（OOM 槽已置 / 缓冲分配失败）返回 NULL
 MsObjString* msInternObj(MsVM* vm, MsObjString* s) {
   MsInternTable* t = vm->intern;
   if (t->slots == NULL) {
@@ -92,8 +97,21 @@ MsObjString* msInternObj(MsVM* vm, MsObjString* s) {
   if (t->slots[idx] != NULL) {
     return t->slots[idx];  // 命中：s 弃用
   }
-  s->head.flags |= MS_OBJ_PERMANENT;
-  t->slots[idx] = s;  // idx 即 probe 落点：两查之间零分配，必然仍空（同 internInsert 契约）
+  if (!gcObjInBlocks(vm->heap->permBlocks, &s->head)) {
+    size_t n = s->byteLen;
+    char* buf = malloc(n + 1);  // +1：空串免 malloc(0) 返回 NULL 的歧义
+    if (buf == NULL) {
+      return NULL;
+    }
+    memcpy(buf, s->bytes, n);
+    MsObjString* perm = msObjStringNewPerm(vm, buf, (int32_t)n);  // 永久副本（原 s 弃用交 GC）
+    free(buf);
+    if (perm == NULL) {
+      return NULL;
+    }
+    s = perm;
+  }
+  t->slots[idx] = s;  // idx 即 probe 落点：两查之间仅 guard 收集（表槽全 perm 不动，落点必然仍空）
   t->count++;
   if (t->count * 4 > t->cap * 3) {  // 负载 > 75%
     internGrow(t);
@@ -101,7 +119,8 @@ MsObjString* msInternObj(MsVM* vm, MsObjString* s) {
   return s;
 }
 
-// T026：intern 表 root 标记（gc.c markRoots 尾接入）——动态 intern 的 young 串经 root 覆盖；perm 串天然不移动
+// T026：intern 表 root 标记（gc.c markRoots 尾接入）——表 ⊆ perm（msInternObj 永久副本
+// 路由）后为防御性双保险：perm 不动 ⇒ 标记为幂等 no-op，若未来路由漂移仍保有正确性
 void msInternMarkRoots(MsVM* vm) {
   MsInternTable* t = vm->intern;
   for (size_t i = 0; i < t->cap; i++) {  // 表未建（slots=NULL 且 cap=0）零循环

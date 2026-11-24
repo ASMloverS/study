@@ -1,6 +1,6 @@
 // slab 池实现（T022，22 §9 → T026 arena 化）：{type, size} → 池类静态注册表（尺寸编译期常量）
-// 池对象居 64KB arena 定长 chunk（old 性质，不复制、不挂 heap->objects）；
-// 回收洞经 free-list 同址复用，不经 bump；arena 整体由 gcHeapFree 释放
+// 池对象居 64KB arena 定长 chunk（old 性质，永不复制）；回收洞经 free-list 同址复用，不经 bump；
+// arena 整体由 gcHeapFree 释放；死 chunk 回收仅经 full GC 的 msSlabSweep（minor 不置 MARK）
 #include "obj/slab.h"
 
 #include <string.h>
@@ -94,9 +94,8 @@ static void chunkRetire(GcHeap* heap, MsSlabPool pool, GcSlabArena* a, int32_t i
   chunkInUseSet(a, idx, false);
   a->usedCount--;
   size_t chunkSize = heap->slabChunk[pool];
-  heap->bytes -= chunkSize;  // 与分配对称（阈值 guard / gcHeapBytes 口径；Task 6 改四计数汇总）
-  heap->count--;
-  heap->slabBytes -= chunkSize;
+  heap->slabBytes -= chunkSize;   // 四计数汇总口径（gcHeapBytes/guard；T026）
+  heap->slabCount--;
   if (!heap->slabOff) {
     void* head = heap->slabFree[pool];
     memcpy(obj, &head, sizeof(head));  // 头部复用作链节点（对象已死，字段可覆写）
@@ -121,7 +120,9 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     return msObjAlloc(vm, type, size);  // 非池类/异尺寸：通用路径
   }
   GcHeap* heap = vm->heap;
-  msVmAllocGuard(vm);
+  if (msVmAllocGuard(vm)) {  // arena 满 → 新 arena（64KB malloc 非 GC 路径）前的总量/heapGoal 检查
+    return NULL;  // guard 本次置 OOM 槽（沿构造器 NULL→OOM 传播契约）
+  }
   size_t chunkSize = heap->slabChunk[pool];
   MsObj* obj = heap->slabFree[pool];
   if (obj != NULL) {  // free-list 命中：同址复用（回收洞只经池，不回 bump）
@@ -146,11 +147,9 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   obj->type = (ms_u8)type;
   obj->flags = 0;
   obj->size = chunkSize;  // 定长（枚举按 slabChunk 步进，size 仅供记账对称）
-  // T026：arena 为 old 性质，不挂 heap->objects（不再经链表 sweep 枚举，死 chunk 归 msSlabSweep）；
-  // bytes/count 镜像累加保持阈值 guard 与 gcHeapBytes/ObjCount 口径至 Task 6 四计数汇总改造
-  heap->bytes += chunkSize;
-  heap->count++;
+  // T026：arena 为 old 性质，永不复制；四计数汇总口径（slabBytes/slabCount 即总量组成）
   heap->slabBytes += chunkSize;
+  heap->slabCount++;
   return obj;
 }
 
@@ -172,8 +171,9 @@ bool msSlabRecycle(GcHeap* heap, MsObj* obj) {
   return true;
 }
 
-// gcCollectAll 的 arena sweep 面（与 heap->objects sweep 同语义）：in-use 未标记且非永久 → 入池；
-// slabOff：清 in-use 收口记账但不入池（防下轮重复判死）。池类均无 freeFn
+// gcCollectAll（full 疏散）的 arena sweep 面：in-use 未标记（full 追踪置 MARK）且非永久 → 入池；
+// slabOff：清 in-use 收口记账但不入池（防下轮重复判死）。池类均无 freeFn。
+// minor 不得调用（FORWARD 模式不置 MARK，全量回收会误判活 chunk）
 void msSlabSweep(GcHeap* heap) {
   for (int p = 0; p < MS_SLAB_COUNT; p++) {
     size_t chunkSize = heap->slabChunk[p];

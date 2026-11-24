@@ -28,6 +28,12 @@ static MsObjList* recvList(const MsValue* args) {
   return (MsObjList*)args[0].as.obj;
 }
 
+// T026：嵌套运行窗口可移动对象——带用户代码窗口（__eq__/回调）的方法须每轮经 CALL_METHOD 栈槽重取
+// 接收者（args 即 vm->stack 内部；栈基下标跨压栈搬移稳定，按值/按参的 C 副本跨窗即旧址）
+static MsObjList* recvListSlot(const MsVM* vm, int32_t base) {
+  return (MsObjList*)vm->stack[base].as.obj;
+}
+
 static bool argInt(MsVM* vm, int32_t i, const MsValue* args, const char* mname, ms_i64* out) {
   if (args[i].kind != MS_VAL_I64) {
     methodError(vm, "ArgumentError: %s expects an int argument", mname);
@@ -108,12 +114,17 @@ static MsValue lstRemove(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: remove expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
-  MsObjList* list = recvList(args);
+  // T026：嵌套运行窗口可移动对象——__eq__ 窗口内 GC 可移动 list/needle（二者仍在 CALL_METHOD
+  // 栈槽 root：[base]=list、[base+1]=needle），每轮经栈基下标重取
+  const int32_t base = (int32_t)(args - vm->stack);
   int32_t at = -1;
-  for (int32_t i = 0; i < list->count && at < 0; i++) {  // T021 vm-ful；逐迭代重取 items
+  for (int32_t i = 0; at < 0; i++) {  // T021 vm-ful；逐迭代重取 items
+    const MsObjList* list = recvListSlot(vm, base);
+    if (i >= list->count) {
+      break;
+    }
     bool eq = false;
-    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &list->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {
@@ -126,7 +137,7 @@ static MsValue lstRemove(MsVM* vm, int32_t argc, const MsValue* args) {
   }
   MsValue out = msValueNil();
   // __eq__ 窗口内缩短可致 at 越界：RemoveAt 界检失败即静默 no-op（文档化风险自负语义）
-  (void)msObjListRemoveAt(list, at, &out);
+  (void)msObjListRemoveAt(recvListSlot(vm, base), at, &out);
   return msValueNil();
 }
 
@@ -176,11 +187,14 @@ static MsValue lstIndexOf(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: indexOf expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝：args 指向 vm->stack，msDunderEqual 压栈扩容后即悬垂
-  MsObjList* list = recvList(args);
-  for (int32_t i = 0; i < list->count; i++) {  // T021 vm-ful；逐迭代重取 items（__eq__ 内可变更）
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：list/needle 每轮经栈槽重取（lstRemove 同款）
+  for (int32_t i = 0;; i++) {  // T021 vm-ful；逐迭代重取 items（__eq__ 内可变更）
+    const MsObjList* list = recvListSlot(vm, base);
+    if (i >= list->count) {
+      break;
+    }
     bool eq = false;
-    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &list->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {
@@ -195,11 +209,14 @@ static MsValue lstContains(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: contains expects 1 argument");
     return msValueNil();
   }
-  MsValue needle = args[1];  // 值拷贝（同 lstIndexOf 纪律）
-  MsObjList* list = recvList(args);
-  for (int32_t i = 0; i < list->count; i++) {
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：list/needle 每轮经栈槽重取（同 lstIndexOf）
+  for (int32_t i = 0;; i++) {
+    const MsObjList* list = recvListSlot(vm, base);
+    if (i >= list->count) {
+      break;
+    }
     bool eq = false;
-    if (!msDunderEqual(vm, &list->items[i], &needle, &eq)) {
+    if (!msDunderEqual(vm, &list->items[i], &vm->stack[base + 1], &eq)) {
       return msValueNil();  // 槽已置
     }
     if (eq) {
@@ -299,11 +316,13 @@ static MsValue lstMap(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!checkFnArg(vm, &args[1], "map")) {
     return msValueNil();
   }
-  MsValue f = args[1];  // 值拷贝：压栈扩容后 args 指针失效（nativePrint 同纪律）
-  MsObjList* list = recvList(args);
-  for (int32_t i = 0; i < list->count; i++) {
+  // T026：嵌套运行窗口可移动对象——回调（脚本函数）运行期可命中回边 GC，f 与接收者的 C 副本/裸指针
+  // 跨窗即旧址：二者仍在 CALL_METHOD 栈槽 root（[base]=list、[base+1]=f），每轮经栈基下标重取
+  const int32_t base = (int32_t)(args - vm->stack);
+  const int32_t startTop = vm->stackTop;
+  for (int32_t i = 0; i < recvListSlot(vm, base)->count; i++) {
     MsValue r = msValueNil();
-    if (!msVmCallValue(vm, &f, &list->items[i], 1, &r)) {
+    if (!msVmCallValue(vm, &vm->stack[base + 1], &recvListSlot(vm, base)->items[i], 1, &r)) {
       if (!vm->hasError) {
         methodError(vm, "RuntimeError: out of memory");
       }
@@ -313,7 +332,7 @@ static MsValue lstMap(MsVM* vm, int32_t argc, const MsValue* args) {
       return msValueNil();
     }
   }
-  return msVmCollectStackToList(vm, list->count);
+  return msVmCollectStackToList(vm, vm->stackTop - startTop);  // 实际产出数（回调内可变更 list）
 }
 
 static MsValue lstFilter(MsVM* vm, int32_t argc, const MsValue* args) {
@@ -324,19 +343,18 @@ static MsValue lstFilter(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!checkFnArg(vm, &args[1], "filter")) {
     return msValueNil();
   }
-  MsValue f = args[1];
-  MsObjList* list = recvList(args);
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：list/f 每轮经栈槽重取（lstMap 同款）
   int32_t kept = 0;
-  for (int32_t i = 0; i < list->count; i++) {
+  for (int32_t i = 0; i < recvListSlot(vm, base)->count; i++) {
     MsValue r = msValueNil();
-    if (!msVmCallValue(vm, &f, &list->items[i], 1, &r)) {
+    if (!msVmCallValue(vm, &vm->stack[base + 1], &recvListSlot(vm, base)->items[i], 1, &r)) {
       if (!vm->hasError) {
         methodError(vm, "RuntimeError: out of memory");
       }
       return msValueNil();
     }
     if (msValueIsTruthy(&r)) {
-      if (!msVmPush(vm, list->items[i])) {
+      if (!msVmPush(vm, recvListSlot(vm, base)->items[i])) {
         return msValueNil();
       }
       kept++;
@@ -353,23 +371,22 @@ static MsValue lstReduce(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!checkFnArg(vm, &args[1], "reduce")) {
     return msValueNil();
   }
-  MsValue f = args[1];
-  MsObjList* list = recvList(args);
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：list/f 每轮经栈槽重取（lstMap 同款）
   int32_t i = 0;
-  MsValue acc = msValueNil();
+  MsValue acc = msValueNil();  // 累加值为上轮调用结果：下轮调用前无窗口，寄存器安全
   if (argc == 3) {
     acc = args[2];
   } else {
-    if (list->count == 0) {
+    if (recvListSlot(vm, base)->count == 0) {
       methodError(vm, "ArgumentError: reduce of empty list with no initial value");
       return msValueNil();
     }
-    acc = list->items[0];
+    acc = recvListSlot(vm, base)->items[0];
     i = 1;
   }
-  for (; i < list->count; i++) {
-    MsValue argv[2] = {acc, list->items[i]};
-    if (!msVmCallValue(vm, &f, argv, 2, &acc)) {
+  for (; i < recvListSlot(vm, base)->count; i++) {
+    MsValue argv[2] = {acc, recvListSlot(vm, base)->items[i]};
+    if (!msVmCallValue(vm, &vm->stack[base + 1], argv, 2, &acc)) {
       if (!vm->hasError) {
         methodError(vm, "RuntimeError: out of memory");
       }
@@ -387,12 +404,11 @@ static MsValue lstEach(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!checkFnArg(vm, &args[1], "each")) {
     return msValueNil();
   }
-  MsValue f = args[1];
-  MsObjList* list = recvList(args);
-  for (int32_t i = 0; i < list->count; i++) {
-    MsValue argv[2] = {list->items[i], msValueInt(i)};  // 10 §3：f(v, i)
+  const int32_t base = (int32_t)(args - vm->stack);  // T026：list/f 每轮经栈槽重取（lstMap 同款）
+  for (int32_t i = 0; i < recvListSlot(vm, base)->count; i++) {
+    MsValue argv[2] = {recvListSlot(vm, base)->items[i], msValueInt(i)};  // 10 §3：f(v, i)
     MsValue r = msValueNil();
-    if (!msVmCallValue(vm, &f, argv, 2, &r)) {
+    if (!msVmCallValue(vm, &vm->stack[base + 1], argv, 2, &r)) {
       if (!vm->hasError) {
         methodError(vm, "RuntimeError: out of memory");
       }

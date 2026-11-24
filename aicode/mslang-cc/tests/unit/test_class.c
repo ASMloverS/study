@@ -99,6 +99,28 @@ static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
 static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
 
+// T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
+// 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
+// minor）——回收与构建交错的压测语义保持
+static RunResult runSrcGcStress(const char* src) {
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=4");
+#else
+  setenv("MS_GC_YOUNG_KB", "4", 1);
+#endif
+  char* buf = malloc(strlen(src) + 64);
+  MS_ASSERT(buf != NULL);
+  snprintf(buf, strlen(src) + 64, "var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n%s", src);
+  RunResult r = runSrcCommon(buf, "131072");
+  free(buf);
+#if defined(_MSC_VER)
+  _putenv("MS_GC_YOUNG_KB=");
+#else
+  unsetenv("MS_GC_YOUNG_KB");
+#endif
+  return r;
+}
+
 // ---------- 对象层（Task 1）：构造/字段表/typeName/GC ----------
 
 TEST(classObjectBasics) {  // 构造 + 名字 + mro 空/单元素 + typeName "class"/"instance"
@@ -143,21 +165,12 @@ TEST(shapeFieldTable) {  // 字段表 API：置/取/改/未命中
 }
 
 TEST(classGcMarkChildren) {  // 注册 mark 后整堆回收不崩（子表全可达标记）
-  // 极低堆压（阈值 1B：每次分配前整堆回收）——构造期子表分配即触发 GC：
-  // D6 临时 root（构造器内 msVmPush）+ markFn 容忍 NULL children（载荷先置 NULL）
-  // 堆存量钉 11：串 1 + 类 1 + 子表 5 + 类种子(Shape+2 map) 3 + 实例 1（字段并入 Shape，实例无独立表）
+  // T026 语义迁移：微阈（1B：每次分配前整堆回收）→ OOM-by-design（guard 满后仍超即错）；
+  // 改为显式两轮全量回收（第一里程碑过渡 full = minor + slab sweep；C 起疏散式）——
+  // 构造期子表分配纪律由 perm 路由（免屏障面）+ D6 临时 root 覆盖
+  // 堆存量钉 11：串 1 + 类 1 + 子表 5 + 类种子(Shape+2 map) 3 + 实例 1（两轮后晋升 old）
   MsVM vm;
-#if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=1");
-#else
-  setenv("MS_GC_HEAP_MAX", "1", 1);
-#endif
-  msVmInit(&vm);  // gcHeapInit 在此读取 MS_GC_HEAP_MAX（逐 VM 生效）
-#if defined(_MSC_VER)
-  _putenv("MS_GC_HEAP_MAX=");
-#else
-  unsetenv("MS_GC_HEAP_MAX");
-#endif
+  msVmInit(&vm);
   MsObjString* name = msInternBytes(&vm, "C", 1);
   MsObjClass* klass = msObjClassNew(&vm, name);
   EXPECT(ctx, klass != NULL);
@@ -239,9 +252,9 @@ TEST(baseNotClassTypeError) {  // 基类非类值 → TypeError（运行时，�
   free(r.out);
 }
 
-TEST(mroBuildSurvivesGcStress) {  // 极低堆压（阈值 1B：每次分配前整堆回收）类创建 + MRO 线性化
-  RunResult r = runSrcHeapCap(
-      "class A {\n    func f() -> 1\n}\nclass C : A {\n    func g() -> 2\n}\nprint(type(C))", "1");
+TEST(mroBuildSurvivesGcStress) {  // GC 压强下类创建 + MRO 线性化（T026 语义迁移见 runSrcGcStress）
+  RunResult r = runSrcGcStress(
+      "class A {\n    func f() -> 1\n}\nclass C : A {\n    func g() -> 2\n}\nprint(type(C))");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "class\n", r.out);

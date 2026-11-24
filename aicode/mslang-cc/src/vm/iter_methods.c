@@ -147,18 +147,20 @@ static MsValue itEach(MsVM* vm, int32_t argc, const MsValue* args) {
   if (!checkFnArg(vm, &args[1], "each")) {
     return msValueNil();
   }
-  MsValue it = args[0];  // 值拷贝：msVmCallNative 压栈扩容后 args 指针失效（nativePrint 同纪律）
-  MsValue f = args[1];   // it/f 引用对象仍由 CALL_METHOD 栈槽 root
+  // T026：嵌套运行窗口可移动对象——msIterNext（生成器恢复/实例 __next__）与 msVmCallValue 窗口内 GC
+  // 可移动 it/f：按值拷贝的 C 副本轮即旧址。二者仍在 CALL_METHOD 栈槽 root（[base]=it、[base+1]=f），
+  // 每轮经栈基下标重取（args 指针不跨窗口复用：压栈可搬移栈）
+  const int32_t base = (int32_t)(args - vm->stack);
   for (;;) {
     MsValue v;
-    if (!msIterNext(vm, it, &v)) {
+    if (!msIterNext(vm, vm->stack[base], &v)) {
       if (vm->hasError) {
         return msValueNil();
       }
       break;  // 耗尽
     }
     MsValue r;
-    if (!msVmCallValue(vm, &f, &v, 1, &r)) {
+    if (!msVmCallValue(vm, &vm->stack[base + 1], &v, 1, &r)) {
       return msValueNil();  // 错误槽已置（fn 报错/栈溢出）
     }
   }

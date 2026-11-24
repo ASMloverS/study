@@ -228,30 +228,42 @@ bool msValueIsTruthy(const MsValue* v) {
 }
 
 // vm-ful 深相等（T021，02 §6 全量 vm 化）：实例走 __eq__（真值化）、容器逐元素递归；
-// a/b 为调用方持有存储（C 局部——vm->stack 扩容搬移不影响）；容器元素逐迭代重取；
-// map/set 键探测走 dunder 面（实例键 __hash__/__eq__）；__eq__ 内变更容器 → 保守判不等（文档化语义）
-static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
-                              bool* out);
+// T026：嵌套运行窗口可移动对象——__eq__ 用户窗口后，C 局部 MsValue 副本与容器裸指针皆旧址：
+// 操作数全程居 VM 栈 root 槽（aSlot/bSlot 为下标，跨栈扩容稳定，槽值随 GC 槽修正），容器每轮经槽
+// 重取、元素先拷入 root 槽再递归；map/set 键探测走 dunder 面（实例键 __hash__/__eq__）；
+// __eq__ 内变更容器 → 保守判不等（文档化语义）
+static bool valueEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out);
 
-static bool listEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
-                             bool* out) {
-  if (a->as.obj == b->as.obj) {
-    *out = true;  // 同一对象短路（自引用安全）
-    return true;
-  }
-  const MsObjList* la = (const MsObjList*)a->as.obj;
-  const MsObjList* lb = (const MsObjList*)b->as.obj;
-  if (la->count != lb->count) {
-    *out = false;  // 计数先比（__eq__ 再入变更后保守 false——风险自负语义）
-    return true;
+static bool listEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out) {
+  {
+    MsValue a = vm->stack[aSlot];
+    MsValue b = vm->stack[bSlot];
+    if (a.as.obj == b.as.obj) {
+      *out = true;  // 同一对象短路（自引用安全）
+      return true;
+    }
+    if (((const MsObjList*)a.as.obj)->count != ((const MsObjList*)b.as.obj)->count) {
+      *out = false;  // 计数先比（__eq__ 再入变更后保守 false——风险自负语义）
+      return true;
+    }
   }
   if (depth >= MS_EQ_MAX_DEPTH) {
     *out = false;
     return true;
   }
-  for (int32_t i = 0; i < la->count && i < lb->count; i++) {  // 实时界：__eq__ 内可缩短容器
+  for (int32_t i = 0;; i++) {  // 实时界：__eq__ 内可缩短容器
+    const MsObjList* la = (const MsObjList*)vm->stack[aSlot].as.obj;  // 每轮经 root 槽重取
+    const MsObjList* lb = (const MsObjList*)vm->stack[bSlot].as.obj;
+    if (i >= la->count || i >= lb->count) {
+      break;
+    }
+    if (!msVmPush(vm, la->items[i]) || !msVmPush(vm, lb->items[i])) {
+      return false;  // StackOverflow 槽已置
+    }
     bool eq = false;
-    if (!valueEqualVmDepth(vm, &la->items[i], &lb->items[i], depth + 1, &eq)) {
+    bool ok = valueEqualVmDepth(vm, vm->stackTop - 2, vm->stackTop - 1, depth + 1, &eq);
+    vm->stackTop -= 2;  // 弹元素 root 对
+    if (!ok) {
       return false;  // 槽已置
     }
     if (!eq) {
@@ -264,25 +276,33 @@ static bool listEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32
 }
 
 // tuple vm-ful（与 listEqualVmDepth 同构）：身份短路、计数、深度限幅、逐元素
-static bool tupleEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
-                              bool* out) {
-  if (a->as.obj == b->as.obj) {
-    *out = true;  // 同一对象短路（自引用安全）
-    return true;
-  }
-  const MsObjTuple* ta = (const MsObjTuple*)a->as.obj;
-  const MsObjTuple* tb = (const MsObjTuple*)b->as.obj;
-  if (ta->count != tb->count) {
-    *out = false;
-    return true;
+static bool tupleEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out) {
+  {
+    MsValue a = vm->stack[aSlot];
+    MsValue b = vm->stack[bSlot];
+    if (a.as.obj == b.as.obj) {
+      *out = true;  // 同一对象短路（自引用安全）
+      return true;
+    }
+    if (((const MsObjTuple*)a.as.obj)->count != ((const MsObjTuple*)b.as.obj)->count) {
+      *out = false;
+      return true;
+    }
   }
   if (depth >= MS_EQ_MAX_DEPTH) {
     *out = false;
     return true;
   }
-  for (int32_t i = 0; i < ta->count && i < tb->count; i++) {  // 实时界（同 list）
+  for (int32_t i = 0; i < ((const MsObjTuple*)vm->stack[aSlot].as.obj)->count; i++) {
+    const MsObjTuple* ta = (const MsObjTuple*)vm->stack[aSlot].as.obj;  // 每轮经 root 槽重取
+    const MsObjTuple* tb = (const MsObjTuple*)vm->stack[bSlot].as.obj;
+    if (!msVmPush(vm, ta->items[i]) || !msVmPush(vm, tb->items[i])) {
+      return false;  // StackOverflow 槽已置
+    }
     bool eq = false;
-    if (!valueEqualVmDepth(vm, &ta->items[i], &tb->items[i], depth + 1, &eq)) {
+    bool ok = valueEqualVmDepth(vm, vm->stackTop - 2, vm->stackTop - 1, depth + 1, &eq);
+    vm->stackTop -= 2;  // 弹元素 root 对
+    if (!ok) {
       return false;  // 槽已置
     }
     if (!eq) {
@@ -297,14 +317,13 @@ static bool tupleEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int3
 // map vm-ful 深相等（T021）：键查找经 msDunderMapGet（键可为实例）、值递归 vm-ful；
 // 快照双表结构（slots 指针 + liveCount），__hash__/__eq__ 窗口内变更任一侧 → 保守判不等
 // （cursor 失守显式化，同 mapForm 快照哲学）
-static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
-                            bool* out) {
-  if (a->as.obj == b->as.obj) {
+static bool mapEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out) {
+  const MsObjMap* ma = (const MsObjMap*)vm->stack[aSlot].as.obj;
+  const MsObjMap* mb = (const MsObjMap*)vm->stack[bSlot].as.obj;
+  if (ma == mb) {
     *out = true;  // 同一对象短路（自引用安全）
     return true;
   }
-  const MsObjMap* ma = (const MsObjMap*)a->as.obj;
-  const MsObjMap* mb = (const MsObjMap*)b->as.obj;
   if (ma->liveCount != mb->liveCount) {
     *out = false;
     return true;
@@ -317,7 +336,11 @@ static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
   const MsMapSlot* slotsB0 = mb->slots;
   int32_t liveA0 = ma->liveCount;
   int32_t liveB0 = mb->liveCount;
-  for (ms_i64 cur = msObjMapFirst(ma); cur >= 0; cur = msObjMapNext(ma, cur)) {
+  for (ms_i64 cur = msObjMapFirst(ma); cur >= 0;
+       cur = msObjMapNext((const MsObjMap*)vm->stack[aSlot].as.obj, cur)) {
+    // T026：每轮经 root 槽重取双表（上轮键/值 __eq__ 窗口可移动它们）
+    ma = (const MsObjMap*)vm->stack[aSlot].as.obj;
+    mb = (const MsObjMap*)vm->stack[bSlot].as.obj;
     if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
         mb->liveCount != liveB0) {
       *out = false;  // 结构失守：__eq__ 内变更（布局无关快照检测）
@@ -329,6 +352,8 @@ static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
     if (vm->hasError) {
       return false;  // 键 __hash__/__eq__ 用户错误
     }
+    ma = (const MsObjMap*)vm->stack[aSlot].as.obj;
+    mb = (const MsObjMap*)vm->stack[bSlot].as.obj;
     if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
         mb->liveCount != liveB0 || mop != MS_MAP_OK) {
       *out = false;  // 键窗口失守或键缺失（保守判不等）
@@ -339,11 +364,13 @@ static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
       return false;  // StackOverflow 槽已置
     }
     bool eq = false;
-    bool okv = valueEqualVmDepth(vm, &av, &ov, depth + 1, &eq);
+    bool okv = valueEqualVmDepth(vm, vm->stackTop - 2, vm->stackTop - 1, depth + 1, &eq);
     vm->stackTop -= 2;  // 弹 root 对
     if (!okv) {
       return false;  // 槽已置
     }
+    ma = (const MsObjMap*)vm->stack[aSlot].as.obj;
+    mb = (const MsObjMap*)vm->stack[bSlot].as.obj;
     if (ma->slots != slotsA0 || mb->slots != slotsB0 || ma->liveCount != liveA0 ||
         mb->liveCount != liveB0 || !eq) {
       *out = false;  // 窗口闭合校验（结构或值）
@@ -356,13 +383,13 @@ static bool mapEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
 
 // set 深相等 vm-ful（T021）：元素经 msDunderSetHas 探测（元素可为实例键）；
 // 快照双表结构，__hash__/__eq__ 窗口失守保守判不等（同 mapEqualVmDepth 哲学）
-static bool setEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth, bool* out) {
-  if (a->as.obj == b->as.obj) {
+static bool setEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out) {
+  const MsObjSet* sa = (const MsObjSet*)vm->stack[aSlot].as.obj;
+  const MsObjSet* sb = (const MsObjSet*)vm->stack[bSlot].as.obj;
+  if (sa == sb) {
     *out = true;  // 同一对象短路（自引用安全）
     return true;
   }
-  const MsObjSet* sa = (const MsObjSet*)a->as.obj;
-  const MsObjSet* sb = (const MsObjSet*)b->as.obj;
   if (msObjSetCount(sa) != msObjSetCount(sb)) {
     *out = false;
     return true;
@@ -375,12 +402,17 @@ static bool setEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
   const MsMapSlot* slotsB0 = sb->map->slots;
   int32_t liveA0 = sa->map->liveCount;
   int32_t liveB0 = sb->map->liveCount;
-  for (ms_i64 cur = msObjMapFirst(sa->map); cur >= 0; cur = msObjMapNext(sa->map, cur)) {
+  for (ms_i64 cur = msObjMapFirst(sa->map); cur >= 0;
+       cur = msObjMapNext(((const MsObjSet*)vm->stack[aSlot].as.obj)->map, cur)) {
+    sa = (const MsObjSet*)vm->stack[aSlot].as.obj;  // T026：每轮经 root 槽重取（同 mapEqualVmDepth）
+    sb = (const MsObjSet*)vm->stack[bSlot].as.obj;
     MsValue k = *msObjMapKeyAt(sa->map, cur);  // 槽键拷贝（再哈希防护）
     MsMapOp mop = msDunderSetHas(vm, sb, &k);
     if (vm->hasError) {
       return false;
     }
+    sa = (const MsObjSet*)vm->stack[aSlot].as.obj;
+    sb = (const MsObjSet*)vm->stack[bSlot].as.obj;
     if (sa->map->slots != slotsA0 || sb->map->slots != slotsB0 || sa->map->liveCount != liveA0 ||
         sb->map->liveCount != liveB0 || mop != MS_MAP_OK) {
       *out = false;  // 结构失守或元素缺失
@@ -391,43 +423,51 @@ static bool setEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_
   return true;
 }
 
-static bool valueEqualVmDepth(MsVM* vm, const MsValue* a, const MsValue* b, int32_t depth,
-                              bool* out) {
-  if (a->kind == MS_VAL_OBJ && a->as.obj->type == MS_OBJ_INSTANCE) {  // 实例侧：__eq__ 或引用比较
-    if (b->kind != MS_VAL_OBJ || b->as.obj->type != MS_OBJ_INSTANCE) {
+static bool valueEqualVmDepth(MsVM* vm, int32_t aSlot, int32_t bSlot, int32_t depth, bool* out) {
+  MsValue a = vm->stack[aSlot];  // 槽值副本仅用于入口分派（此刻无用户窗口）
+  MsValue b = vm->stack[bSlot];
+  if (a.kind == MS_VAL_OBJ && a.as.obj->type == MS_OBJ_INSTANCE) {  // 实例侧：__eq__ 或引用比较
+    if (b.kind != MS_VAL_OBJ || b.as.obj->type != MS_OBJ_INSTANCE) {
       *out = false;  // 跨类型恒 false（02 §6；不报错）
       return true;
     }
-    const MsObjInstance* ia = (const MsObjInstance*)a->as.obj;
     MsValue r = msValueNil();
-    MsDuStatus du = msDunderInvoke(vm, ia, "__eq__", 6, b, 1, &r);
+    MsValue bv = b;  // 实参拷贝：msDunderInvoke 契约（argv 不得别名 vm->stack）
+    MsDuStatus du = msDunderInvoke(vm, (const MsObjInstance*)a.as.obj, "__eq__", 6, &bv, 1, &r);
     if (du == MS_DU_ERR) {
       return false;  // 槽已置
     }
-    *out = du == MS_DU_OK ? msValueIsTruthy(&r) : a->as.obj == b->as.obj;  // 无 __eq__ → 引用
+    // 无 __eq__ → 引用：MISS 路径未经用户窗口，入口副本仍有效
+    *out = du == MS_DU_OK ? msValueIsTruthy(&r) : a.as.obj == b.as.obj;
     return true;
   }
-  if (a->kind == MS_VAL_OBJ && b->kind == MS_VAL_OBJ) {
-    if (a->as.obj->type == MS_OBJ_LIST && b->as.obj->type == MS_OBJ_LIST) {
-      return listEqualVmDepth(vm, a, b, depth, out);
+  if (a.kind == MS_VAL_OBJ && b.kind == MS_VAL_OBJ) {
+    if (a.as.obj->type == MS_OBJ_LIST && b.as.obj->type == MS_OBJ_LIST) {
+      return listEqualVmDepth(vm, aSlot, bSlot, depth, out);
     }
-    if (a->as.obj->type == MS_OBJ_TUPLE && b->as.obj->type == MS_OBJ_TUPLE) {
-      return tupleEqualVmDepth(vm, a, b, depth, out);
+    if (a.as.obj->type == MS_OBJ_TUPLE && b.as.obj->type == MS_OBJ_TUPLE) {
+      return tupleEqualVmDepth(vm, aSlot, bSlot, depth, out);
     }
-    if (a->as.obj->type == MS_OBJ_MAP && b->as.obj->type == MS_OBJ_MAP) {
-      return mapEqualVmDepth(vm, a, b, depth, out);
+    if (a.as.obj->type == MS_OBJ_MAP && b.as.obj->type == MS_OBJ_MAP) {
+      return mapEqualVmDepth(vm, aSlot, bSlot, depth, out);
     }
-    if (a->as.obj->type == MS_OBJ_SET && b->as.obj->type == MS_OBJ_SET) {  // T021：元素可为实例键
-      return setEqualVmDepth(vm, a, b, depth, out);
+    if (a.as.obj->type == MS_OBJ_SET && b.as.obj->type == MS_OBJ_SET) {  // T021：元素可为实例键
+      return setEqualVmDepth(vm, aSlot, bSlot, depth, out);
     }
   }
-  *out = msValueEqual(a, b);  // 纯域叶子：容器递归不经 msDunderEqual 快路径，此处补判（实例对已被上方分支拦截）
+  *out = msValueEqual(&a, &b);  // 纯域叶子：容器递归不经 msDunderEqual 快路径，此处补判（实例对已被上方分支拦截）
   return true;
 }
 
 // vm-ful 深相等公共面（dunder.c msDunderEqual 委托）；false 仅表错误槽已置
+// T026：嵌套运行窗口可移动对象——a/b 先落栈 root 槽再递归（调用方存储可为 C 局部：跨 __eq__ 窗口即旧址）
 bool msValueEqualVm(MsVM* vm, const MsValue* a, const MsValue* b, bool* out) {
-  return valueEqualVmDepth(vm, a, b, 0, out);
+  if (!msVmPush(vm, *a) || !msVmPush(vm, *b)) {
+    return false;  // StackOverflow 槽已置（错误路径整场废弃，不恢复 stackTop）
+  }
+  bool ok = valueEqualVmDepth(vm, vm->stackTop - 2, vm->stackTop - 1, 0, out);
+  vm->stackTop -= 2;  // 弹 root 对
+  return ok;
 }
 
 static bool valueEqualDepth(const MsValue* a, const MsValue* b, int32_t depth) {
@@ -768,37 +808,48 @@ static MsObjString* excTruncForm(MsVM* vm, const MsObjInstance* inst, bool strSi
 // repr 侧 __repr__）；压过对侧回退与默认形态。
 // v 由调用方持有处 root（既有形态纪律）；__str__/__repr__ 调用经 msDunderInvoke 自 root；
 // depth 跨异常 msg 链累计（msg 形态 = depth+1），与容器共用 MS_FORM_MAX_DEPTH 预算
+// T026：嵌套运行窗口可移动对象——__str__/__repr__ 用户窗口内 GC 可移动实例：inst 落栈 root 槽，
+// 每次调用后经槽重取（按参 C 指针跨窗即旧址——续读 klass/类名即毒值）
 static MsObjString* instanceStrForm(MsVM* vm, const MsObjInstance* inst, bool strSide, int32_t depth) {
   MsValue r;
+  MsObjString* f = NULL;
+  if (!msVmPush(vm, msValueObj((MsObj*)&inst->head))) {
+    return NULL;  // StackOverflow 槽已置
+  }
+  const int32_t instSlot = vm->stackTop - 1;  // 实例 root 槽下标（跨扩容稳定）
   if (strSide) {
     MsDuStatus du = msDunderInvoke(vm, inst, "__str__", 7, NULL, 0, &r);
+    inst = (const MsObjInstance*)vm->stack[instSlot].as.obj;  // 窗口后重取
     if (du == MS_DU_ERR) {
-      return NULL;  // 槽已置
+      goto done;  // 槽已置
     }
     if (du == MS_DU_OK) {
-      return instFormResult(vm, inst, "__str__", &r);
+      f = instFormResult(vm, inst, "__str__", &r);
+      goto done;
     }
     if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于 __repr__/默认
-      if (depth >= MS_FORM_MAX_DEPTH) {
-        return excTruncForm(vm, inst, true);  // msg 链深嵌套/自引用截断
-      }
-      return msExcStrForm(vm, inst, depth);
+      f = depth >= MS_FORM_MAX_DEPTH ? excTruncForm(vm, inst, true)  // msg 链深嵌套/自引用截断
+                                     : msExcStrForm(vm, inst, depth);
+      goto done;
     }
   }
   MsDuStatus du = msDunderInvoke(vm, inst, "__repr__", 8, NULL, 0, &r);
+  inst = (const MsObjInstance*)vm->stack[instSlot].as.obj;  // 窗口后重取
   if (du == MS_DU_ERR) {
-    return NULL;
+    goto done;
   }
   if (du == MS_DU_OK) {
-    return instFormResult(vm, inst, "__repr__", &r);
+    f = instFormResult(vm, inst, "__repr__", &r);
+    goto done;
   }
   if (msExcIsExceptionClass(vm, inst->klass)) {  // T023：异常形态先于默认
-    if (depth >= MS_FORM_MAX_DEPTH) {
-      return excTruncForm(vm, inst, false);
-    }
-    return msExcReprForm(vm, inst, depth);
+    f = depth >= MS_FORM_MAX_DEPTH ? excTruncForm(vm, inst, false) : msExcReprForm(vm, inst, depth);
+    goto done;
   }
-  return instanceForm(vm, inst);
+  f = instanceForm(vm, inst);
+done:
+  vm->stackTop--;  // 弹 inst root（结果已物化/NULL：此后无分配）
+  return f;
 }
 
 static MsObjString* strFormDepth(MsVM* vm, const MsValue* v, int32_t depth);
@@ -814,14 +865,21 @@ static MsObjString* seqForm(MsVM* vm, const MsValue* v, int32_t depth, const cha
   if (depth >= MS_FORM_MAX_DEPTH) {
     return msObjStringNew(vm, isTuple ? "(...)" : "[...]", 5);  // 深嵌套/循环截断（调用方持有处已 root）
   }
+  // T026：嵌套运行窗口可移动对象——元素形态可调用户 __str__/__repr__（窗口内 GC 移动容器）：容器自身
+  // 先落栈 root 槽 vSlot，每轮经槽重取（按参/按值持有的 C 指针跨窗即旧址）；v 仅入口读取一次
+  if (!msVmPush(vm, *v)) {
+    return NULL;  // StackOverflow 槽已置
+  }
+  const int32_t vSlot = vm->stackTop - 1;
   int32_t startTop = vm->stackTop;
   int32_t count0 = count;  // 快照仅作上界：元素 form 内可变容器（T021 __repr__ 再入）
   for (int32_t i = 0; i < count0; i++) {
-    const MsValue* item =
-        isTuple ? &((const MsObjTuple*)v->as.obj)->items[i] : &((const MsObjList*)v->as.obj)->items[i];
-    if (i >= (isTuple ? ((const MsObjTuple*)v->as.obj)->count : ((const MsObjList*)v->as.obj)->count)) {
+    const MsObj* seq = vm->stack[vSlot].as.obj;  // 每轮经 root 槽重取
+    int32_t live = isTuple ? ((const MsObjTuple*)seq)->count : ((const MsObjList*)seq)->count;
+    if (i >= live) {
       break;  // 容器被缩短：以现 count 为准
     }
+    const MsValue* item = isTuple ? &((const MsObjTuple*)seq)->items[i] : &((const MsObjList*)seq)->items[i];
     MsObjString* f = reprFormDepth(vm, item, depth + 1);
     if (f == NULL || !msVmPush(vm, msValueObj(&f->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
@@ -840,7 +898,7 @@ static MsObjString* seqForm(MsVM* vm, const MsValue* v, int32_t depth, const cha
   ok = ok && formAppend(&b, close, (int32_t)strlen(close));
   MsObjString* r = ok ? msObjStringNew(vm, b.data, b.len) : NULL;  // 分配点：元素 form 均在栈 root
   free(b.data);
-  vm->stackTop = startTop;  // 弹自压 form（结果已物化/失败均安全：此后无分配）
+  vm->stackTop = vSlot;  // 弹自压 form 与容器 root（结果已物化/失败均安全：此后无分配）
   return r;
 }
 
@@ -872,11 +930,18 @@ static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
   if (depth >= MS_FORM_MAX_DEPTH) {
     return msObjStringNew(vm, "{...}", 5);  // 深嵌套/循环截断（调用方持有处已 root）
   }
+  // T026：嵌套运行窗口可移动对象——键/值形态可调用户 __str__/__repr__（窗口内 GC 移动 map）：map 自身
+  // 先落栈 root 槽 mSlot，每个窗口闭合处经槽重取（按参 C 指针跨窗即旧址）；v 仅入口读取一次
+  if (!msVmPush(vm, *v)) {
+    return NULL;  // StackOverflow 槽已置
+  }
+  const int32_t mSlot = vm->stackTop - 1;
   int32_t startTop = vm->stackTop;
   const MsMapSlot* slots0 = m->slots;  // 结构快照：指针变 = 再哈希（realloc）；liveCount 变 = 增删/清空
   int32_t live0 = m->liveCount;
   // 键/值槽指针不跨 form 调用持有：每次调用前实时读槽；每用户代码窗口闭合处比对快照
   for (ms_i64 cur = msObjMapFirst(m); cur >= 0; cur = msObjMapNext(m, cur)) {
+    m = (const MsObjMap*)vm->stack[mSlot].as.obj;  // 每轮经 root 槽重取
     if (m->slots != slots0 || m->liveCount != live0) {  // 结构失守（布局无关，主防线）
       return formMutatedErr(vm);
     }
@@ -887,6 +952,7 @@ static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
     if (fk == NULL || !msVmPush(vm, msValueObj(&fk->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
     }
+    m = (const MsObjMap*)vm->stack[mSlot].as.obj;  // 窗口后重取
     if (m->slots != slots0 || m->liveCount != live0) {  // 键 form 窗口闭合：值消费前校验
       return formMutatedErr(vm);
     }
@@ -894,6 +960,7 @@ static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
     if (fv == NULL || !msVmPush(vm, msValueObj(&fv->head))) {
       return NULL;
     }
+    m = (const MsObjMap*)vm->stack[mSlot].as.obj;  // 窗口后重取
     if (m->slots != slots0 || m->liveCount != live0) {  // 值 form 窗口闭合：Next 消费前校验
       return formMutatedErr(vm);
     }
@@ -910,7 +977,7 @@ static MsObjString* mapForm(MsVM* vm, const MsValue* v, int32_t depth) {
   ok = ok && formAppend(&b, "}", 1);
   MsObjString* r = ok ? msObjStringNew(vm, b.data, b.len) : NULL;  // 分配点：键值 form 均在栈 root
   free(b.data);
-  vm->stackTop = startTop;  // 弹自压 form（结果已物化/失败均安全：此后无分配）
+  vm->stackTop = mSlot;  // 弹自压 form 与 map root（结果已物化/失败均安全：此后无分配）
   return r;
 }
 
@@ -925,11 +992,18 @@ static MsObjString* setForm(MsVM* vm, const MsValue* v, int32_t depth) {
   if (msObjSetCount(st) == 0) {
     return msObjStringNew(vm, "set()", 5);  // 空集（`{}` 已被空 map 占用）
   }
+  // T026：嵌套运行窗口可移动对象——元素形态可调用户 __str__/__repr__（窗口内 GC 移动 set）：set 自身
+  // 先落栈 root 槽 stSlot，每个窗口闭合处经槽重取（按参 C 指针跨窗即旧址）；v 仅入口读取一次
+  if (!msVmPush(vm, *v)) {
+    return NULL;  // StackOverflow 槽已置
+  }
+  const int32_t stSlot = vm->stackTop - 1;
   int32_t startTop = vm->stackTop;
   const MsMapSlot* slots0 = st->map->slots;  // 结构快照（mapForm 同款；set 内层 map）
   int32_t live0 = st->map->liveCount;
   // 元素槽指针不跨 form 调用持有：每次调用前实时读槽；每用户代码窗口闭合处比对快照
   for (ms_i64 cur = msObjMapFirst(st->map); cur >= 0; cur = msObjMapNext(st->map, cur)) {
+    st = (const MsObjSet*)vm->stack[stSlot].as.obj;  // 每轮经 root 槽重取
     if (st->map->slots != slots0 || st->map->liveCount != live0) {  // 结构失守（布局无关，主防线）
       return formMutatedErr(vm);
     }
@@ -940,6 +1014,7 @@ static MsObjString* setForm(MsVM* vm, const MsValue* v, int32_t depth) {
     if (f == NULL || !msVmPush(vm, msValueObj(&f->head))) {
       return NULL;  // OOM；或 push 置 StackOverflow 槽（hasError 已真）
     }
+    st = (const MsObjSet*)vm->stack[stSlot].as.obj;  // 窗口后重取
     if (st->map->slots != slots0 || st->map->liveCount != live0) {  // 元素 form 窗口闭合
       return formMutatedErr(vm);
     }
@@ -954,7 +1029,7 @@ static MsObjString* setForm(MsVM* vm, const MsValue* v, int32_t depth) {
   ok = ok && formAppend(&b, "}", 1);
   MsObjString* r = ok ? msObjStringNew(vm, b.data, b.len) : NULL;  // 分配点：元素 form 均在栈 root
   free(b.data);
-  vm->stackTop = startTop;  // 弹自压 form（结果已物化/失败均安全：此后无分配）
+  vm->stackTop = stSlot;  // 弹自压 form 与 set root（结果已物化/失败均安全：此后无分配）
   return r;
 }
 
@@ -1136,8 +1211,13 @@ MsValue msValueFromConst(MsVM* vm, const ConstEntry* e, bool* okOut) {
         *okOut = false;
         return msValueNil();
       }
-      // 消费式 intern（C1）：miss 零分配入表——未扎根临时串无回收窗口；hit 则 s 弃用归垃圾
+      // 消费式 intern（C1）：miss 落永久副本入表（源字节先拷缓冲，intern.c 契约）——未扎根临时串
+      // 无回收窗口；hit 则 s 弃用归垃圾
       MsObjString* interned = msInternObj(vm, s);
+      if (interned == NULL) {
+        *okOut = false;  // OOM 槽已置（guard）或缓冲分配失败
+        return msValueNil();
+      }
       // 缓存写入去 const（对调用方透明的按 VM 缓存，D3：跨 VM 复跑按 strVm 失效）
       ((ConstEntry*)e)->strObj = &interned->head;
       ((ConstEntry*)e)->strVm = vm;

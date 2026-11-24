@@ -78,7 +78,9 @@ bool msVmSetupCall(MsVM* vm, int32_t argc) {
       return false;
     }
   }
-  MsObjClosure* closure = callee.as.obj->type == MS_OBJ_CLOSURE ? (MsObjClosure*)callee.as.obj : NULL;
+  // T026：上方 rest 收集（msObjListNew）为 GC 窗口，入口处 callee 副本即旧址——自 callee 槽（base-1）重取
+  MsValue calleeNow = vm->stack[base - 1];
+  MsObjClosure* closure = calleeNow.as.obj->type == MS_OBJ_CLOSURE ? (MsObjClosure*)calleeNow.as.obj : NULL;
   MsFrame frame = {proto, 0, base, closure, msIcBlockFor(vm, proto), NULL};
   MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
   return true;
