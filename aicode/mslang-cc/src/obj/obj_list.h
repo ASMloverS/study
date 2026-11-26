@@ -25,7 +25,7 @@ bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v);
 bool msObjListReserve(MsVM* vm, MsObjList* list, int32_t n);
 // 索引读取（负索引换算；越界返回 false）
 bool msObjListGet(const MsObjList* list, ms_i64 i, MsValue* out);
-// 索引写入（负索引换算；非结构性：不 bump；越界返回 false；T026 写屏障挂点）
+// 索引写入（负索引换算；非结构性：不 bump；越界返回 false；T027 混合写屏障（执行写入）挂点）
 bool msObjListSet(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);
 // 插入（负索引换算后钳位 [0,count]；version++；分配失败 false 且列表不变）
 bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);

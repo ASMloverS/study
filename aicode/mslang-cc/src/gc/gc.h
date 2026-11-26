@@ -154,12 +154,14 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
   }
 }
 
-// 混合写屏障慢路径与结构性变更锁（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，
-// 消除 MsValue（16 字节 tag+union）撕裂读
+// 混合写屏障慢路径与结构性变更锁：屏障执行写入——写入与 GC 线程扫描互斥，消除 MsValue（16 字节 tag+union）
+// 撕裂读。慢路径与锁暂以桩居 gc.c，Task 4/5 迁入 gc/gc_mark.c 填实
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-bool gcWriteBarrierLock(MsVM* vm);  // MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);  // 交回 Lock 的返回值（解锁不重判阶段）
+// MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）；返回值必须交回 Unlock——
+// 阶段可在"判定 → 取锁"之间被 GC 线程推进，解锁不得重判阶段。丢弃返回值即编译错误（MS_MUST_CHECK）
+MS_MUST_CHECK bool gcWriteBarrierLock(MsVM* vm);
+void gcWriteBarrierUnlock(MsVM* vm, bool locked);
 
 // 混合写屏障（T027，23-gc §4；spec §4）：执行写入 *slot = newVal，调用方不得另行写 *slot。
 // MARKING 期：shade(旧值)（Yuasa 删除）+ shade(新值)（Dijkstra 插入）后写入；其余阶段沿用 T026 标卡
@@ -173,7 +175,9 @@ static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue 
   gcCardMarkIfCross(h, host, newVal);
 }
 
-// 删除屏障（spec §4）：槽脱离扫描面（count--/墓碑/clear）前调用——MARKING 期 shade(旧值) 防失联
+// 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
+// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更（锁区间内不得调用本函数）→ 对旧值置色。
+// 置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
 static inline void gcWriteBarrierRemove(MsVM* vm, MsValue* slot) {
   GcHeap* h = vm->heap;
   if (h->conc != NULL && slot->kind == MS_VAL_OBJ && gcIsMarking(h)) {

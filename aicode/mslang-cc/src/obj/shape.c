@@ -50,7 +50,7 @@ MsShape* msShapeNewEmpty(MsVM* vm) { return shapeNew(vm, NULL, NULL); }
 static bool shapeWriteSlot(MsVM* vm, int32_t base, int32_t slot) {
   MsObjInstance* inst = (MsObjInstance*)vm->stack[base].as.obj;
   if (slot < MS_SHAPE_INLINE) {
-    msWriteBarrier(vm, &inst->head, &inst->inline_[slot], vm->stack[base + 1]);  // T026 写屏障：old 实例存 young 值 → 标宿主卡
+    msWriteBarrier(vm, &inst->head, &inst->inline_[slot], vm->stack[base + 1]);  // T027 混合写屏障（执行写入）：old 实例存 young 值 → 标宿主卡
     return true;
   }
   int32_t oi = slot - MS_SHAPE_INLINE;

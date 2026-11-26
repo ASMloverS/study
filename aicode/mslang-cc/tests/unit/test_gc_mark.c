@@ -116,6 +116,7 @@ TEST(barrierWritesSlotAndCards) {  // 新屏障：执行写入；非 young 宿�
   oldList->cap = 0;
   oldList->version = 0;
   vm.stack = malloc(sizeof(MsValue));
+  MS_ASSERT(vm.stack != NULL);
   vm.stackTop = 1;
   vm.stack[0] = msValueObj(&oldList->head);
   MsValue sv = msValueObj(&s->head);

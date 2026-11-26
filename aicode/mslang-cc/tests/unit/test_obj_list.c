@@ -247,6 +247,7 @@ TEST(listSortStableAndTyped) {  // 缺省 < 序；不可比较失败原序保持
   EXPECT(ctx, msObjListInsert(&vm, mixed, 3, msValueObj(&s->head)));  // [1,2,"b","b",-4,-3,-2,-1]
   MsListSortResult mixedRes = msObjListSort(&vm, mixed);              // 第二趟首段 1 vs "b"
   EXPECT_EQ(ctx, MS_LIST_SORT_TYPE, mixedRes);
+  EXPECT(ctx, msObjListGet(mixed, 0, &v) && v.as.i == 1);  // 原序保持
   msVmFree(&vm);
 }
 
