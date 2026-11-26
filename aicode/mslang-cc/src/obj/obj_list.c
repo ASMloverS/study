@@ -40,14 +40,14 @@ MsObjList* msObjListNewPerm(MsVM* vm) {
 // 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前
 static bool listGrow(MsVM* vm, MsObjList* list) {
   int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
-  bool lk = gcWriteBarrierLock(vm);
+  gcWriteBarrierLock(vm);
   MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
   bool grown = items != NULL;
   if (grown) {
     list->items = items;
     list->cap = cap;
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   return grown;
 }
 
@@ -112,9 +112,9 @@ bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (list->count == list->cap && !listGrow(vm, list)) {
     return false;
   }
-  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
+  gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[i + 1], &list->items[i], sizeof(MsValue) * (size_t)(list->count - (int32_t)i));
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   msWriteBarrier(vm, &list->head, &list->items[i], v);
   list->count++;
   list->version++;
@@ -130,10 +130,10 @@ bool msObjListRemoveAt(MsVM* vm, MsObjList* list, ms_i64 i, MsValue* out) {
   }
   int32_t at = (int32_t)i;
   *out = list->items[at];
-  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
+  gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[at], &list->items[at + 1], sizeof(MsValue) * (size_t)(list->count - at - 1));
   list->count--;
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   gcWriteBarrierRemove(vm, out);  // 被移除值脱离扫描面（锁外置色：置色自身持锁）
   list->version++;
   return true;
@@ -150,7 +150,7 @@ void msObjListClear(MsVM* vm, MsObjList* list) {
 void msObjListReverse(MsVM* vm, MsObjList* list) {
   int32_t i = 0;
   int32_t j = list->count - 1;
-  bool lk = gcWriteBarrierLock(vm);  // T027：成对交换与 GC 扫描互斥（纯置换：无需置色）
+  gcWriteBarrierLock(vm);  // T027：成对交换与 GC 扫描互斥（纯置换：无需置色）
   while (i < j) {
     MsValue t = list->items[i];
     list->items[i] = list->items[j];
@@ -158,7 +158,7 @@ void msObjListReverse(MsVM* vm, MsObjList* list) {
     i++;
     j--;
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   list->version++;
 }
 
@@ -295,7 +295,7 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   if (tmp == NULL) {
     return MS_LIST_SORT_OOM;
   }
-  bool lk = gcWriteBarrierLock(vm);  // T027：归并写回与 GC 扫描互斥（纯置换：无需置色）
+  gcWriteBarrierLock(vm);  // T027：归并写回与 GC 扫描互斥（纯置换：无需置色）
   MsValue* src = list->items;
   MsValue* dst = tmp;
   MsListSortResult result = MS_LIST_SORT_OK;
@@ -319,7 +319,7 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   if (result == MS_LIST_SORT_OK && src != list->items) {
     memcpy(list->items, src, sizeof(MsValue) * (size_t)n);
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   free(tmp);
   if (result == MS_LIST_SORT_OK) {
     list->version++;

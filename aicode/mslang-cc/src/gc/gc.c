@@ -342,14 +342,12 @@ void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
   (void)slot;
 }
 
-bool gcWriteBarrierLock(MsVM* vm) {
-  (void)vm;
-  return false;
+void gcWriteBarrierLock(MsVM* vm) {
+  (void)vm;  // 并发基础设施尚不存在（conc == NULL）：no-op
 }
 
-void gcWriteBarrierUnlock(MsVM* vm, bool locked) {
+void gcWriteBarrierUnlock(MsVM* vm) {
   (void)vm;
-  (void)locked;
 }
 
 void gcPinRegister(MsVM* vm, MsObj** pin) {

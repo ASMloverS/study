@@ -158,10 +158,11 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
 // 撕裂读。慢路径与锁暂以桩居 gc.c，Task 4/5 迁入 gc/gc_mark.c 填实
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-// MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）；返回值必须交回 Unlock——
-// 阶段可在"判定 → 取锁"之间被 GC 线程推进，解锁不得重判阶段。丢弃返回值即编译错误（MS_MUST_CHECK）
-MS_MUST_CHECK bool gcWriteBarrierLock(MsVM* vm);
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);
+// 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。
+// 加/解锁对同一稳定谓词求值（conc 仅在首次 major 置位、heapFree 清除），故无需回传加锁状态——
+// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）
+void gcWriteBarrierLock(MsVM* vm);
+void gcWriteBarrierUnlock(MsVM* vm);
 
 // 混合写屏障（T027，23-gc §4；spec §4）：执行写入 *slot = newVal，调用方不得另行写 *slot。
 // MARKING 期：shade(旧值)（Yuasa 删除）+ shade(新值)（Dijkstra 插入）后写入；其余阶段沿用 T026 标卡

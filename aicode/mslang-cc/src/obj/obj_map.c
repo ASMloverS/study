@@ -162,7 +162,7 @@ bool msMapRehash(MsVM* vm, MsObjMap* m, int32_t newCap) {
   if (slots == NULL) {
     return false;
   }
-  bool lk = gcWriteBarrierLock(vm);  // T027：槽数组搬迁与 seq 链走查互斥
+  gcWriteBarrierLock(vm);  // T027：槽数组搬迁与 seq 链走查互斥
   m->slots = slots;
   m->cap = newCap;
   m->liveCount = m->usedCount = 0;
@@ -186,7 +186,7 @@ bool msMapRehash(MsVM* vm, MsObjMap* m, int32_t newCap) {
   }
   free(old);
   m->version++;  // T022：槽全体搬家——缓存槽指针失效（LOAD_GLOBAL_IC 版本判据）
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   return true;
 }
 
@@ -311,7 +311,7 @@ void msObjMapClear(MsVM* vm, MsObjMap* m) {
     gcWriteBarrierRemove(vm, &m->slots[cur].key);
     gcWriteBarrierRemove(vm, &m->slots[cur].value);
   }
-  bool lk = gcWriteBarrierLock(vm);  // 与 GC 扫描互斥：清零中途被走查会沿零值 seq 链原地自旋
+  gcWriteBarrierLock(vm);  // 与 GC 扫描互斥：清零中途被走查会沿零值 seq 链原地自旋
   if (m->slots != NULL) {
     memset(m->slots, 0, sizeof(MsMapSlot) * (size_t)m->cap);
   }
@@ -320,7 +320,7 @@ void msObjMapClear(MsVM* vm, MsObjMap* m) {
   m->seqHead = -1;
   m->seqTail = -1;
   m->version++;  // T022：清空即失效（防御；globals v1 无清空路径）
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
 }
 
 ms_i64 msObjMapFirst(const MsObjMap* m) {

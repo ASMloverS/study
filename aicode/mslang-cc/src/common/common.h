@@ -35,17 +35,6 @@ typedef double ms_f64;
     (count)++;                                                \
   } while (0)
 
-// 返回值必须被消费（丢弃即编译错误）：锁等"配对依赖返回值"的接口。
-// GNU 家族（含 Windows 上的 clang——它同样定义 _MSC_VER，故先判）用 warn_unused_result，-Werror 即错；
-// MSVC 的 C 模式没有编译期等价标注：SAL _Check_return_ 仅 /analyze 生效（C6031），/W4 /WX 下静默
-#if defined(__GNUC__) || defined(__clang__)
-#define MS_MUST_CHECK __attribute__((warn_unused_result))
-#elif defined(_MSC_VER)
-#define MS_MUST_CHECK _Check_return_
-#else
-#define MS_MUST_CHECK
-#endif
-
 ms_u32 msFnv1a32(const void* data, ms_u64 len);
 ms_u64 msFnv1a64(const void* data, ms_u64 len);
 

@@ -130,12 +130,12 @@ TEST(barrierWritesSlotAndCards) {  // 新屏障：执行写入；非 young 宿�
   msVmFree(&vm);
 }
 
-TEST(lockStubsIdle) {  // 结构性变更锁桩：阶段 OFF 不加锁
+TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc == NULL）时为 no-op，成对调用安全
   MsVM vm;
   msVmInit(&vm);
-  bool lk = gcWriteBarrierLock(&vm);
-  EXPECT(ctx, !lk);
-  gcWriteBarrierUnlock(&vm, lk);
+  gcWriteBarrierLock(&vm);
+  gcWriteBarrierUnlock(&vm);
+  EXPECT(ctx, vm.heap->conc == NULL);
   msVmFree(&vm);
 }
 
