@@ -5,6 +5,8 @@
 // T025：<case>.mscache 侧文件 → 双跑缓存模式（临时缓存目录 + 第二跑 MS_VM_STATS 命中数断言，
 // 阈值取 .mscache 首行整数；可选 .mscache.stale = 首行目标文件 + 余下新内容，两跑之间改写、跑后恢复）；
 // 其余用例默认注入 MS_CACHE_OFF=1（确定性——缓存对 fixture 零语义影响，任务 T025 §6）
+// T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 该用例单跑注入 MS_VM_STATS=1（GC 统计
+// stderr 供 .err 针串断言，如 "gc: minor="），跑后还原原值（.mscache 用例自身接管 MS_VM_STATS，不并用）
 // 自测（tests/unit/test_runner_selftest.c）以 MS_TEST_RUNNER_NO_MAIN 屏蔽驱动段后包含本文件
 #if !defined(_MSC_VER)
 #define _POSIX_C_SOURCE 200809L  // setenv/unsetenv/mkdtemp（严格 c11 下需显式暴露）
@@ -784,6 +786,13 @@ static int runCase(const char* msExe, const char* casePath) {
   if (joinPath(path, sizeof(path), base, ".err")) {
     expectedErr = slurpFile(path, &expectedLen);
   }
+  // T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 单跑注入 MS_VM_STATS=1（GC 统计针串用例）
+  bool gcStatsMode = false;
+  if (joinPath(path, sizeof(path), base, ".gcstats")) {
+    char* gcStatsSide = slurpFile(path, &expectedLen);
+    gcStatsMode = gcStatsSide != NULL;
+    free(gcStatsSide);
+  }
 
   char* extraArgsText = NULL;
   const char* extraArgs[RUNNER_MAX_EXTRA_ARGS];
@@ -824,7 +833,15 @@ static int runCase(const char* msExe, const char* casePath) {
     }
   }
 
+  // T026：<case>.gcstats 用例注入 MS_VM_STATS=1（GC 统计 stderr；跑后还原——T025 envSaveAndSet 纪律）
+  EnvSlot sGcStats;
+  if (gcStatsMode) {
+    envSaveAndSet("MS_VM_STATS", "1", &sGcStats);
+  }
   SpawnResult run = spawnCapture(spawnArgv, timeoutSec);
+  if (gcStatsMode) {
+    envRestore(&sGcStats);
+  }
   int failed = 0;
   if (!run.spawned) {
     printf("FAIL %s: failed to spawn %s (error %lu)\n", casePath, msExe, run.spawnError);

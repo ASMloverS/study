@@ -52,6 +52,7 @@ class Case:
     err_needle: str | None = None  # .err 首行子串针
     msc_mode: bool = False  # T025：<case>.mscache 双跑缓存模式
     msc_min_hits: int = 0  # .mscache 首行：run2 最少命中数
+    gc_stats: bool = False  # T026：<case>.gcstats 侧文件在场 → 注入 MS_VM_STATS=1（GC 统计针串用例）
 
 
 @dataclass
@@ -149,6 +150,8 @@ def load_sidecars(case: Case, timeout_default: float) -> None:
             case.msc_min_hits = int(first)
         except ValueError:
             case.msc_min_hits = 0
+    if case.path.with_suffix(".gcstats").exists():  # T026：内容忽略，可为空（对齐 test_runner.c）
+        case.gc_stats = True
 
 
 def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]:
@@ -324,6 +327,8 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     cmd.append(str(case.path))
     env = dict(os.environ)
     env["MS_CACHE_OFF"] = "1"  # T025：golden 默认禁缓存（确定性；.mscache 用例走独立流程）
+    if case.gc_stats:  # T026：GC 统计 stderr 针串用例（env 为副本，天然免还原——C 版为进程级需还原）
+        env["MS_VM_STATS"] = "1"
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False, env=env)
