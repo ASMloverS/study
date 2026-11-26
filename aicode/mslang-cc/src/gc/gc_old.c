@@ -96,7 +96,7 @@ bool gcObjInBlocks(const GcBlock* head, const MsObj* obj) {
   return false;
 }
 
-void gcBlocksFree(GcHeap* heap, GcBlock* head) {  // 释放整链（块内对象暂无外部数据；freeFn 遍历归 Task 6）
+void gcBlocksFree(GcHeap* heap, GcBlock* head) {  // 整链释放块内存并除名区间（对象外部数组由调用方 freeFn 走查先行释放）
   while (head != NULL) {
     GcBlock* next = head->next;
     gcRangeRemove(heap, head->base);  // T026：块数据区除名（防悬挂区间）

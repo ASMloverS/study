@@ -216,14 +216,14 @@ int32_t gcHeapObjCount(const MsVM* vm) {
 
 // ---- 标记清除（root = 栈 + 全局表；模块帧值栈即整个栈，无 native 帧）----
 
-// 模式分派追踪入口（T026）：MARK=标记清除；FORWARD=槽修正（gcForwardSlot，Task 6 实装）
+// 模式分派追踪入口（T026）：MARK=标记清除；FORWARD=槽修正（gcForwardSlot，gc_young.c 实装）
 void gcMarkSlot(MsVM* vm, MsValue* slot) {
   if (slot->kind != MS_VAL_OBJ) {
     return;  // NIL/BOOL/I64/F64 直存；过渡 kind 借用非堆存储
   }
   GcHeap* heap = vm->heap;
   if (heap->mode == GC_FORWARD) {
-    gcForwardSlot(vm, slot);  // Task 6 实装；本任务不可达（mode 恒 GC_MARK）
+    gcForwardSlot(vm, slot);  // 收集期热路径：槽修正（young 复制/转发、old 疏散重定向）
     return;
   }
   MsObj* obj = slot->as.obj;

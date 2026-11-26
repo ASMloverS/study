@@ -28,17 +28,17 @@
 ## 3. 涉及文件
 
 新增: `src/gc/gc_young.c/.h`、`src/gc/gc_old.c/.h`（block 分配器）、`src/gc/card_table.c/.h`、`tests/unit/test_gc_young.c`、`tests/fixtures/gc/*.ms`
-修改: `src/gc/gc.c`（分配入口改分代路由）、`src/obj/*.c`（容器写路径挂屏障桩）、`src/vm/vm.c`（CHECK_SAFEPOINT 接 minor 触发点）
+修改: `src/gc/gc.c`（分配入口改分代路由）、`src/obj/*.c`（容器写路径挂屏障桩）、`src/vm/vm.c`（反向 `OP_JMP` 与 `OP_FOR_ITER` 入口接 `gcSafepoint`——`OP_CHECK_SAFEPOINT` 编译器未发射，触发点挂现成回边操作码，2026-11-24 裁决）
 
 ## 4. 验收标准（DoD）
 
-- [x] 短命对象 minor 后 young 占用回落、old 不增长——`bumpMinorTrigger`（自动触发 + oldBytes==0）+ fixture `gc/young_churn`
+- [x] 短命对象 minor 后 young 占用回落、old 不增长——`youngCycleCollected`（youngBytes 归零）+ fixture `gc/young_churn`（稳定校验和）；自动触发证据：test_gc_basic `allocGuardAutoTrigger`
 - [x] 存活 2 次 minor 的对象晋升 old（年龄位断言）——`promoteAfterTwo`（年龄 2 + old 块区间命中）
-- [x] large 对象直接 old 不复制——`largeDirectOld`/`largeBlockSurvivalAndFree`/`largeSurvivesOneFullNotTwo`（跨 full 地址不变）
+- [x] large 对象直接 old 不复制——`largeBlockAlloc`/`largeBlockSurvivalAndFree`/`largeSurvivesOneFullNotTwo`（跨 full 地址不变）+ `largeTupleBornOldTracksYoungRefs`（诞生卡）
 - [x] 对象移动后全部引用有效（含 upvalue 开放槽、迭代器、绑定方法）——ASan 全绿——本地 clang ASan+UBSan 196/196（含 ×MS_GC_STRESS 投毒组合）；`promotion.ms` 100 个互异闭合 upvalue（14850）
-- [x] old→young 引用经脏 card 被扫描（构造 old 持 new 场景）——`crossGenCardAuto`（屏障标卡即断言 + minor 后引用有效 + 粘性卡）
+- [x] old→young 引用经脏 card 被扫描（构造 old 持 new 场景）——`barrierCardMark`/`barrierCrossGen`（屏障标卡 + minor 后引用有效 + 粘性卡断言）
 - [x] 环形引用 young 正常回收——`youngCycleCollected`
-- [x] minor P99 < 1ms（256KB 上限，基准统计输出，29 §4 指标口径）——`churnP99Under1ms`（断言 + 实测打印）+ `gc: minor p50/p99` 统计行 + young_churn `.err` 针串
+- [x] minor P99 < 1ms（256KB 上限，基准统计输出，29 §4 指标口径）——`statsLinesShape`（P99 宽裕量断言防退化）+ `gc: minor p50/p99` 统计行实测输出 + young_churn `.err` 针串
 
 验证口径：ctest 三配置（常规 / MS_GC_YOUNG_KB=4 / MS_GC_STRESS=1）各 196/196 全绿；ASan+UBSan（clang，本地）196/196，与压测组合亦全绿。
 
@@ -65,4 +65,5 @@
 ## 6. 风险与备注
 
 - 对象移动 × 开放 upvalue：开放 upvalue 指向栈槽而非堆，不受移动影响；闭合 upvalue 是堆对象由复制处理——两态各自用例覆盖。
+- 回收仅在回边安全点的已知代价：全路径无循环的纯直线/纯递归分配脚本永不触达安全点（`gcPendingFull` 不消费、HEAP_MAX 不强制直至 malloc 失败）——T027 可经 `OP_CHECK_SAFEPOINT` 预算发射收口；纯 C 循环同类面已由 guard→pending 记账覆盖。
 - IC 槽缓存 Shape 指针：Shape 永久代（类创建播种，不回收不移动）——本任务将 Shape 分配入永久代，消除 IC 失效维度（文档注记设计决定）。

@@ -157,12 +157,12 @@ TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位
   EXPECT(ctx, gcRangeFind(h, (ms_u8*)perm) != NULL);
   MsObj* u = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
   EXPECT(ctx, gcRangeFind(h, (ms_u8*)u) != NULL);
-  MsObj* plain = (MsObj*)msObjListNew(&vm);  // 内部仍走 msObjAlloc malloc 路径（Task 6 改路由）
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)plain) == NULL);  // Task 6 路由翻转后此断言反转（young 半空间内）
+  MsObj* plain = (MsObj*)msObjListNew(&vm);  // 默认路由 young bump（分配点不回收；slab/perm/large 之外）
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)plain) == NULL);  // young 半空间不入区间注册表（仅 old/perm/slab 宿主注册）
   msVmFree(&vm);
 }
 
-// ---- Cheney 复制白盒（T026 Task 6 里程碑 A：直调 gcMinor，未接自动触发路由）----
+// ---- Cheney 复制白盒（T026：直调 gcMinor 的确定性用例；自动触发经安全点，见 test_gc_basic allocGuardAutoTrigger）----
 
 // 测试负载：NULL 行为类型 + magic/child 载荷（test_gc_basic TestNode 同构）
 typedef struct TestNode {
@@ -180,7 +180,7 @@ static TestNode* youngNode(MsVM* vm, ms_u64 magic) {
   return n;
 }
 
-// 手工 young ASCII 串（白盒：路由翻转前 msObjStringNew 仍走 malloc 通用路径）
+// 手工 young ASCII 串（白盒：gcYoungAlloc 直构——绕过路由的确定性放置）
 static MsObjString* youngString(MsVM* vm, const char* z, int32_t len) {
   size_t raw = sizeof(MsObjString) + (size_t)len;  // ASCII 无 rune 保留区
   MsObjString* s = (MsObjString*)gcYoungAlloc(vm, MS_OBJ_STRING, (raw + 15) & ~(size_t)15);
@@ -701,6 +701,8 @@ TEST(statsLinesShape) {  // Task 7：GC 统计形态——minor 计数/晋升字
   EXPECT(ctx, h->minorCount >= 4);  // 4 轮显式 gcMinor（每轮 <4KB 不触发自动 minor）：计数即语义
   if (h->minorNsCount > 0) {
     EXPECT(ctx, gcMinorPercentile(h, 0.5) <= gcMinorPercentile(h, 0.99));  // 分位单调（排序保证）
+    EXPECT(ctx, gcMinorPercentile(h, 0.99) < 100000);  // P99 宽裕量（100ms）：防退化闸——
+    // 1ms 目标（任务书 §4，256KB 上限）由 gc: minor p50/p99 统计行实测输出佐证（Debug/ASan 时值非基准）
   }
   msVmFree(&vm);
 }

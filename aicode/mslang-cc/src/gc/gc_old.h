@@ -26,6 +26,6 @@ MsObj* gcOldAlloc(MsVM* vm, size_t size);                    // 尾块不足→�
 MsObj* gcLargeAlloc(MsVM* vm, size_t size);                  // 大对象独立块（单对象，挂 old 链）
 MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size);   // perm 链 + MS_OBJ_PERMANENT
 bool gcObjInBlocks(const GcBlock* head, const MsObj* obj);   // 线性块区间判定
-void gcBlocksFree(GcHeap* heap, GcBlock* head);  // 释放整链并除名区间（块内对象暂无外部数据；freeFn 遍历归 Task 6）
+void gcBlocksFree(GcHeap* heap, GcBlock* head);  // 整链释放块内存并除名区间（对象外部数组由调用方 freeFn 走查先行释放）
 
 #endif  // INCLUDE_MS_GC_GC_OLD_H_
