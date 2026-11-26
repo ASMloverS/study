@@ -103,6 +103,7 @@ void gcHeapInit(GcHeap* heap) {
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
   heap->minorNsCount = 0;
+  heap->majorNs = 0;  // full 耗时累计零基（Task 7 统计输出）
   heap->heapGoal = SIZE_MAX;  // 首轮 full 前无存活基线
   heap->goalRatio = 2.0;      // MS_GC_GOAL 缺省（23-gc §9）
   const char* goalEnv = getenv("MS_GC_GOAL");
@@ -200,6 +201,7 @@ void gcHeapFree(GcHeap* heap) {
   heap->deadBlocks = NULL;
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
+  heap->majorNs = 0;
 }
 
 size_t gcHeapBytes(const MsVM* vm) {

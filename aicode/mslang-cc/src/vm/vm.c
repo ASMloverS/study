@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "gc/gc_young.h"
 #include "module/module.h"
 #include "obj/obj_bigint.h"
 #include "obj/obj_class.h"
@@ -156,6 +157,14 @@ void msVmFree(MsVM* vm) {
                 (unsigned long long)vm->heap->slabHit[p], (unsigned long long)vm->heap->slabMalloc[p],
                 (unsigned long long)vm->heap->slabRecycle[p]);
       }
+      // T026 GC 统计（23-gc §3/§9；29 §4 口径；先于 gcHeapFree 读取）
+      fprintf(stderr, "gc: minor=%llu promoted=%llu major=%llu\n",
+              (unsigned long long)vm->heap->minorCount, (unsigned long long)vm->heap->promotedBytes,
+              (unsigned long long)vm->heap->majorCount);
+      fprintf(stderr, "gc: minor p50=%lluus p99=%lluus\n",
+              (unsigned long long)gcMinorPercentile(vm->heap, 0.5),
+              (unsigned long long)gcMinorPercentile(vm->heap, 0.99));
+      fprintf(stderr, "gc: major total=%lluus\n", (unsigned long long)vm->heap->majorNs);
     }
   }
 #endif

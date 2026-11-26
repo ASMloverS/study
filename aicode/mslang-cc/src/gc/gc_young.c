@@ -348,6 +348,8 @@ void gcCollectAll(MsVM* vm) {
   heap->collecting = true;
   heap->fullEvac = true;
   heap->mode = GC_FORWARD;
+  struct timespec tsStart;
+  timespec_get(&tsStart, TIME_UTC);
   // (a) 链让位：旧 old 链（含 large 块）整链判死；疏散期 gcOldAlloc 落新链（fresh）
   heap->deadBlocks = heap->oldBlocks;
   heap->oldBlocks = NULL;
@@ -456,12 +458,16 @@ void gcCollectAll(MsVM* vm) {
   // (m) heapGoal 按存活重算（23-gc §9：存活 × goalRatio；溢出封顶 SIZE_MAX）
   double goal = (double)(heap->oldBytes + heap->permBytes + heap->slabBytes) * heap->goalRatio;
   heap->heapGoal = goal >= (double)SIZE_MAX ? SIZE_MAX : (size_t)goal;
+  struct timespec tsEnd;
+  timespec_get(&tsEnd, TIME_UTC);
   // (n) 收尾态
   heap->gcPending = false;  // young 已空：溢出待收失义
   heap->fullEvac = false;
   heap->mode = GC_MARK;
   heap->collecting = false;
   heap->majorCount++;
+  heap->majorNs += (ms_u64)(tsEnd.tv_sec - tsStart.tv_sec) * 1000000u +
+                   (ms_u64)(tsEnd.tv_nsec - tsStart.tv_nsec) / 1000u;  // 单次耗时累计（Task 7 统计）
   MS_ASSERT(heap->grayCount == 0);
 }
 

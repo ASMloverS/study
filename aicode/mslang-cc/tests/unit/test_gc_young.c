@@ -685,6 +685,26 @@ TEST(safepointOomSyncsErrLine) {  // 复审 Fix 3：回边安全点 OOM 置槽�
   setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
 }
 
+TEST(statsLinesShape) {  // Task 7：GC 统计形态——minor 计数/晋升字节口径/分位单调（数据面；打印面归 Task 8）
+  // 堆统计字段非 MS_VM_STATS 门控（gc.h 无条件存在），用例不随编译开关消失；
+  // MS_VM_STATS 门控的 stderr 报表由 Task 8 fixture young_churn 的 .err 针串端到端覆盖
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  for (int round = 0; round < 4; round++) {  // 分轮搅动：50×48B < 4KB 最小 nursery（4KB 压测套件配置安全）
+    for (int i = 0; i < 50; i++) {
+      (void)youngNode(&vm, (ms_u64)(0x1000 + i));  // 无 root：死对象，minor 即回收
+    }
+    gcMinor(&vm);
+  }
+  EXPECT(ctx, h->minorCount > 0);
+  EXPECT(ctx, (long long)h->promotedBytes >= 0);  // 晋升字节口径非负（保活晋升语义由 promoteAfterTwo 断言）
+  if (h->minorNsCount > 0) {
+    EXPECT(ctx, gcMinorPercentile(h, 0.5) <= gcMinorPercentile(h, 0.99));  // 分位单调（排序保证）
+  }
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -709,6 +729,7 @@ int main(int argc, char** argv) {
       largeSurvivesOneFullNotTwo,
       permBitOldChainEvacuates,
       safepointOomSyncsErrLine,
+      statsLinesShape,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
