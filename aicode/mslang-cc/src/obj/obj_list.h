@@ -29,12 +29,12 @@ bool msObjListGet(const MsObjList* list, ms_i64 i, MsValue* out);
 bool msObjListSet(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);
 // 插入（负索引换算后钳位 [0,count]；version++；分配失败 false 且列表不变）
 bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v);
-// 按下标移除并返回（负索引换算；version++；越界返回 false）
-bool msObjListRemoveAt(MsObjList* list, ms_i64 i, MsValue* out);
-// 清空（count=0，容量保留；version++）
-void msObjListClear(MsObjList* list);
-// 原地反转（version++）
-void msObjListReverse(MsObjList* list);
+// 按下标移除并返回（负索引换算；version++；越界返回 false）；T027：vm 供删除屏障/扫描互斥
+bool msObjListRemoveAt(MsVM* vm, MsObjList* list, ms_i64 i, MsValue* out);
+// 清空（count=0，容量保留；version++）；T027：vm 供删除屏障/扫描互斥
+void msObjListClear(MsVM* vm, MsObjList* list);
+// 原地反转（version++）；T027：vm 供删除屏障/扫描互斥
+void msObjListReverse(MsVM* vm, MsObjList* list);
 // 按值首查（msValueEqual 深等价）；未命中 -1
 int32_t msObjListIndexOf(const MsObjList* list, const MsValue* v);
 // 原地稳定排序结果（缺省 < 序；比较失败元素多重集不变——偶数趟可能部分重排，快照恢复归 T021）
@@ -50,8 +50,8 @@ MsObjList* msObjListSlice(MsVM* vm, const MsObjList* list, bool hasA, ms_i64 a, 
 MsObjList* msObjListConcat(MsVM* vm, const MsObjList* a, const MsObjList* b);
 // 重复 → 新 list（n<=0 空表；源由调用方 root；溢出/OOM 返回 NULL）
 MsObjList* msObjListRepeat(MsVM* vm, const MsObjList* a, ms_i64 n);
-// 原地稳定归并排序（缺省 < 序，msValueOrder；成功 version++；失败原序保持）
-MsListSortResult msObjListSort(MsObjList* list);
+// 原地稳定归并排序（缺省 < 序，msValueOrder；成功 version++；失败原序保持）；T027：vm 供删除屏障/扫描互斥
+MsListSortResult msObjListSort(MsVM* vm, MsObjList* list);
 // children 标记（gcSetMarkFn 注册转发；进程级表由 vm.c msVmInit 统一注册）
 void msObjListMarkChildren(MsVM* vm, MsObj* obj);
 // items 数组释放（gcSetFreeFn 注册转发；sweep/heapFree 释放对象前回调）

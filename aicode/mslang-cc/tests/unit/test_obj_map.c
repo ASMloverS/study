@@ -98,7 +98,7 @@ TEST(mapInsertionOrder) {  // put b,a,c → remove a → 再 put a：seq 链 b,c
   op = msObjMapPut(&vm, m, &kc, MV_INT(3));
   EXPECT_EQ(ctx, MS_MAP_OK, op);
   MsValue old = msValueNil();
-  op = msObjMapRemove(m, &ka, &old);
+  op = msObjMapRemove(&vm, m, &ka, &old);
   EXPECT_EQ(ctx, MS_MAP_OK, op);
   EXPECT_EQ(ctx, 2, old.as.i);
   op = msObjMapPut(&vm, m, &ka, MV_INT(4));
@@ -194,7 +194,7 @@ TEST(mapNumericEdgeDomains) {  // -0.0/0 同键；±2^63 域边界（钉死 UBSa
   EXPECT_EQ(ctx, 8, m3->cap);
   for (int i = 1; i <= 4; i++) {
     MsValue k = msValueInt(i);
-    EXPECT(ctx, msObjMapRemove(m3, &k, NULL) == MS_MAP_OK);
+    EXPECT(ctx, msObjMapRemove(&vm, m3, &k, NULL) == MS_MAP_OK);
   }
   EXPECT_EQ(ctx, 2, m3->liveCount);
   EXPECT_EQ(ctx, 6, m3->usedCount);  // 墓碑占位
@@ -258,7 +258,7 @@ TEST(mapRehashStress) {  // 删除密集场景（DoD）：千级增删后键值�
   for (int i = 0; i < 500; i++) {  // 删偶键 0..998（落墓碑）
     MsValue k = msValueInt((ms_i64)i * 2);
     MsValue old = msValueNil();
-    EXPECT(ctx, msObjMapRemove(m, &k, &old) == MS_MAP_OK && old.as.i == (ms_i64)i * 2 + 1);
+    EXPECT(ctx, msObjMapRemove(&vm, m, &k, &old) == MS_MAP_OK && old.as.i == (ms_i64)i * 2 + 1);
   }
   for (int i = 0; i < 500; i++) {  // 奇键 1..999（值 = 键+1；复用墓碑槽）
     MsValue k = msValueInt((ms_i64)i * 2 + 1);
@@ -460,9 +460,9 @@ TEST(setBasicsAndOrder) {  // 增删查/数值塔去重/插入序快照/深相�
   EXPECT_EQ(ctx, 5, ef->byteLen);
   EXPECT(ctx, memcmp(ef->bytes, "set()", 5) == 0);
   EXPECT(ctx, !msValueEqual(&va, &ve));
-  EXPECT(ctx, msObjSetRemove(st, &k1) == MS_MAP_OK);
+  EXPECT(ctx, msObjSetRemove(&vm, st, &k1) == MS_MAP_OK);
   EXPECT(ctx, !msObjSetHas(st, &k1));
-  EXPECT_EQ(ctx, MS_MAP_NOENT, msObjSetRemove(st, &k1));
+  EXPECT_EQ(ctx, MS_MAP_NOENT, msObjSetRemove(&vm, st, &k1));
   MsValue lv = msValueObj(&l->head);  // list 不可为元素（hashable 门控，02 §5.4）
   EXPECT_EQ(ctx, MS_MAP_UNHASHABLE, msObjSetAdd(&vm, st, &lv));
   msVmFree(&vm);

@@ -212,7 +212,7 @@ TEST(mapIterModifiedCLevel) {  // MAP 游标硬化：迭代中结构性修改（
   EXPECT_EQ(ctx, 0, item.as.i);
   EXPECT(ctx, !vm.hasError);
   MsValue k0 = msValueInt(0);
-  EXPECT(ctx, msObjMapRemove(m, &k0, NULL) == MS_MAP_OK);  // 游标槽转墓碑（seq 链同时摘除）
+  EXPECT(ctx, msObjMapRemove(&vm, m, &k0, NULL) == MS_MAP_OK);  // 游标槽转墓碑（seq 链同时摘除）
   EXPECT(ctx, !msIterNext(&vm, vm.stack[vm.stackTop - 1], &item));
   EXPECT(ctx, vm.hasError);
   EXPECT(ctx, strstr(vm.errMsg, "IteratorError: map modified during iteration") != NULL);

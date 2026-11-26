@@ -130,13 +130,13 @@ TEST(listInsertRemoveClearReverse) {
   EXPECT(ctx, msObjListInsert(&vm, list, -99, msValueInt(0)));  // 负索引钳位 0 → [0,1,9,2,3]
   EXPECT(ctx, msObjListGet(list, 0, &mid) && mid.as.i == 0);
   MsValue out = msValueNil();
-  EXPECT(ctx, msObjListRemoveAt(list, -1, &out) && out.as.i == 3);  // [0,1,9,2]
+  EXPECT(ctx, msObjListRemoveAt(&vm, list, -1, &out) && out.as.i == 3);  // [0,1,9,2]
   EXPECT_EQ(ctx, 4, list->count);
-  EXPECT(ctx, !msObjListRemoveAt(list, 5, &out));
-  msObjListReverse(list);  // [2,9,1,0]
+  EXPECT(ctx, !msObjListRemoveAt(&vm, list, 5, &out));
+  msObjListReverse(&vm, list);  // [2,9,1,0]
   EXPECT(ctx, msObjListGet(list, 0, &out) && out.as.i == 2);
   EXPECT(ctx, msObjListGet(list, 3, &out) && out.as.i == 0);
-  msObjListClear(list);
+  msObjListClear(&vm, list);
   EXPECT_EQ(ctx, 0, list->count);
   msVmFree(&vm);
 }
@@ -152,7 +152,7 @@ TEST(listVersionBumpRules) {  // 22 §4：结构修改失效；SET_INDEX 非结�
   EXPECT(ctx, msObjListPush(&vm, list, msValueInt(3)));
   EXPECT(ctx, list->version != v);
   v = list->version;
-  msObjListClear(list);
+  msObjListClear(&vm, list);
   EXPECT_EQ(ctx, 0, list->count);
   EXPECT(ctx, list->version != v);
   msVmFree(&vm);
@@ -231,15 +231,22 @@ TEST(listSortStableAndTyped) {  // 缺省 < 序；不可比较失败原序保持
   msVmInit(&vm);
   const ms_i64 xs[] = {3, 1, 2};
   MsObjList* list = listFromInts(&vm, xs, 3);
-  EXPECT_EQ(ctx, MS_LIST_SORT_OK, msObjListSort(list));
+  EXPECT_EQ(ctx, MS_LIST_SORT_OK, msObjListSort(&vm, list));
   MsValue v = msValueNil();
   EXPECT(ctx, msObjListGet(list, 0, &v) && v.as.i == 1);
   EXPECT(ctx, msObjListGet(list, 2, &v) && v.as.i == 3);
   MsObjString* s = msObjStringNew(&vm, "b", 1);
   msVmPush(&vm, msValueObj(&s->head));
   EXPECT(ctx, msObjListPush(&vm, list, msValueObj(&s->head)));  // [1,2,3,"b"]
-  EXPECT_EQ(ctx, MS_LIST_SORT_TYPE, msObjListSort(list));  // int vs string 不可比较
+  EXPECT_EQ(ctx, MS_LIST_SORT_TYPE, msObjListSort(&vm, list));  // int vs string 不可比较
   EXPECT(ctx, msObjListGet(list, 0, &v) && v.as.i == 1);   // 原序保持
+  // T027 回归：失败段不在本趟末尾——须即刻中止，不得被同趟后续段的成功覆写为 OK
+  const ms_i64 ys[] = {1, 2, -4, -3, -2, -1};
+  MsObjList* mixed = listFromInts(&vm, ys, 6);
+  EXPECT(ctx, msObjListInsert(&vm, mixed, 2, msValueObj(&s->head)));  // [1,2,"b",-4,-3,-2,-1]
+  EXPECT(ctx, msObjListInsert(&vm, mixed, 3, msValueObj(&s->head)));  // [1,2,"b","b",-4,-3,-2,-1]
+  MsListSortResult mixedRes = msObjListSort(&vm, mixed);              // 第二趟首段 1 vs "b"
+  EXPECT_EQ(ctx, MS_LIST_SORT_TYPE, mixedRes);
   msVmFree(&vm);
 }
 

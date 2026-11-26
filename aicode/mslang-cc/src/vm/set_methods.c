@@ -91,7 +91,7 @@ static MsValue setClear(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: clear expects 0 arguments");
     return msValueNil();
   }
-  msObjSetClear(recvSet(args));
+  msObjSetClear(vm, recvSet(args));
   return msValueNil();
 }
 

@@ -40,12 +40,12 @@ bool msObjSetHas(const MsObjSet* st, const MsValue* v) {
   return msObjMapGet(st->map, v, NULL) == MS_MAP_OK;  // 不可 hash → false
 }
 
-MsMapOp msObjSetRemove(MsObjSet* st, const MsValue* v) {
-  return msObjMapRemove(st->map, v, NULL);
+MsMapOp msObjSetRemove(MsVM* vm, MsObjSet* st, const MsValue* v) {
+  return msObjMapRemove(vm, st->map, v, NULL);
 }
 
-void msObjSetClear(MsObjSet* st) {
-  msObjMapClear(st->map);
+void msObjSetClear(MsVM* vm, MsObjSet* st) {
+  msObjMapClear(vm, st->map);
 }
 
 int32_t msObjSetCount(const MsObjSet* st) {

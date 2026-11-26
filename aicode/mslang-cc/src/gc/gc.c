@@ -331,6 +331,27 @@ void gcFreeData(MsObj* obj) {
   }
 }
 
+// T027 屏障慢路径/结构性变更锁：本任务阶段为桩（phase 恒 OFF 不可达）——Task 4（置色）/Task 5（持锁）实装
+void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
+  *slot = newVal;
+  gcCardMarkIfCross(vm->heap, host, newVal);
+}
+
+void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
+  (void)vm;
+  (void)slot;
+}
+
+bool gcWriteBarrierLock(MsVM* vm) {
+  (void)vm;
+  return false;
+}
+
+void gcWriteBarrierUnlock(MsVM* vm, bool locked) {
+  (void)vm;
+  (void)locked;
+}
+
 void gcPinRegister(MsVM* vm, MsObj** pin) {
   GcHeap* heap = vm->heap;
   MS_ASSERT(pin != NULL && *pin != NULL);

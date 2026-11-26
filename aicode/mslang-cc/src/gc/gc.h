@@ -145,18 +145,39 @@ static inline bool gcYoungSide(const GcHeap* heap, const MsObj* obj) {
 // 卡置位（T026，23-gc §5）：host 所在 old/perm 块或 slab arena 的对应脏卡；实现见 gc/card_table.c
 void gcCardMark(GcHeap* heap, const MsObj* host);
 
-// 写屏障桩（T026，23-gc §5）：old/perm/slab 宿主写入 young 值 ⇒ 标宿主卡；
-// 并发标记消费归 T027；GC 内部修正写（mode != GC_MARK）与本代新对象写零开销跳过
-static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue val) {
-  if (val.kind != MS_VAL_OBJ || host == NULL) {
-    return;
-  }
-  GcHeap* h = vm->heap;
-  if (h->mode != GC_MARK) {
-    return;
-  }
-  if (gcIsYoung(h, val.as.obj) && !gcIsYoung(h, host)) {
+// T026 标卡规则（值屏障公共面）：newVal 为 young 且宿主非 young → 标宿主卡。
+// 区间注册表仅由 mutator 改写（清扫器的除名推迟到 finalize），故锁内锁外皆可调用
+static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
+  if (newVal.kind == MS_VAL_OBJ && host != NULL && h->mode == GC_MARK &&
+      gcIsYoung(h, newVal.as.obj) && !gcIsYoung(h, host)) {
     gcCardMark(h, host);
+  }
+}
+
+// 混合写屏障慢路径与结构性变更锁（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，
+// 消除 MsValue（16 字节 tag+union）撕裂读
+void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
+void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
+bool gcWriteBarrierLock(MsVM* vm);  // MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）
+void gcWriteBarrierUnlock(MsVM* vm, bool locked);  // 交回 Lock 的返回值（解锁不重判阶段）
+
+// 混合写屏障（T027，23-gc §4；spec §4）：执行写入 *slot = newVal，调用方不得另行写 *slot。
+// MARKING 期：shade(旧值)（Yuasa 删除）+ shade(新值)（Dijkstra 插入）后写入；其余阶段沿用 T026 标卡
+static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
+  GcHeap* h = vm->heap;
+  if (h->conc != NULL && gcIsMarking(h)) {
+    gcWriteBarrierSlow(vm, host, slot, newVal);
+    return;
+  }
+  *slot = newVal;
+  gcCardMarkIfCross(h, host, newVal);
+}
+
+// 删除屏障（spec §4）：槽脱离扫描面（count--/墓碑/clear）前调用——MARKING 期 shade(旧值) 防失联
+static inline void gcWriteBarrierRemove(MsVM* vm, MsValue* slot) {
+  GcHeap* h = vm->heap;
+  if (h->conc != NULL && slot->kind == MS_VAL_OBJ && gcIsMarking(h)) {
+    gcWriteBarrierRemoveSlow(vm, slot);
   }
 }
 

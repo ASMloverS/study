@@ -50,8 +50,7 @@ MsShape* msShapeNewEmpty(MsVM* vm) { return shapeNew(vm, NULL, NULL); }
 static bool shapeWriteSlot(MsVM* vm, int32_t base, int32_t slot) {
   MsObjInstance* inst = (MsObjInstance*)vm->stack[base].as.obj;
   if (slot < MS_SHAPE_INLINE) {
-    inst->inline_[slot] = vm->stack[base + 1];
-    msWriteBarrier(vm, &inst->head, vm->stack[base + 1]);  // T026 写屏障：old 实例存 young 值 → 标宿主卡
+    msWriteBarrier(vm, &inst->head, &inst->inline_[slot], vm->stack[base + 1]);  // T026 写屏障：old 实例存 young 值 → 标宿主卡
     return true;
   }
   int32_t oi = slot - MS_SHAPE_INLINE;
@@ -72,9 +71,8 @@ static bool shapeWriteSlot(MsVM* vm, int32_t base, int32_t slot) {
       return false;
     }
   }
-  inst->overflow->items[oi] = vm->stack[base + 1];
   // 槽物理居于 overflow list：宿主卡按 overflow 起址；inst 卡由上方挂接钩覆盖
-  msWriteBarrier(vm, &inst->overflow->head, vm->stack[base + 1]);
+  msWriteBarrier(vm, &inst->overflow->head, &inst->overflow->items[oi], vm->stack[base + 1]);
   return true;
 }
 

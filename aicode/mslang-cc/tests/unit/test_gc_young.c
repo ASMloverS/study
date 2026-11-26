@@ -132,7 +132,7 @@ TEST(slabArena) {  // 池分配来自 arena（old 性质：不在 young 活跃�
   msVmFree(&vm);
 }
 
-TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位/幂等/清表；nil 值跳过
+TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位/幂等/清表；nil 值跳过；屏障执行写入
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
@@ -143,13 +143,14 @@ TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位
   youngFake->size = 64;
   h->youngBump += 64;
   MsObj* perm = gcPermAlloc(&vm, MS_OBJ_SHAPE, sizeof(MsShape));
-  msWriteBarrier(&vm, perm, msValueNil());  // 非 OBJ 值：跳过
+  MsValue slot = msValueNil();
+  msWriteBarrier(&vm, perm, &slot, msValueNil());  // 非 OBJ 值：跳过
   EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
-  msWriteBarrier(&vm, youngFake, msValueObj(youngFake));  // young 宿主：跳过
+  msWriteBarrier(&vm, youngFake, &slot, msValueObj(youngFake));  // young 宿主：跳过
   EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
-  msWriteBarrier(&vm, perm, msValueObj(youngFake));  // perm 宿主 + young 值：标卡
+  msWriteBarrier(&vm, perm, &slot, msValueObj(youngFake));  // perm 宿主 + young 值：标卡
   EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));
-  msWriteBarrier(&vm, perm, msValueObj(youngFake));  // 幂等：同卡重复标不增
+  msWriteBarrier(&vm, perm, &slot, msValueObj(youngFake));  // 幂等：同卡重复标不增
   EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));
   gcCardsClear(h);
   EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));
@@ -583,7 +584,8 @@ TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注�
   MsShape* permHost = msShapeNewEmpty(&vm);  // perm 宿主（白盒：置脏一张卡验证 full 清卡）
   MsObjString* youngVal = youngString(&vm, "v", 1);
   EXPECT(ctx, permKey != NULL && permHost != NULL);
-  msWriteBarrier(&vm, &permHost->head, msValueObj(&youngVal->head));  // perm 宿主持 young 值 → 标卡
+  MsValue cardSlot = msValueNil();
+  msWriteBarrier(&vm, &permHost->head, &cardSlot, msValueObj(&youngVal->head));  // perm 宿主持 young 值 → 标卡
   EXPECT(ctx, gcCardDirtyCount(h) >= 1);
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));                    // 清卡归零

@@ -108,7 +108,7 @@ static MsValue mapClear(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: clear expects 0 arguments");
     return msValueNil();
   }
-  msObjMapClear(recvMap(args));
+  msObjMapClear(vm, recvMap(args));
   return msValueNil();
 }
 

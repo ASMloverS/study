@@ -313,8 +313,7 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
     }
     if (hit >= 0) {
       if (kind == DU_MAP_PUT) {
-        m->slots[hit].value = *value;  // 改值不动序（22 §4）
-        msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：内联改值（不经 msObjMapPut）
+        msWriteBarrier(vm, &m->head, &m->slots[hit].value, *value);  // 改值不动序（22 §4）；T026 写屏障：内联改值（不经 msObjMapPut）
         return MS_MAP_OK;
       }
       if (kind == DU_MAP_GET) {
@@ -325,8 +324,10 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
       }
       // DU_MAP_REMOVE：墓碑 + seq 链摘除（同 msObjMapRemove 语义）
       MsMapSlot* s = &m->slots[hit];
+      MsValue oldKey = s->key;
+      MsValue oldValue = s->value;
       if (outOld != NULL) {
-        *outOld = s->value;
+        *outOld = oldValue;
       }
       s->state = MS_MSS_TOMBSTONE;
       if (s->seqPrev >= 0) {
@@ -340,6 +341,8 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
         m->seqTail = s->seqPrev;
       }
       m->liveCount--;
+      gcWriteBarrierRemove(vm, &oldKey);
+      gcWriteBarrierRemove(vm, &oldValue);
       return MS_MAP_OK;
     }
     if (kind == DU_MAP_PUT) {
@@ -347,17 +350,15 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
         continue;  // 记录墓穴被 __eq__ 窗口内复用：重启探测
       }
       if (insert < 0) {
-        if (!msMapRehash(m, m->cap * 2)) {  // 满表防御（负载门控下不可达；纯面同款）
+        if (!msMapRehash(vm, m, m->cap * 2)) {  // 满表防御（负载门控下不可达；纯面同款）
           return MS_MAP_OOM;
         }
         continue;  // 扩容后重探（必有 EMPTY 落点）
       }
       bool reuseTomb = m->slots[insert].state == MS_MSS_TOMBSTONE;
       MsMapSlot* s = &m->slots[insert];
-      s->key = *key;
-      s->value = *value;
-      msWriteBarrier(vm, &m->head, *key);  // T026 写屏障：新槽键写（对象键/set 元素即键，值恒 bool）
-      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：新槽内联写入（同上）
+      msWriteBarrier(vm, &m->head, &s->key, *key);  // T026 写屏障：新槽键写（对象键/set 元素即键，值恒 bool）
+      msWriteBarrier(vm, &m->head, &s->value, *value);  // T026 写屏障：新槽内联写入（同上）
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;
       s->seqPrev = m->seqTail;

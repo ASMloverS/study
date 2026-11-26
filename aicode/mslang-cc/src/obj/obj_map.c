@@ -155,13 +155,14 @@ static MsMapOp mapFind(const MsObjMap* m, const MsValue* key, ms_i64* outHit) {
 
 // 再哈希：沿旧 seq 链序重探入新表并重建链（插入序保持；墓碑丢弃）
 // T021 导出（msMapRehash）：dunder.c vm-ful 面复用（再哈希不涉 __eq__，导出防复制漂移）
-bool msMapRehash(MsObjMap* m, int32_t newCap) {
+bool msMapRehash(MsVM* vm, MsObjMap* m, int32_t newCap) {
   ms_i64 oldHead = m->seqHead;
   MsMapSlot* old = m->slots;
   MsMapSlot* slots = calloc((size_t)newCap, sizeof(MsMapSlot));
   if (slots == NULL) {
     return false;
   }
+  bool lk = gcWriteBarrierLock(vm);  // T027：槽数组搬迁与 seq 链走查互斥
   m->slots = slots;
   m->cap = newCap;
   m->liveCount = m->usedCount = 0;
@@ -185,13 +186,14 @@ bool msMapRehash(MsObjMap* m, int32_t newCap) {
   }
   free(old);
   m->version++;  // T022：槽全体搬家——缓存槽指针失效（LOAD_GLOBAL_IC 版本判据）
+  gcWriteBarrierUnlock(vm, lk);
   return true;
 }
 
 // 扩容门控：负载 > 75%（usedCount+1 计）再哈希——密集（live 过半）倍容，否则原容净化墓碑
 // T021 导出（msMapEnsureRoom）：同上（扩容不涉 __eq__）
 bool msMapEnsureRoom(MsVM* vm, MsObjMap* m) {
-  (void)vm;  // 再哈希为 malloc 路径（非 GC 触发点；文件头 GC 纪律）
+  // 再哈希为 malloc 路径（非 GC 触发点；文件头 GC 纪律）
   if (m->cap == 0) {
     MsMapSlot* slots = calloc(MS_MAP_INIT_CAP, sizeof(MsMapSlot));
     if (slots == NULL) {
@@ -203,7 +205,7 @@ bool msMapEnsureRoom(MsVM* vm, MsObjMap* m) {
   }
   if ((ms_i64)(m->usedCount + 1) * 4 > (ms_i64)m->cap * 3) {  // int64 防大容量乘法溢出
     int32_t newCap = (ms_i64)m->liveCount * 2 >= m->cap ? m->cap * 2 : m->cap;
-    return msMapRehash(m, newCap);
+    return msMapRehash(vm, m, newCap);
   }
   return true;
 }
@@ -221,17 +223,15 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
     bool found = false;
     ms_i64 hit = mapProbe(m, hash, key, &insert, &found);
     if (found) {
-      m->slots[hit].value = *value;  // 改值不动序、不虚增 usedCount（22 §4）
-      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：old/perm map 存 young 值 → 标宿主卡
+      msWriteBarrier(vm, &m->head, &m->slots[hit].value, *value);  // 改值不动序、不虚增 usedCount（22 §4）
       return MS_MAP_OK;
     }
     if (insert >= 0) {
       bool reuseTomb = m->slots[insert].state == MS_MSS_TOMBSTONE;
       MsMapSlot* s = &m->slots[insert];
-      s->key = *key;
-      s->value = *value;
-      msWriteBarrier(vm, &m->head, *key);  // T026 写屏障：新槽键写（对象键/set 元素即键，值恒 bool）
-      msWriteBarrier(vm, &m->head, *value);  // T026 写屏障：新槽值写（同上）
+      // 载荷先写后入链：扫描仅走 seq 链，不会读到未入链槽的陈旧载荷
+      msWriteBarrier(vm, &m->head, &s->key, *key);
+      msWriteBarrier(vm, &m->head, &s->value, *value);
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;
       s->seqPrev = m->seqTail;
@@ -248,7 +248,7 @@ MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* va
       }
       return MS_MAP_OK;
     }
-    if (!msMapRehash(m, m->cap * 2)) {  // 满表防御路径（负载门控下不可达）
+    if (!msMapRehash(vm, m, m->cap * 2)) {  // 满表防御路径（负载门控下不可达）
       return MS_MAP_OOM;
     }
   }
@@ -277,15 +277,17 @@ MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSl
   return MS_MAP_OK;
 }
 
-MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld) {
+MsMapOp msObjMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOld) {
   ms_i64 hit = 0;
   MsMapOp op = mapFind(m, key, &hit);
   if (op != MS_MAP_OK) {
     return op;
   }
   MsMapSlot* s = &m->slots[hit];
+  MsValue oldKey = s->key;  // T027：墓碑载荷留存但脱离扫描面——先拷贝供删除屏障置色
+  MsValue oldValue = s->value;
   if (outOld != NULL) {
-    *outOld = s->value;
+    *outOld = oldValue;
   }
   s->state = MS_MSS_TOMBSTONE;  // 键值载荷留存（探测跳过；mark 仅走 seq 链不误标）
   if (s->seqPrev >= 0) {
@@ -299,10 +301,17 @@ MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld) {
     m->seqTail = s->seqPrev;
   }
   m->liveCount--;  // usedCount 不减：墓碑仍占位（扩容依据）
+  gcWriteBarrierRemove(vm, &oldKey);
+  gcWriteBarrierRemove(vm, &oldValue);
   return MS_MAP_OK;
 }
 
-void msObjMapClear(MsObjMap* m) {
+void msObjMapClear(MsVM* vm, MsObjMap* m) {
+  for (ms_i64 cur = m->seqHead; cur >= 0; cur = m->slots[cur].seqNext) {  // T027 删除屏障：活条目脱离扫描面
+    gcWriteBarrierRemove(vm, &m->slots[cur].key);
+    gcWriteBarrierRemove(vm, &m->slots[cur].value);
+  }
+  bool lk = gcWriteBarrierLock(vm);  // 与 GC 扫描互斥：清零中途被走查会沿零值 seq 链原地自旋
   if (m->slots != NULL) {
     memset(m->slots, 0, sizeof(MsMapSlot) * (size_t)m->cap);
   }
@@ -311,6 +320,7 @@ void msObjMapClear(MsObjMap* m) {
   m->seqHead = -1;
   m->seqTail = -1;
   m->version++;  // T022：清空即失效（防御；globals v1 无清空路径）
+  gcWriteBarrierUnlock(vm, lk);
 }
 
 ms_i64 msObjMapFirst(const MsObjMap* m) {

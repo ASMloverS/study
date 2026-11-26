@@ -37,18 +37,26 @@ MsObjList* msObjListNewPerm(MsVM* vm) {
   return list;
 }
 
-bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
-  if (list->count == list->cap) {
-    int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
-    MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
-    if (items == NULL) {
-      return false;  // 原块不动：列表保持不变
-    }
+// 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前
+static bool listGrow(MsVM* vm, MsObjList* list) {
+  int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
+  bool lk = gcWriteBarrierLock(vm);
+  MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
+  bool grown = items != NULL;
+  if (grown) {
     list->items = items;
     list->cap = cap;
   }
-  list->items[list->count++] = v;
-  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：old/perm list 存 young 值 → 标宿主卡
+  gcWriteBarrierUnlock(vm, lk);
+  return grown;
+}
+
+bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
+  if (list->count == list->cap && !listGrow(vm, list)) {
+    return false;  // 原块不动：列表保持不变
+  }
+  msWriteBarrier(vm, &list->head, &list->items[list->count], v);  // T027 混合写屏障（执行写入）
+  list->count++;
   list->version++;  // 结构性修改（22 §4）
   return true;
 }
@@ -86,8 +94,8 @@ bool msObjListSet(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (i < 0 || i >= list->count) {
     return false;
   }
-  list->items[i] = v;  // 原位替换非结构性：不 bump（22 §4 仅结构修改失效迭代器）
-  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：原位值写
+  // 原位替换非结构性：不 bump（22 §4 仅结构修改失效迭代器）
+  msWriteBarrier(vm, &list->head, &list->items[i], v);
   return true;
 }
 
@@ -101,24 +109,19 @@ bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (i > list->count) {
     i = list->count;
   }
-  if (list->count == list->cap) {
-    int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
-    MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
-    if (items == NULL) {
-      return false;  // 原块不动：列表保持不变
-    }
-    list->items = items;
-    list->cap = cap;
+  if (list->count == list->cap && !listGrow(vm, list)) {
+    return false;
   }
+  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[i + 1], &list->items[i], sizeof(MsValue) * (size_t)(list->count - (int32_t)i));
-  list->items[i] = v;
-  msWriteBarrier(vm, &list->head, v);  // T026 写屏障：插入值写
+  gcWriteBarrierUnlock(vm, lk);
+  msWriteBarrier(vm, &list->head, &list->items[i], v);
   list->count++;
   list->version++;
   return true;
 }
 
-bool msObjListRemoveAt(MsObjList* list, ms_i64 i, MsValue* out) {
+bool msObjListRemoveAt(MsVM* vm, MsObjList* list, ms_i64 i, MsValue* out) {
   if (i < 0) {
     i += list->count;
   }
@@ -127,20 +130,27 @@ bool msObjListRemoveAt(MsObjList* list, ms_i64 i, MsValue* out) {
   }
   int32_t at = (int32_t)i;
   *out = list->items[at];
+  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[at], &list->items[at + 1], sizeof(MsValue) * (size_t)(list->count - at - 1));
   list->count--;
+  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierRemove(vm, out);  // 被移除值脱离扫描面（锁外置色：置色自身持锁）
   list->version++;
   return true;
 }
 
-void msObjListClear(MsObjList* list) {
+void msObjListClear(MsVM* vm, MsObjList* list) {
+  for (int32_t i = 0; i < list->count; i++) {
+    gcWriteBarrierRemove(vm, &list->items[i]);  // T027 删除屏障：全部元素脱离扫描面
+  }
   list->count = 0;  // 容量保留（复用免再分配）
   list->version++;
 }
 
-void msObjListReverse(MsObjList* list) {
+void msObjListReverse(MsVM* vm, MsObjList* list) {
   int32_t i = 0;
   int32_t j = list->count - 1;
+  bool lk = gcWriteBarrierLock(vm);  // T027：成对交换与 GC 扫描互斥（纯置换：无需置色）
   while (i < j) {
     MsValue t = list->items[i];
     list->items[i] = list->items[j];
@@ -148,6 +158,7 @@ void msObjListReverse(MsObjList* list) {
     i++;
     j--;
   }
+  gcWriteBarrierUnlock(vm, lk);
   list->version++;
 }
 
@@ -275,7 +286,7 @@ static MsListSortResult mergeHalves(MsValue* dst, const MsValue* src, ms_i64 lo,
   return MS_LIST_SORT_OK;
 }
 
-MsListSortResult msObjListSort(MsObjList* list) {
+MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   int32_t n = list->count;
   if (n < 2) {
     return MS_LIST_SORT_OK;  // 无结构变化：不 bump
@@ -284,32 +295,36 @@ MsListSortResult msObjListSort(MsObjList* list) {
   if (tmp == NULL) {
     return MS_LIST_SORT_OOM;
   }
+  bool lk = gcWriteBarrierLock(vm);  // T027：归并写回与 GC 扫描互斥（纯置换：无需置色）
   MsValue* src = list->items;
   MsValue* dst = tmp;
-  for (ms_i64 width = 1; width < n; width *= 2) {
-    for (ms_i64 lo = 0; lo < n; lo += 2 * width) {
+  MsListSortResult result = MS_LIST_SORT_OK;
+  for (ms_i64 width = 1; width < n && result == MS_LIST_SORT_OK; width *= 2) {
+    for (ms_i64 lo = 0; lo < n && result == MS_LIST_SORT_OK; lo += 2 * width) {
       ms_i64 mid = lo + width < n ? lo + width : n;
       ms_i64 hi = lo + 2 * width < n ? lo + 2 * width : n;
       if (mid == hi) {
         memcpy(&dst[lo], &src[lo], sizeof(MsValue) * (size_t)(hi - lo));  // 尾段直通
         continue;
       }
-      MsListSortResult r = mergeHalves(dst, src, lo, mid, hi);
-      if (r != MS_LIST_SORT_OK) {
-        free(tmp);
-        return r;  // 奇数趟（dst=tmp）items 原序未动；偶数趟（dst=items）前段可能已部分归并——
-      }             // 元素多重集不变（内置比较子族内同质恒通过）；快照恢复归 T021 cmp 协议
+      result = mergeHalves(dst, src, lo, mid, hi);
+    }
+    if (result != MS_LIST_SORT_OK) {
+      break;  // 元素多重集不变（偶数趟 items 原序未动）；快照恢复归 T021 cmp 协议
     }
     MsValue* swap = src;
     src = dst;
     dst = swap;
   }
-  if (src != list->items) {
+  if (result == MS_LIST_SORT_OK && src != list->items) {
     memcpy(list->items, src, sizeof(MsValue) * (size_t)n);
   }
+  gcWriteBarrierUnlock(vm, lk);
   free(tmp);
-  list->version++;
-  return MS_LIST_SORT_OK;
+  if (result == MS_LIST_SORT_OK) {
+    list->version++;
+  }
+  return result;
 }
 
 // ---- list 迭代器（22 §4：游标 + 结构版本快照） ----

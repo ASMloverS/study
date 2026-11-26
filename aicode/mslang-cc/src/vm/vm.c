@@ -937,7 +937,13 @@ void msVmRunFrames(MsVM* vm) {
         if (cl == NULL || idx >= cl->fn->chunk->nUpvalues) {
           RUNTIME_ERROR("RuntimeError: upvalue access outside closure");
         }
-        *cl->upvalues[idx]->location = pop(vm);
+        MsObjUpvalue* u = cl->upvalues[idx];
+        MsValue v = pop(vm);
+        if (u->location == &u->closed) {
+          msWriteBarrier(vm, &u->head, &u->closed, v);  // T027：闭合 upvalue 值写经混合屏障
+        } else {
+          *u->location = v;  // 开放：VM 栈槽（root 面，无需屏障）
+        }
         NEXT();
       }
 

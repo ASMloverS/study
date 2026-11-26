@@ -86,7 +86,7 @@ static MsValue lstPop(MsVM* vm, int32_t argc, const MsValue* args) {
     return msValueNil();
   }
   MsValue out = msValueNil();
-  if (!msObjListRemoveAt(list, i, &out)) {
+  if (!msObjListRemoveAt(vm, list, i, &out)) {
     methodError(vm, "IndexError: pop index out of range");
     return msValueNil();
   }
@@ -137,7 +137,7 @@ static MsValue lstRemove(MsVM* vm, int32_t argc, const MsValue* args) {
   }
   MsValue out = msValueNil();
   // __eq__ 窗口内缩短可致 at 越界：RemoveAt 界检失败即静默 no-op（文档化风险自负语义）
-  (void)msObjListRemoveAt(recvListSlot(vm, base), at, &out);
+  (void)msObjListRemoveAt(vm, recvListSlot(vm, base), at, &out);
   return msValueNil();
 }
 
@@ -146,7 +146,7 @@ static MsValue lstClear(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: clear expects 0 arguments");
     return msValueNil();
   }
-  msObjListClear(recvList(args));
+  msObjListClear(vm, recvList(args));
   return msValueNil();
 }
 
@@ -155,7 +155,7 @@ static MsValue lstReverse(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: reverse expects 0 arguments");
     return msValueNil();
   }
-  msObjListReverse(recvList(args));
+  msObjListReverse(vm, recvList(args));
   return msValueNil();
 }
 
@@ -168,7 +168,7 @@ static MsValue lstSort(MsVM* vm, int32_t argc, const MsValue* args) {
     methodError(vm, "ArgumentError: sort comparator lands in T021");  // cmp 协议归 T021
     return msValueNil();
   }
-  switch (msObjListSort(recvList(args))) {
+  switch (msObjListSort(vm, recvList(args))) {
     case MS_LIST_SORT_OK:
       return msValueNil();
     case MS_LIST_SORT_TYPE:

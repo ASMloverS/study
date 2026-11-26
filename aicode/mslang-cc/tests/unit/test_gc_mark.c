@@ -4,9 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gc/card_table.h"
 #include "gc/gc.h"
+#include "gc/gc_old.h"
 #include "gc/gc_stats.h"
 #include "gc/gc_young.h"
+#include "obj/obj_list.h"
+#include "obj/obj_string.h"
 #include "test_harness.h"
 
 static void setEnv(const char* k, const char* v) {
@@ -95,6 +99,45 @@ TEST(minorRingKeepsRecent) {  // 回归：minor 采样环满后最新样本居�
   msVmFree(&vm);
 }
 
+TEST(barrierWritesSlotAndCards) {  // 新屏障：执行写入；非 young 宿主 + young 值标宿主卡；阶段 OFF 不置色
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsValue slot = msValueNil();
+  msWriteBarrier(&vm, NULL, &slot, msValueInt(7));  // 无宿主：仅写入
+  EXPECT(ctx, slot.kind == MS_VAL_I64 && slot.as.i == 7);
+  MsObjString* s = msObjStringNew(&vm, "v", 1);  // young 串（值）
+  EXPECT(ctx, s != NULL);
+  size_t listSize16 = (sizeof(MsObjList) + 15) & ~(size_t)15;
+  MsObjList* oldList = (MsObjList*)gcOldAlloc(&vm, listSize16);  // 白盒 old 宿主（test_gc_young 同款直构）
+  oldList->head.type = MS_OBJ_LIST;
+  oldList->items = NULL;
+  oldList->count = 0;
+  oldList->cap = 0;
+  oldList->version = 0;
+  vm.stack = malloc(sizeof(MsValue));
+  vm.stackTop = 1;
+  vm.stack[0] = msValueObj(&oldList->head);
+  MsValue sv = msValueObj(&s->head);
+  EXPECT(ctx, msObjListPush(&vm, oldList, sv));  // push 经屏障写槽
+  EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));  // T026 标卡规则保持
+  EXPECT(ctx, oldList->items[0].as.obj == &s->head);
+  MsValue removed = msValueNil();
+  EXPECT(ctx, msObjListRemoveAt(&vm, oldList, 0, &removed));  // 移除路径经删除屏障（桩）
+  EXPECT(ctx, removed.as.obj == &s->head && oldList->count == 0);
+  EXPECT_EQ(ctx, 0, (int)(removed.as.obj->flags & MS_OBJ_MARK));  // 阶段 OFF：不置色
+  msVmFree(&vm);
+}
+
+TEST(lockStubsIdle) {  // 结构性变更锁桩：阶段 OFF 不加锁
+  MsVM vm;
+  msVmInit(&vm);
+  bool lk = gcWriteBarrierLock(&vm);
+  EXPECT(ctx, !lk);
+  gcWriteBarrierUnlock(&vm, lk);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -105,6 +148,8 @@ int main(int argc, char** argv) {
       statRingPercentile,
       idlePhaseBaseline,
       minorRingKeepsRecent,
+      barrierWritesSlotAndCards,
+      lockStubsIdle,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

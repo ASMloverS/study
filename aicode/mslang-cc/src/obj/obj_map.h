@@ -53,11 +53,11 @@ MsMapOp msObjMapGet(const MsObjMap* m, const MsValue* key, MsValue* outValue);  
 // T022：键命中返回 ACTIVE 槽指针（IC globals 缓存；槽可随后续 put/再哈希移动，调用方按 version 失效）
 MsMapOp msObjMapGetSlot(const MsObjMap* m, const MsValue* key, MsMapSlot** outSlot);
 MsMapOp msObjMapPut(MsVM* vm, MsObjMap* m, const MsValue* key, const MsValue* value);
-MsMapOp msObjMapRemove(MsObjMap* m, const MsValue* key, MsValue* outOld);  // outOld 可 NULL
+MsMapOp msObjMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOld);  // outOld 可 NULL
 // T021：dunder.c vm-ful 面复用（探测自带；再哈希/扩容不涉 __eq__，导出防复制漂移）
-bool msMapRehash(MsObjMap* m, int32_t newCap);
+bool msMapRehash(MsVM* vm, MsObjMap* m, int32_t newCap);
 bool msMapEnsureRoom(MsVM* vm, MsObjMap* m);
-void msObjMapClear(MsObjMap* m);
+void msObjMapClear(MsVM* vm, MsObjMap* m);
 // 插入序遍历：First 返回首 slot 或 -1；Next 返回后继或 -1（slot 失效勿跨变更使用）
 ms_i64 msObjMapFirst(const MsObjMap* m);
 ms_i64 msObjMapNext(const MsObjMap* m, ms_i64 slot);

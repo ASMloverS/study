@@ -131,9 +131,9 @@ MsObjUpvalue* msVmCaptureUpvalue(MsVM* vm, MsValue* slot) {  // 开放链按地�
 void msVmCloseUpvalues(MsVM* vm, MsValue* fromSlot) {  // 闭合 location >= fromSlot 的开放 upvalue（值拷贝入对象）
   while (vm->openUpvalues != NULL && vm->openUpvalues->location >= fromSlot) {
     MsObjUpvalue* u = vm->openUpvalues;
-    u->closed = *u->location;
+    MsValue v = *u->location;
     u->location = &u->closed;
-    msWriteBarrier(vm, &u->head, u->closed);  // T026 写屏障：闭合 = old(slab) 壳存 young 值 → 标宿主卡
+    msWriteBarrier(vm, &u->head, &u->closed, v);  // T027 混合写屏障：闭合 = slab 对象槽写入
     vm->openUpvalues = u->next;
     u->next = NULL;
   }
