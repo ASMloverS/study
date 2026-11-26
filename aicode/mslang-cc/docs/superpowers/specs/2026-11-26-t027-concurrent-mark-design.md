@@ -156,8 +156,8 @@ void gcWriteBarrierUnlock(MsVM* vm, bool locked);
 - 安全点顺序: `MS_GC_STRESS` 诊断门（不变）→ `MS_FORCE_GC` 强制 full → SWEEP_DONE finalize →
   MARKING assist/终止握手 → pending 处置（超 HEAP_MAX: 同步 full + OOM 判定，不变；否则 STW#1）→
   待收/7-8 线 minor（不变）。
-- 周期 finalize: `heapGoal = 存活字节 × MS_GC_GOAL`；首轮前下限 `MS_GC_FULL_FLOOR`
-  （缺省 16MB；env `MS_GC_FULL_FLOOR` 十进制字节可覆盖，供 fixture/fuzz 在 Debug 时限内触发 major）。
+- 周期 finalize: `heapGoal = max(存活字节 × MS_GC_GOAL, MS_GC_FULL_FLOOR)`——每轮均取下限（防"存活≈0 → 目标≈0 →
+  每安全点一周期"抖动）。下限缺省 16MB；env `MS_GC_FULL_FLOOR` 十进制字节可覆盖，供 fixture/fuzz 在 Debug 时限内触发 major。
 - assist（23 §8，按分配量分摊）: 每次 old 侧分配（晋升/溢出/large/slab）累计欠账字节；
   安全点处欠账 > 0 时先重扫栈（O(栈)），再扫描对象直到 `扫描字节 ≥ 欠账 × 剩余标记量 / (heapGoal − oldActive)`
   （比例随标记进度动态变化；分母 `heapGoal − oldActive` 下限取 1）或达到单次上限（256 对象）。剩余标记量 =
