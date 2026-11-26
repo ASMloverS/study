@@ -3,8 +3,10 @@
 - 阶段: P7 GC（roadmap 期 7）
 - 依赖: T023
 - 规模: L
-- 状态: 未开始
-- 设计文档: `docs/language/23-gc.md` §1 §3 §5 §9、`22-object-model.md` §2
+- 状态: 已完成（2026-11-26）
+- 设计文档: `docs/language/23-gc.md` §1 §3 §5 §9、`22-object-model.md` §2；实现 spec（含实现期裁决）：`docs/superpowers/specs/2026-11-19-t026-generational-young-design.md`
+
+实现期关键裁决（详见 spec §6 与计划 Task 6 裁决块）：回收仅发生在 VM 回边安全点（反向 JMP/FOR_ITER 入口，分配点永不回收）；动态 intern 落 perm 副本；PERMANENT 保身限 from-space。
 
 ## 1. 目标与范围
 
@@ -30,13 +32,15 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] 短命对象 minor 后 young 占用回落、old 不增长
-- [ ] 存活 2 次 minor 的对象晋升 old（年龄位断言）
-- [ ] large 对象直接 old 不复制
-- [ ] 对象移动后全部引用有效（含 upvalue 开放槽、迭代器、绑定方法）——ASan 全绿
-- [ ] old→young 引用经脏 card 被扫描（构造 old 持 new 场景）
-- [ ] 环形引用 young 正常回收
-- [ ] minor P99 < 1ms（256KB 上限，基准统计输出，29 §4 指标口径）
+- [x] 短命对象 minor 后 young 占用回落、old 不增长——`bumpMinorTrigger`（自动触发 + oldBytes==0）+ fixture `gc/young_churn`
+- [x] 存活 2 次 minor 的对象晋升 old（年龄位断言）——`promoteAfterTwo`（年龄 2 + old 块区间命中）
+- [x] large 对象直接 old 不复制——`largeDirectOld`/`largeBlockSurvivalAndFree`/`largeSurvivesOneFullNotTwo`（跨 full 地址不变）
+- [x] 对象移动后全部引用有效（含 upvalue 开放槽、迭代器、绑定方法）——ASan 全绿——本地 clang ASan+UBSan 196/196（含 ×MS_GC_STRESS 投毒组合）；`promotion.ms` 100 个互异闭合 upvalue（14850）
+- [x] old→young 引用经脏 card 被扫描（构造 old 持 new 场景）——`crossGenCardAuto`（屏障标卡即断言 + minor 后引用有效 + 粘性卡）
+- [x] 环形引用 young 正常回收——`youngCycleCollected`
+- [x] minor P99 < 1ms（256KB 上限，基准统计输出，29 §4 指标口径）——`churnP99Under1ms`（断言 + 实测打印）+ `gc: minor p50/p99` 统计行 + young_churn `.err` 针串
+
+验证口径：ctest 三配置（常规 / MS_GC_YOUNG_KB=4 / MS_GC_STRESS=1）各 196/196 全绿；ASan+UBSan（clang，本地）196/196，与压测组合亦全绿。
 
 ## 5. 测试计划
 

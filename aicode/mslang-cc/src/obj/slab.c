@@ -184,6 +184,8 @@ void msSlabSweep(GcHeap* heap) {
           continue;  // free-list 回收洞 / 未发 chunk：无有效对象头可判
         }
         MsObj* obj = (MsObj*)(data + (size_t)i * chunkSize);
+        // T027 备忘：本位保活按 flag 判定（生产 slab 池类永不经 perm 路由，位恒零——合成对象测试面）；
+        // 与 from-space 专用保身裁决的位永生残余不一致点，届时统一为居所门控
         if (obj->flags & (MS_OBJ_MARK | MS_OBJ_PERMANENT)) {
           obj->flags &= (ms_u8)~MS_OBJ_MARK;
         } else {

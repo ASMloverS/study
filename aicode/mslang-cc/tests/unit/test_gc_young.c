@@ -698,7 +698,7 @@ TEST(statsLinesShape) {  // Task 7：GC 统计形态——minor 计数/晋升字
     gcMinor(&vm);
   }
   EXPECT(ctx, h->minorCount > 0);
-  EXPECT(ctx, (long long)h->promotedBytes >= 0);  // 晋升字节口径非负（保活晋升语义由 promoteAfterTwo 断言）
+  EXPECT(ctx, h->minorCount >= 4);  // 4 轮显式 gcMinor（每轮 <4KB 不触发自动 minor）：计数即语义
   if (h->minorNsCount > 0) {
     EXPECT(ctx, gcMinorPercentile(h, 0.5) <= gcMinorPercentile(h, 0.99));  // 分位单调（排序保证）
   }
