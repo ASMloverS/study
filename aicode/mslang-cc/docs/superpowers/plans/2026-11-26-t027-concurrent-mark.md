@@ -378,7 +378,7 @@ Commit: `✨ feat(gc): major cycle phase, stats ring extraction and pacer floor 
 范围仅三项：(1) `gcRingPercentile` 入口加 `MS_ASSERT(count <= 64)`；(2) `fullFloorEnv` 补负数/尾随垃圾/溢出三个拒绝分支；
 (3) `gcMinor` 采样改走 `gcStatSample`（修 T026 环满后恒写 slot 0 的缺陷），`minorNsCount` 改 `int32_t`。
 (3) 先写失败测试（`test_gc_mark.c` 头文件追加 `#include "gc/gc_young.h"`；用例表追加 `minorRingKeepsRecent`；
-旧实现下 `minorNs[0]` 是最新样本、`minorNs[62]` 仍是哨兵 100062，两条断言必红）：
+旧实现下 `minorNs[0]` 是最新样本、`minorNs[62]`/`minorNs[63]` 仍是哨兵，三条断言必红）：
 
 ```c
 TEST(minorRingKeepsRecent) {  // 回归：minor 采样环满后最新样本居尾（T026 缺陷：count 封顶后恒写 slot 0）
