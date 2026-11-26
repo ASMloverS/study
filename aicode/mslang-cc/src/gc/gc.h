@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "plat/plat_atomic.h"
+
 #include "obj/obj.h"
 #include "vm/vm.h"
 
@@ -91,7 +93,42 @@ typedef struct GcHeap {
   bool stress;                 // 诊断开关：env MS_GC_STRESS——安全点强制 minor + 失效 from-space 载荷投毒
   bool gcPending;              // young 溢出待收（分配点不回收：置位后由最近安全点 gcSafepoint 执行 minor）
   bool gcPendingFull;          // HEAP_MAX/heapGoal 待处理（安全点处 full；仍超即 OOM）
+  // ---- T027 并发标记-清扫（old 区 major；spec §2 §6 §7 §10）----
+  PlatAtomic phase;           // GcPhase；锁外读仅作屏障快路径/触发判定，写者持 GC 锁
+  struct GcConcurrent* conc;  // GC 锁/条件变量/线程/灰队列（gc/gc_mark.h；首次 major 惰性分配，NULL = 从未启动）
+  size_t oldFree;             // old 块 free-list 空闲字节：oldActive = oldBytes − oldFree + slabBytes
+  size_t fullFloor;           // 首轮 pacer 下限（MS_GC_FULL_FLOOR；缺省 MS_GC_FULL_FLOOR）
+  bool forceGc;               // 诊断开关：env MS_FORCE_GC——每安全点强制 full
+  bool gcThreadOff;           // GC 线程停用：mutator 自行标记（单测确定性 / 线程创建失败降级）
+  struct GcBlock *partialBlocks;                              // 有空闲段的已清扫块链（nextPartial）
+  struct GcBlock *sweepTail, *sweepCursor, *sweepPrev, *sweepPermCursor;  // 清扫快照与游标
+  struct GcSlabArena* sweepArena;                             // slab 清扫游标（配合 sweepPool）
+  ms_u8* sweepEnd;            // 尾块清扫上界（STW#2 时的 bump：之后分配的对象不被扫到）
+  struct GcBlock** deadLarge; // 待释放死 large 块表（finalize 释放——清扫器不改写区间注册表）
+  int32_t deadLargeCount, deadLargeCap;
+  int32_t sweepPool;          // slab 清扫游标（池下标）
+  ms_u64 cycleNo;             // 周期号（slab arena sweptCycle 判据）
+  ms_u64 stw1Ns[64];          // STW#1 耗时样本环（µs）
+  int32_t stw1Count;
+  ms_u64 stw2Ns[64];          // STW#2 耗时样本环（µs）
+  int32_t stw2Count;
+  ms_u64 assistCount, assistNs, assistBytes;  // mutator assist 次数 / 累计耗时 ns / 累计扫描字节
+  ms_u64 sweepNs;             // 清扫累计耗时 ns
+  ms_u64 majorLiveBytes;      // 最近周期finalize 时 old 存活（oldBytes − oldFree + slabBytes）
 } GcHeap;
+
+// T027 major 周期阶段（spec §2）：OFF → STW#1 → MARKING → STW#2 → SWEEPING → SWEEP_DONE → OFF
+typedef enum { GC_PHASE_OFF = 0, GC_PHASE_MARKING, GC_PHASE_SWEEPING, GC_PHASE_SWEEP_DONE } GcPhase;
+
+static inline GcPhase gcPhaseLoad(const GcHeap* heap) {
+  return (GcPhase)platAtomicLoad(&heap->phase, memory_order_acquire);
+}
+static inline bool gcIsMarking(const GcHeap* heap) { return gcPhaseLoad(heap) == GC_PHASE_MARKING; }
+
+// old 侧诞生色（spec §5）：MARKING 期诞生即黑且本周期不扫描（构造直填豁免）；其余白
+static inline ms_u8 gcBornFlags(const GcHeap* heap) {
+  return heap->conc != NULL && gcIsMarking(heap) ? MS_OBJ_MARK : 0;
+}
 
 // young 活跃半空间判定（T026，22 §2）：slab/old/large/perm 对象恒 false——天然免复制
 static inline bool gcIsYoung(const GcHeap* heap, const MsObj* obj) {

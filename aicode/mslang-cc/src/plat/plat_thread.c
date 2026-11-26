@@ -4,6 +4,8 @@
 
 #if defined(_WIN32)
 #include <process.h>
+#else
+#include <sched.h>
 #endif
 
 typedef struct ThreadStart {
@@ -56,6 +58,8 @@ void platThreadDestroy(PlatThread* t) {
   CloseHandle(t->handle);
   free(t);
 }
+
+void platThreadYield(void) { SwitchToThread(); }
 
 bool platMutexInit(PlatMutex* m) {
   InitializeSRWLock(&m->lock);
@@ -126,6 +130,8 @@ void platThreadDestroy(PlatThread* t) {
   }
   free(t);
 }
+
+void platThreadYield(void) { sched_yield(); }
 
 bool platMutexInit(PlatMutex* m) { return pthread_mutex_init(&m->mutex, NULL) == 0; }
 

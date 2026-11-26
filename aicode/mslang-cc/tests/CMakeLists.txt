@@ -26,3 +26,4 @@ ms_add_test(shape_ic ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T022：Shape �
 ms_add_test(exceptions ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T023：异常与 defer
 ms_add_test(module ms_module ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T024：模块系统
 ms_add_test(msc_serialize ms_module ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T025：.msc 缓存
+ms_add_test(gc_mark ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T027：并发标记 major GC

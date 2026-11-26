@@ -22,6 +22,7 @@ typedef void (*PlatThreadFn)(void* arg);
 bool platThreadCreate(PlatThread** t, PlatThreadFn fn, void* arg);
 void platThreadJoin(PlatThread* t);
 void platThreadDestroy(PlatThread* t);
+void platThreadYield(void);  // 让出处理器一次（GC 线程步间退让；无就绪线程时立即返回）
 
 typedef struct PlatMutex {
 #if defined(_WIN32)

@@ -14,6 +14,7 @@
 #include "common/common.h"
 #include "gc/card_table.h"
 #include "gc/gc_old.h"
+#include "gc/gc_stats.h"
 #include "obj/obj_func.h"
 #include "obj/obj_string.h"
 #include "obj/slab.h"
@@ -277,7 +278,7 @@ void gcMinor(MsVM* vm) {
   if (heap->heapGoal == SIZE_MAX) {
     double goal = (double)(heap->oldBytes + heap->slabBytes + heap->youngBytes) * heap->goalRatio;
     size_t live = goal >= (double)SIZE_MAX ? SIZE_MAX : (size_t)goal;  // 溢出封顶
-    heap->heapGoal = live < MS_GC_FULL_FLOOR ? MS_GC_FULL_FLOOR : live;
+    heap->heapGoal = live < heap->fullFloor ? heap->fullFloor : live;
   }
   struct timespec tsEnd;
   timespec_get(&tsEnd, TIME_UTC);
@@ -297,29 +298,8 @@ void gcMinor(MsVM* vm) {
 }
 
 // minor 耗时样本分位（µs）：拷贝 ≤64 样本插入排序后线性插值（样本小，排序代价可忽略）
-unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {
-  int n = heap->minorNsCount;
-  if (n <= 0) {
-    return 0;
-  }
-  ms_u64 buf[64];
-  memcpy(buf, heap->minorNs, sizeof(ms_u64) * (size_t)n);
-  for (int i = 1; i < n; i++) {  // 插入排序
-    ms_u64 key = buf[i];
-    int j = i - 1;
-    while (j >= 0 && buf[j] > key) {
-      buf[j + 1] = buf[j];
-      j--;
-    }
-    buf[j + 1] = key;
-  }
-  double pos = pct * (double)(n - 1);
-  int i0 = (int)pos;
-  if (i0 >= n - 1) {
-    return buf[n - 1];
-  }
-  double frac = pos - (double)i0;
-  return (unsigned long long)((double)buf[i0] + ((double)buf[i0 + 1] - (double)buf[i0]) * frac);
+unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {  // 分位实现见 gc_stats.c（T027 抽出）
+  return gcRingPercentile(heap->minorNs, heap->minorNsCount, pct);
 }
 
 // ---- full 疏散式整堆回收（T026 里程碑 C，23-gc §5）----

@@ -54,6 +54,36 @@ void gcHeapInit(GcHeap* heap) {
   const char* stressEnv = getenv("MS_GC_STRESS");
   heap->stress = stressEnv != NULL && stressEnv[0] != '\0';
   heap->gcPending = heap->gcPendingFull = false;
+  platAtomicInit(&heap->phase, GC_PHASE_OFF);  // T027：major 周期阶段
+  heap->conc = NULL;                           // 首次 major 惰性分配
+  heap->oldFree = 0;
+  heap->fullFloor = MS_GC_FULL_FLOOR;          // 首轮 pacer 下限；env 十进制字节可覆盖
+  const char* floorEnv = getenv("MS_GC_FULL_FLOOR");
+  if (floorEnv != NULL && floorEnv[0] != '-') {  // 负数/溢出/尾随垃圾/0 一律回落缺省
+    char* end = NULL;
+    errno = 0;
+    unsigned long long floorBytes = strtoull(floorEnv, &end, 10);
+    if (errno == 0 && end != floorEnv && *end == '\0' && floorBytes > 0) {
+      heap->fullFloor = (size_t)floorBytes;
+    }
+  }
+  const char* forceEnv = getenv("MS_FORCE_GC");  // 诊断开关：非空置位——每安全点强制 full
+  heap->forceGc = forceEnv != NULL && forceEnv[0] != '\0';
+  heap->gcThreadOff = false;
+  heap->partialBlocks = NULL;
+  heap->sweepTail = heap->sweepCursor = heap->sweepPrev = heap->sweepPermCursor = NULL;
+  heap->sweepArena = NULL;
+  heap->sweepEnd = NULL;
+  heap->deadLarge = NULL;
+  heap->deadLargeCount = heap->deadLargeCap = 0;
+  heap->sweepPool = 0;
+  heap->cycleNo = 0;
+  memset(heap->stw1Ns, 0, sizeof(heap->stw1Ns));
+  memset(heap->stw2Ns, 0, sizeof(heap->stw2Ns));
+  heap->stw1Count = heap->stw2Count = 0;
+  heap->assistCount = heap->assistNs = heap->assistBytes = 0;
+  heap->sweepNs = 0;
+  heap->majorLiveBytes = 0;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
@@ -202,6 +232,13 @@ void gcHeapFree(GcHeap* heap) {
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
   heap->majorNs = 0;
+  // T027：major 周期状态复位（phase/conc/partialBlocks/deadLarge）
+  platAtomicInit(&heap->phase, GC_PHASE_OFF);
+  heap->conc = NULL;
+  heap->partialBlocks = NULL;
+  free(heap->deadLarge);
+  heap->deadLarge = NULL;
+  heap->deadLargeCount = heap->deadLargeCap = 0;
 }
 
 size_t gcHeapBytes(const MsVM* vm) {
