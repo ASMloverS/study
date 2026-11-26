@@ -16,6 +16,10 @@ T026 疏散式 full 退役，`gcCollectAll` = `gcMinor` + 同步完整周期。
 - 全量: `ctest --test-dir build --output-on-failure`（基线 196/196）
 - 单测程序: `ctest --test-dir build -R gc_mark --output-on-failure`；单用例 `build\tests\test_gc_mark.exe <序号>`（无参跑全部）
 - env 配置: `$env:MS_GC_YOUNG_KB='4'; ctest --test-dir build --output-on-failure`（跑后 `$env:MS_GC_YOUNG_KB=''`；`MS_GC_STRESS=1` 同理）
+- **控制台编码纪律（务必遵守）**: 本 worktree 的 `rules.ninja` 以 CP936 控制台下 `cl /showIncludes` 的输出探测依赖前缀
+  （GBK 字节）。构建时**禁止**改动控制台编码（`[Console]::OutputEncoding`、`chcp`、`$OutputEncoding`）——否则 Ninja 静默
+  丢失头文件依赖记录，之后只改头文件的变更不会触发重编，测试结果不可信。工具里中文输出显示为乱码属正常，不要"修复"。
+  每个任务最终验证前执行 `cmake --build build --clean-first` 做全新构建（几分钟）。
 
 **关键既有事实（侦察结论；行号为基线 ebee06715 的行号，工程师勿重新探索）：**
 
@@ -653,7 +657,7 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   MsValue* dst = tmp;
   MsListSortResult result = MS_LIST_SORT_OK;
   for (ms_i64 width = 1; width < n && result == MS_LIST_SORT_OK; width *= 2) {
-    for (ms_i64 lo = 0; lo < n; lo += 2 * width) {
+    for (ms_i64 lo = 0; lo < n && result == MS_LIST_SORT_OK; lo += 2 * width) {  // 失败即停：同趟后续归并会覆写 result
       ms_i64 mid = lo + width < n ? lo + width : n;
       ms_i64 hi = lo + 2 * width < n ? lo + 2 * width : n;
       if (mid == hi) {
@@ -835,7 +839,10 @@ TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位
 - [ ] **Step 2.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|obj_list|obj_map|builtins" --output-on-failure`
-Expected: 全部 PASS（`gc_mark` 6 用例）
+Expected: 全部 PASS（`gc_mark` 7 用例 = Task 1 的 5 个 + 本任务 2 个）
+
+（实现期修正：`msObjListSort` 内层循环须"失败即停"——上方代码已含；回归断言落在 `tests/unit/test_obj_list.c`
+的 `listSortStableAndTyped`：混型 list 排序须返回 `MS_LIST_SORT_TYPE` 且原序保持。）
 
 - [ ] **Step 2.9: 全量回归 + 提交**
 
