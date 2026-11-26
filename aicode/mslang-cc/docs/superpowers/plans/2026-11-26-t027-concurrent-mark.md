@@ -484,12 +484,14 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
   }
 }
 
-// 混合写屏障慢路径与结构性变更锁（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，
-// 消除 MsValue（16 字节 tag+union）撕裂读
+// 混合写屏障慢路径与结构性变更锁：屏障执行写入——写入与 GC 线程扫描互斥，消除 MsValue（16 字节 tag+union）
+// 撕裂读。慢路径与锁暂以桩居 gc.c，Task 4/5 迁入 gc/gc_mark.c 填实
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-bool gcWriteBarrierLock(MsVM* vm);  // MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);  // 交回 Lock 的返回值（解锁不重判阶段）
+// MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）；返回值必须交回 Unlock——
+// 阶段可在"判定 → 取锁"之间被 GC 线程推进，解锁不得重判阶段。丢弃返回值即编译错误（MS_MUST_CHECK）
+MS_MUST_CHECK bool gcWriteBarrierLock(MsVM* vm);
+void gcWriteBarrierUnlock(MsVM* vm, bool locked);
 
 // 混合写屏障（T027，23-gc §4；spec §4）：执行写入 *slot = newVal，调用方不得另行写 *slot。
 // MARKING 期：shade(旧值)（Yuasa 删除）+ shade(新值)（Dijkstra 插入）后写入；其余阶段沿用 T026 标卡
@@ -503,7 +505,9 @@ static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue 
   gcCardMarkIfCross(h, host, newVal);
 }
 
-// 删除屏障（spec §4）：槽脱离扫描面（count--/墓碑/clear）前调用——MARKING 期 shade(旧值) 防失联
+// 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
+// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更（锁区间内不得调用本函数）→ 对旧值置色。
+// 置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
 static inline void gcWriteBarrierRemove(MsVM* vm, MsValue* slot) {
   GcHeap* h = vm->heap;
   if (h->conc != NULL && slot->kind == MS_VAL_OBJ && gcIsMarking(h)) {
@@ -849,6 +853,38 @@ Expected: 全部 PASS（`gc_mark` 7 用例 = Task 1 的 5 个 + 本任务 2 个�
 Run: `ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`（行为等价重构：无新测试程序）
 Commit: `♻️ refactor(gc): barrier performs the write; deletion barrier and structural lock seams`
+
+- [ ] **Step 2.10: 审查后返工**（Task 2 两段审查通过的后续提交；`gc.h` 注释的最终措辞已并入 Step 2.3）
+
+`src/common/common.h`（`MS_ARRAY_PUSH` 宏之后）追加：
+
+```c
+// 返回值必须被消费（丢弃即编译错误）：锁等"配对依赖返回值"的接口
+#if defined(_MSC_VER)
+#define MS_MUST_CHECK _Check_return_
+#elif defined(__GNUC__) || defined(__clang__)
+#define MS_MUST_CHECK __attribute__((warn_unused_result))
+#else
+#define MS_MUST_CHECK
+#endif
+```
+
+范围仅四项：
+1. `MS_MUST_CHECK` 标注 `gcWriteBarrierLock`（声明见 Step 2.3）。**验证**：临时写一处丢弃返回值的裸调用
+   `gcWriteBarrierLock(&vm);`，确认 MSVC `/W4 /WX` 与 clang `-fsyntax-only -Wall -Wextra -Werror` 均报错，随后删除该临时代码
+   （两套工具链各验一次，证据贴进报告）。若某工具链不报错，改用其可生效的等价标注（如 MSVC `__declspec(_Check_return_)`
+   配 `/w46031`），不要静默放弃
+2. 注释修正：`shape.c`、`dunder.c`（PUT 改值、新槽两写点）、`obj_list.h` 中残留的"T026 写屏障"标签改为"T027 混合写屏障（执行写入）"；
+   `dunder.c` 新槽路径补"载荷先写后入链"理由注释（与 `obj_map.c` 同款）；`gc.h` 两处契约注释按 Step 2.3 最终措辞
+3. `tests/unit/test_obj_list.c` 排序回归：混型用例在返回值断言后补"原序保持"（`msObjListGet(mixed, 0, &v)` 首元素仍为 1）
+4. `tests/unit/test_gc_mark.c` `barrierWritesSlotAndCards`：`vm.stack = malloc(...)` 之后加 `MS_ASSERT(vm.stack != NULL);`
+
+审查中未采纳的建议（记录以免重复提出）：`obj_list.h` 逐函数注释精确化、`msObjListReserve` 构造期纪律注释（均非本任务函数的
+可读性打磨）；"锁区间内不得调屏障"的可执行检查 → 并入 Task 5（Step 5.6）。
+
+Run: `cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 197`
+Commit: `🔧 fix(gc): must-check lock acquisition; barrier contract comments and sort regression assertion`
 
 ---
 
@@ -2579,6 +2615,27 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 ```
 
 （RESUME 仅读取 `co->stack`，无需锁。）
+
+- [ ] **Step 5.6b: 锁区间纪律可执行化**（Task 2 审查建议的采纳）——"mutator 持 GC 锁期间不得调用屏障"仅靠纪律维持，
+  违反即自死锁（SRWLOCK / pthread mutex 不可重入）；Debug 断言把它变成可执行检查
+
+`src/plat/plat_thread.h` 声明、`.c` 两段实现：
+
+```c
+ms_u64 platThreadId(void);  // 调用线程标识，恒非 0（仅作相等比较：Debug 断言判定锁持有者）
+```
+```c
+ms_u64 platThreadId(void) { return (ms_u64)GetCurrentThreadId(); }     // Win32 段
+ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // POSIX 段（左移保非 0 且单射）
+```
+
+`gc_mark.h` `GcConcurrent` 追加 `ms_u64 lockOwner;  // 持锁线程标识（0 = 无人；Debug 断言用）`；`gcLock` 末尾
+`c->lockOwner = platThreadId();`，`gcUnlock` 首行 `c->lockOwner = 0;`；`gcWriteBarrierSlow` 与 `gcWriteBarrierRemoveSlow`
+入口各加：
+
+```c
+  MS_ASSERT(c->lockOwner != platThreadId());  // 持锁期间调用屏障 = 锁区间内调屏障 = 自死锁（纪律可执行化）
+```
 
 - [ ] **Step 5.7: 跑测通过**
 
