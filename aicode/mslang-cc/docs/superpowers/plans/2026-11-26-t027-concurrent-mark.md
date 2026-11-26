@@ -377,6 +377,27 @@ Commit: `✨ feat(gc): major cycle phase, stats ring extraction and pacer floor 
 
 范围仅三项：(1) `gcRingPercentile` 入口加 `MS_ASSERT(count <= 64)`；(2) `fullFloorEnv` 补负数/尾随垃圾/溢出三个拒绝分支；
 (3) `gcMinor` 采样改走 `gcStatSample`（修 T026 环满后恒写 slot 0 的缺陷），`minorNsCount` 改 `int32_t`。
+(3) 先写失败测试（`test_gc_mark.c` 头文件追加 `#include "gc/gc_young.h"`；用例表追加 `minorRingKeepsRecent`；
+旧实现下 `minorNs[0]` 是最新样本、`minorNs[62]` 仍是哨兵 100062，两条断言必红）：
+
+```c
+TEST(minorRingKeepsRecent) {  // 回归：minor 采样环满后最新样本居尾（T026 缺陷：count 封顶后恒写 slot 0）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  for (int32_t i = 0; i < 64; i++) {  // 白盒预置：环满 + 哨兵（远大于一次空 minor 的耗时）
+    h->minorNs[i] = (ms_u64)(100000 + i);
+  }
+  h->minorNsCount = 64;
+  gcMinor(&vm);
+  EXPECT_EQ(ctx, 64, (long long)h->minorNsCount);
+  EXPECT_EQ(ctx, 100001, (long long)h->minorNs[0]);  // 最旧哨兵被淘汰，其余前移
+  EXPECT_EQ(ctx, 100063, (long long)h->minorNs[62]);
+  EXPECT(ctx, h->minorNs[63] < 100000);             // 最新样本居尾
+  msVmFree(&vm);
+}
+```
+
 审查中未采纳的建议（记录以免重复提出）：`pct` 越界防御（头文件已声明前置条件）、三份 env 解析样板去重（既有模式的重构，
 超出任务范围）、`gcHeapFree` 统计字段复位（堆生命周期终结，零实害）。
 
