@@ -6,6 +6,7 @@
 
 #include "gc/gc.h"
 #include "gc/gc_stats.h"
+#include "gc/gc_young.h"
 #include "test_harness.h"
 
 static void setEnv(const char* k, const char* v) {
@@ -32,6 +33,13 @@ TEST(fullFloorEnv) {  // MS_GC_FULL_FLOOR：十进制字节覆盖首轮 pacer �
   msVmInit(&vm);
   EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);
   msVmFree(&vm);
+  const char* rejected[] = {"-1", "64abc", "99999999999999999999"};  // 负数 / 尾随垃圾 / 溢出（ERANGE）
+  for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+    setEnv("MS_GC_FULL_FLOOR", rejected[i]);
+    msVmInit(&vm);
+    EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);
+    msVmFree(&vm);
+  }
   setEnv("MS_GC_FULL_FLOOR", "");
 }
 
@@ -71,6 +79,22 @@ TEST(idlePhaseBaseline) {  // 无 major 周期：阶段 OFF、诞生色白、无
   msVmFree(&vm);
 }
 
+TEST(minorRingKeepsRecent) {  // 回归：minor 采样环满后最新样本居尾（T026 缺陷：count 封顶后恒写 slot 0）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  for (int32_t i = 0; i < 64; i++) {  // 白盒预置：环满 + 哨兵（远大于一次空 minor 的耗时）
+    h->minorNs[i] = (ms_u64)(100000 + i);
+  }
+  h->minorNsCount = 64;
+  gcMinor(&vm);
+  EXPECT_EQ(ctx, 64, (long long)h->minorNsCount);
+  EXPECT_EQ(ctx, 100001, (long long)h->minorNs[0]);  // 最旧哨兵被淘汰，其余前移
+  EXPECT_EQ(ctx, 100063, (long long)h->minorNs[62]);
+  EXPECT(ctx, h->minorNs[63] < 100000);             // 最新样本居尾
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -80,6 +104,7 @@ int main(int argc, char** argv) {
       forceGcEnv,
       statRingPercentile,
       idlePhaseBaseline,
+      minorRingKeepsRecent,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

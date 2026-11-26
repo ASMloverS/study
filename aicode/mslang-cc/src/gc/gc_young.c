@@ -285,12 +285,9 @@ void gcMinor(MsVM* vm) {
   heap->mode = GC_MARK;
   heap->collecting = false;
   heap->minorCount++;
-  ms_u64 us = (ms_u64)(tsEnd.tv_sec - tsStart.tv_sec) * 1000000u +
-              (ms_u64)(tsEnd.tv_nsec - tsStart.tv_nsec) / 1000u;
-  heap->minorNs[heap->minorNsCount % 64] = us;  // 环样本：保留最近 64 次
-  if (heap->minorNsCount < 64) {
-    heap->minorNsCount++;
-  }
+  ms_u64 ns = (ms_u64)(tsEnd.tv_sec - tsStart.tv_sec) * 1000000000u +
+              (ms_u64)(tsEnd.tv_nsec - tsStart.tv_nsec);
+  gcStatSample(heap->minorNs, &heap->minorNsCount, ns);  // 与 STW 环共用采样：保留最近 64 次
   MS_ASSERT(heap->grayCount == 0);
   if (heap->stress) {
     poisonFromSpace(deadFrom, deadBump);  // 计时外：投毒非收集成本

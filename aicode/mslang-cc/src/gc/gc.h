@@ -86,7 +86,7 @@ typedef struct GcHeap {
   struct GcBlock* deadBlocks;  // full 疏散期旧 old 链暂存（收尾释放幸存外整链）
   ms_u64 minorCount, majorCount, promotedBytes;
   ms_u64 minorNs[64];          // minor 耗时样本环（µs）
-  int minorNsCount;
+  int32_t minorNsCount;
   ms_u64 majorNs;              // full 单次耗时累计 µs——统计输出归 Task 7 per spec §5
   size_t heapGoal;             // full 触发目标（上轮存活 × goalRatio）
   double goalRatio;            // MS_GC_GOAL（缺省 2.0）

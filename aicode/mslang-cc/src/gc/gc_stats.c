@@ -4,6 +4,7 @@
 #include <string.h>
 
 unsigned long long gcRingPercentile(const ms_u64* ring, int32_t count, double pct) {
+  MS_ASSERT(count <= 64);  // 环容量 64：count 由 gcStatSample 封顶（内部不变量，防栈缓冲溢出）
   if (count <= 0) {
     return 0;
   }
@@ -33,8 +34,8 @@ void gcStatSample(ms_u64* ring, int32_t* count, ms_u64 ns) {
     ring[(*count)++] = us;  // 未满：尾部追加
     return;
   }
-  // 环满：count 封顶兼作有效样本数（无独立回绕游标，count % 64 恒 0），故整体前移淘汰最旧、
-  // 最新居尾（ring 恒按时间序）；每 major 周期仅数笔样本，64 字搬移可忽略
+  // 环满：count 封顶兼作有效样本数（无独立回绕游标，count % 64 恒 0），故整体前移淘汰最旧、最新居尾
+  //（ring 恒按时间序）；每轮收集仅一笔样本，63 字搬移相对收集成本可忽略
   memmove(ring, ring + 1, sizeof(ms_u64) * 63);
   ring[63] = us;
 }
