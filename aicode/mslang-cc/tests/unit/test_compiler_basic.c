@@ -123,6 +123,7 @@ static int32_t decodeInstr(const Chunk* c, int32_t off, ms_u8* opOut, int32_t* o
     case OPL_CONST_U8:
     case OPL_CONST_CONST:
     case OPL_JUMP_JUMP:
+    case OPL_JUMP_U8:
       nBytes = 2;
       break;
     case OPL_CONST_U8_U8:

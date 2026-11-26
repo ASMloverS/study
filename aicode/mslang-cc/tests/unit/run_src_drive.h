@@ -28,7 +28,9 @@ typedef struct RunResult {
   int32_t errLine;
 } RunResult;
 
-static char* slurpTmp(FILE* f) {
+// 共享头内 static 助手一律 static inline：跨编译单元部分未用时 -Wunused-function（clang/GCC
+// -Werror）不告警——MSVC 无此告警，本地 clang ASan 门禁先行暴露（T026 Task 9）
+static inline char* slurpTmp(FILE* f) {
   fflush(f);
   long len = ftell(f);
   fseek(f, 0, SEEK_SET);
@@ -39,7 +41,7 @@ static char* slurpTmp(FILE* f) {
   return buf;
 }
 
-static RunResult runSrcCommon(const char* src, const char* heapCap) {
+static inline RunResult runSrcCommon(const char* src, const char* heapCap) {
   RunResult r = {NULL, false, false, "", -1};
   MsDiagSink diags = {0};
   AstArena arena;
@@ -91,15 +93,15 @@ static RunResult runSrcCommon(const char* src, const char* heapCap) {
   return r;
 }
 
-static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
+static inline RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
-static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
+static inline RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
 
 // T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
 // 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
 // minor）——回收与构建交错的压测语义保持
-static RunResult runSrcGcStress(const char* src) {
+static inline RunResult runSrcGcStress(const char* src) {
 #if defined(_MSC_VER)
   _putenv("MS_GC_YOUNG_KB=4");
 #else

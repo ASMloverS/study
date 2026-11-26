@@ -1074,8 +1074,8 @@ void msVmRunFrames(MsVM* vm) {
         READ_OPERAND(k);
         const ConstEntry* e = &consts[k];
         char fromFile[MS_MODULE_MAX_PATH];  // chunk->file 借用非 NUL → 栈缓冲（相对路径第 1 级锚点）
-        size_t fl = frame->chunk->fileLen < sizeof(fromFile) - 1 ? (size_t)frame->chunk->fileLen
-                                                                 : sizeof(fromFile) - 1;
+        size_t fl = (size_t)frame->chunk->fileLen < sizeof(fromFile) - 1 ? (size_t)frame->chunk->fileLen
+                                                                         : sizeof(fromFile) - 1;
         memcpy(fromFile, frame->chunk->file != NULL ? frame->chunk->file : "", fl);
         fromFile[fl] = '\0';
         MsValue m;

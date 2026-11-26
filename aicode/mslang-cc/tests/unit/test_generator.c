@@ -93,9 +93,6 @@ static RunResult runSrcCommon(const char* src, const char* heapCap) {
 
 static RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
 
-// 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
-static RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
-
 // T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
 // 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
 // minor）——回收与构建交错的压测语义保持
