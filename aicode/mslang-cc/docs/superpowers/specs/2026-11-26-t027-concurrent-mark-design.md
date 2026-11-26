@@ -71,7 +71,7 @@ GC 锁（`GcHeap` 持有的 `PlatMutex` + `PlatCond`）保护:
 - 灰队列与 MARK 位置色（shade）。
 - GC 线程的每一步扫描/清扫；mutator 的 assist。
 - MARKING 期 mutator 对**可被并发扫描对象**（old/perm/slab 居留者）的一切槽写与结构性变更:
-  经屏障的单槽写、list 的 memmove 挪位/翻转/归并、map 的 rehash/clear。
+  经屏障的单槽写、list 的 realloc/memmove 挪位/翻转/归并、map 的 rehash/clear。
 - minor GC 全程、STW#1/STW#2 全程。
 - SWEEPING 期: slab 分配、free-list 读取/发布、块链增删。
 
@@ -89,7 +89,7 @@ young 对象或**本周期诞生的黑色 old 对象**上，二者均不被并�
 | `fn->owner`、`inst->shape`、`inst->klass`、`klass->mro`、`i->klass` | perm | perm 走查覆盖 |
 | `inst->overflow`、`co->defers`（YIELD 接管） | young 或已被根扫描置灰 | 无需 shade |
 | `co->closure`、`c->fn`、`c->upvalues[]`、`st->map`、`it->list/str/src/src2/fn` | 构造期 | 见构造纪律 |
-| 协程 YIELD/RESUME 对 `co->stack`/`links` 的批量写 | 已发布对象 | MARKING 期持锁 |
+| 协程 YIELD 对 `co->stack`/`links` 的批量写（RESUME 仅读取） | 已发布对象 | MARKING 期持锁 |
 | `OP_STORE_UPVAL` 写已闭合 upvalue | 已发布 slab 对象 | **新增屏障**（T026 仅覆盖闭合瞬间） |
 
 对齐 8 字节计数器（`oldFree`、`phase`）的锁外读为良性单字竞争（x64/ARM64 对齐访问硬件原子），
@@ -101,9 +101,11 @@ young 对象或**本周期诞生的黑色 old 对象**上，二者均不被并�
 // gc/gc.h
 void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);  // 执行写入 *slot = newVal
 void gcWriteBarrierRemove(MsVM* vm, MsValue* slot);                        // 槽脱离扫描面前调用
-void msWriteBarrierLock(MsVM* vm);   // MARKING 期加锁；其余阶段 no-op
-void msWriteBarrierUnlock(MsVM* vm);
+bool gcWriteBarrierLock(MsVM* vm);   // MARKING 期持 GC 锁并返回 true；返回值交回 Unlock（解锁不重判阶段）
+void gcWriteBarrierUnlock(MsVM* vm, bool locked);
 ```
+
+锁区间内只做内存结构变更（直写 realloc/memmove/清零/翻转/归并），置色调用在区间外经屏障进行。
 
 `msWriteBarrier`（T027 混合屏障，23 §4）: 标记激活期持锁执行 `shade(*slot)` + `shade(newVal)` 后写入
 （Yuasa 删除 + Dijkstra 插入，对任意宿主代别无条件）；其后沿用 T026 标卡规则（`newVal` 为 young 且宿主
@@ -122,7 +124,7 @@ void msWriteBarrierUnlock(MsVM* vm);
 | `msMapRehash` | MARKING 期持锁；`mapOpVm` 的用户回调在锁外（既有快照重启逻辑保留） |
 | `shapeWriteSlot` 内联/溢出写、upvalue 闭合 | 迁移到新签名 |
 | `OP_STORE_UPVAL`（`location` 指向 `closed` 时） | 新增 `msWriteBarrier` |
-| 协程 YIELD/RESUME 快照 | MARKING 期持锁 |
+| 协程 YIELD 快照 | MARKING 期持锁 |
 | `msSlabAlloc`、块链增删、`gcRangeAdd` | 阶段非 OFF 时持锁 |
 
 ## 5. 分配色与存活论证
