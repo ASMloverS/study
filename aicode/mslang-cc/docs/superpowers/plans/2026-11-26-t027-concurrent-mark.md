@@ -457,12 +457,12 @@ TEST(barrierWritesSlotAndCards) {  // 新屏障：执行写入；非 young 宿�
   msVmFree(&vm);
 }
 
-TEST(lockStubsIdle) {  // 结构性变更锁桩：阶段 OFF 不加锁
+TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc == NULL）时为 no-op，成对调用安全
   MsVM vm;
   msVmInit(&vm);
-  bool lk = gcWriteBarrierLock(&vm);
-  EXPECT(ctx, !lk);
-  gcWriteBarrierUnlock(&vm, lk);
+  gcWriteBarrierLock(&vm);
+  gcWriteBarrierUnlock(&vm);
+  EXPECT(ctx, vm.heap->conc == NULL);
   msVmFree(&vm);
 }
 ```
@@ -488,10 +488,11 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
 // 撕裂读。慢路径与锁暂以桩居 gc.c，Task 4/5 迁入 gc/gc_mark.c 填实
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-// MARKING 期持 GC 锁并返回 true（realloc/memmove/清零等结构性变更）；返回值必须交回 Unlock——
-// 阶段可在"判定 → 取锁"之间被 GC 线程推进，解锁不得重判阶段。丢弃返回值即编译错误（MS_MUST_CHECK）
-MS_MUST_CHECK bool gcWriteBarrierLock(MsVM* vm);
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);
+// 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。
+// 加/解锁对同一稳定谓词求值（conc 仅在首次 major 置位、heapFree 清除），故无需回传加锁状态——
+// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）
+void gcWriteBarrierLock(MsVM* vm);
+void gcWriteBarrierUnlock(MsVM* vm);
 
 // 混合写屏障（T027，23-gc §4；spec §4）：执行写入 *slot = newVal，调用方不得另行写 *slot。
 // MARKING 期：shade(旧值)（Yuasa 删除）+ shade(新值)（Dijkstra 插入）后写入；其余阶段沿用 T026 标卡
@@ -530,14 +531,12 @@ void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
   (void)slot;
 }
 
-bool gcWriteBarrierLock(MsVM* vm) {
-  (void)vm;
-  return false;
+void gcWriteBarrierLock(MsVM* vm) {
+  (void)vm;  // 并发基础设施尚不存在（conc == NULL）：no-op
 }
 
-void gcWriteBarrierUnlock(MsVM* vm, bool locked) {
+void gcWriteBarrierUnlock(MsVM* vm) {
   (void)vm;
-  (void)locked;
 }
 ```
 
@@ -547,14 +546,14 @@ void gcWriteBarrierUnlock(MsVM* vm, bool locked) {
 // 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前
 static bool listGrow(MsVM* vm, MsObjList* list) {
   int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
-  bool lk = gcWriteBarrierLock(vm);
+  gcWriteBarrierLock(vm);
   MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
   bool grown = items != NULL;
   if (grown) {
     list->items = items;
     list->cap = cap;
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   return grown;
 }
 
@@ -595,9 +594,9 @@ bool msObjListInsert(MsVM* vm, MsObjList* list, ms_i64 i, MsValue v) {
   if (list->count == list->cap && !listGrow(vm, list)) {
     return false;
   }
-  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
+  gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[i + 1], &list->items[i], sizeof(MsValue) * (size_t)(list->count - (int32_t)i));
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   msWriteBarrier(vm, &list->head, &list->items[i], v);
   list->count++;
   list->version++;
@@ -613,10 +612,10 @@ bool msObjListRemoveAt(MsVM* vm, MsObjList* list, ms_i64 i, MsValue* out) {
   }
   int32_t at = (int32_t)i;
   *out = list->items[at];
-  bool lk = gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
+  gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[at], &list->items[at + 1], sizeof(MsValue) * (size_t)(list->count - at - 1));
   list->count--;
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   gcWriteBarrierRemove(vm, out);  // 被移除值脱离扫描面（锁外置色：置色自身持锁）
   list->version++;
   return true;
@@ -633,7 +632,7 @@ void msObjListClear(MsVM* vm, MsObjList* list) {
 void msObjListReverse(MsVM* vm, MsObjList* list) {
   int32_t i = 0;
   int32_t j = list->count - 1;
-  bool lk = gcWriteBarrierLock(vm);  // T027：成对交换与 GC 扫描互斥（纯置换：无需置色）
+  gcWriteBarrierLock(vm);  // T027：成对交换与 GC 扫描互斥（纯置换：无需置色）
   while (i < j) {
     MsValue t = list->items[i];
     list->items[i] = list->items[j];
@@ -641,7 +640,7 @@ void msObjListReverse(MsVM* vm, MsObjList* list) {
     i++;
     j--;
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   list->version++;
 }
 ```
@@ -656,7 +655,7 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   if (tmp == NULL) {
     return MS_LIST_SORT_OOM;
   }
-  bool lk = gcWriteBarrierLock(vm);  // T027：归并写回与 GC 扫描互斥（纯置换：无需置色）
+  gcWriteBarrierLock(vm);  // T027：归并写回与 GC 扫描互斥（纯置换：无需置色）
   MsValue* src = list->items;
   MsValue* dst = tmp;
   MsListSortResult result = MS_LIST_SORT_OK;
@@ -680,7 +679,7 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list) {
   if (result == MS_LIST_SORT_OK && src != list->items) {
     memcpy(list->items, src, sizeof(MsValue) * (size_t)n);
   }
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
   free(tmp);
   if (result == MS_LIST_SORT_OK) {
     list->version++;
@@ -700,8 +699,8 @@ MsListSortResult msObjListSort(MsVM* vm, MsObjList* list);
 
 - [ ] **Step 2.6: 实现——`src/obj/obj_map.c/.h`、`obj_set.c/.h`**
 
-`msMapRehash` 加 `vm` 首参：`calloc` 成功后 `bool lk = gcWriteBarrierLock(vm);`（T027：槽数组搬迁与 seq 链走查互斥），
-`m->version++` 后 `gcWriteBarrierUnlock(vm, lk);` 再 `return true`。`msMapEnsureRoom`（:206）与 `msObjMapPut`（:251）
+`msMapRehash` 加 `vm` 首参：`calloc` 成功后 `gcWriteBarrierLock(vm);`（T027：槽数组搬迁与 seq 链走查互斥），
+`m->version++` 后 `gcWriteBarrierUnlock(vm);` 再 `return true`。`msMapEnsureRoom`（:206）与 `msObjMapPut`（:251）
 的调用改为 `msMapRehash(vm, m, ...)`。`msObjMapPut` 两处写点：
 
 ```c
@@ -748,7 +747,7 @@ void msObjMapClear(MsVM* vm, MsObjMap* m) {
     gcWriteBarrierRemove(vm, &m->slots[cur].key);
     gcWriteBarrierRemove(vm, &m->slots[cur].value);
   }
-  bool lk = gcWriteBarrierLock(vm);  // 与 GC 扫描互斥：清零中途被走查会沿零值 seq 链原地自旋
+  gcWriteBarrierLock(vm);  // 与 GC 扫描互斥：清零中途被走查会沿零值 seq 链原地自旋
   if (m->slots != NULL) {
     memset(m->slots, 0, sizeof(MsMapSlot) * (size_t)m->cap);
   }
@@ -757,7 +756,7 @@ void msObjMapClear(MsVM* vm, MsObjMap* m) {
   m->seqHead = -1;
   m->seqTail = -1;
   m->version++;  // T022：清空即失效（防御；globals v1 无清空路径）
-  gcWriteBarrierUnlock(vm, lk);
+  gcWriteBarrierUnlock(vm);
 }
 ```
 
@@ -854,37 +853,31 @@ Run: `ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`（行为等价重构：无新测试程序）
 Commit: `♻️ refactor(gc): barrier performs the write; deletion barrier and structural lock seams`
 
-- [ ] **Step 2.10: 审查后返工**（Task 2 两段审查通过的后续提交；`gc.h` 注释的最终措辞已并入 Step 2.3）
+- [ ] **Step 2.10: 审查后返工**（Task 2 两段审查通过的后续提交；`gc.h` 注释的最终措辞已并入 Step 2.3/2.4）
 
-`src/common/common.h`（`MS_ARRAY_PUSH` 宏之后）追加：
+返工 ①（已完成，提交 `🔧 fix(gc): must-check lock acquisition; barrier contract comments and sort regression assertion`）：
+注释修正（`shape.c`、`dunder.c`、`obj_list.h` 的"T026 写屏障"标签 → "T027 混合写屏障（执行写入）"；`dunder.c` 新槽路径补
+"载荷先写后入链"；`gc.h` 契约注释）；排序回归补"原序保持"断言；`barrierWritesSlotAndCards` 的 `malloc` 后加 `MS_ASSERT`；
+并尝试以 `MS_MUST_CHECK` 宏强制 `bool gcWriteBarrierLock` 的返回值被消费。
 
-```c
-// 返回值必须被消费（丢弃即编译错误）：锁等"配对依赖返回值"的接口
-#if defined(_MSC_VER)
-#define MS_MUST_CHECK _Check_return_
-#elif defined(__GNUC__) || defined(__clang__)
-#define MS_MUST_CHECK __attribute__((warn_unused_result))
-#else
-#define MS_MUST_CHECK
-#endif
-```
+返工 ②（**锁 API 去状态化**——控制者裁决，spec §4 实现期裁决）：返工 ① 实证 MSVC 在 C 模式 `/W4 /WX` 下**无法**对
+"丢弃返回值"做编译期强制（SAL `_Check_return_`、`__declspec(_Check_return_)`、`/w46031`、`/sdl` 均静默，仅 `/analyze` 可）。
+与其给全库开 `/analyze`，不如从构造上消除这个误用类：`gcWriteBarrierLock/Unlock` 改为 `void`，对**稳定谓词**
+`heap->conc != NULL` 求值（`conc` 仅在首次 major 置位、heapFree 清除，加/解锁之间不可能变化），无需回传加锁状态。
 
-范围仅四项：
-1. `MS_MUST_CHECK` 标注 `gcWriteBarrierLock`（声明见 Step 2.3）。**验证**：临时写一处丢弃返回值的裸调用
-   `gcWriteBarrierLock(&vm);`，确认 MSVC `/W4 /WX` 与 clang `-fsyntax-only -Wall -Wextra -Werror` 均报错，随后删除该临时代码
-   （两套工具链各验一次，证据贴进报告）。若某工具链不报错，改用其可生效的等价标注（如 MSVC `__declspec(_Check_return_)`
-   配 `/w46031`），不要静默放弃
-2. 注释修正：`shape.c`、`dunder.c`（PUT 改值、新槽两写点）、`obj_list.h` 中残留的"T026 写屏障"标签改为"T027 混合写屏障（执行写入）"；
-   `dunder.c` 新槽路径补"载荷先写后入链"理由注释（与 `obj_map.c` 同款）；`gc.h` 两处契约注释按 Step 2.3 最终措辞
-3. `tests/unit/test_obj_list.c` 排序回归：混型用例在返回值断言后补"原序保持"（`msObjListGet(mixed, 0, &v)` 首元素仍为 1）
-4. `tests/unit/test_gc_mark.c` `barrierWritesSlotAndCards`：`vm.stack = malloc(...)` 之后加 `MS_ASSERT(vm.stack != NULL);`
+1. `gc.h` 声明与注释按 Step 2.3；`gc.c` 桩按 Step 2.4
+2. 全部调用点（`obj_list.c` 的 `listGrow`/`Insert`/`RemoveAt`/`Reverse`/`Sort`、`obj_map.c` 的 `msMapRehash`/`msObjMapClear`）
+   去掉 `bool lk =` 与 `Unlock(vm, lk)` 的第二实参；代码见 Step 2.5/2.6（已同步）
+3. `lockStubsIdle` 按 Step 2.1 改写（成对调用安全、`conc == NULL`）
+4. **删除**返工 ① 加进 `src/common/common.h` 的 `MS_MUST_CHECK` 宏及其标注（已无使用者——本任务引入、本任务移除）
 
 审查中未采纳的建议（记录以免重复提出）：`obj_list.h` 逐函数注释精确化、`msObjListReserve` 构造期纪律注释（均非本任务函数的
-可读性打磨）；"锁区间内不得调屏障"的可执行检查 → 并入 Task 5（Step 5.6）。
+可读性打磨）；MSVC `/analyze` + C6031 规则集（UCRT/SDK 头中带 SAL `_Check_return_` 的函数很多，全库误报面未经验证，
+且已被第 ② 项取代）；"锁区间内不得调屏障"的可执行检查 → 并入 Task 5（Step 5.6b）。
 
 Run: `cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`
-Commit: `🔧 fix(gc): must-check lock acquisition; barrier contract comments and sort regression assertion`
+Commit: `♻️ refactor(gc): phase-independent structural lock removes lock-state plumbing`
 
 ---
 
@@ -1645,8 +1638,8 @@ Expected: 编译错误（`gcMajorStart`/`gcMajorFinishMark`/`gcDebugValidateMark
 ```c
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);  // 屏障慢路径（持锁置色后写入）
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-bool gcWriteBarrierLock(MsVM* vm);   // MARKING 期持 GC 锁并返回 true（spec §4）
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);
+void gcWriteBarrierLock(MsVM* vm);   // 并发基础设施存在即持 GC 锁（spec §4，阶段无关）
+void gcWriteBarrierUnlock(MsVM* vm);
 void gcShade(GcHeap* heap, MsValue v);      // 持锁调用：置色入灰队列（非 OBJ / young / 已置色 → 空操作）
 void gcBornOldNote(MsVM* vm, size_t bytes);  // old 侧分配记账（MARKING 期：assist 欠账 + 标记量估计）
 void gcMajorStart(MsVM* vm);        // STW#1（安全点；OFF → MARKING）
@@ -1731,17 +1724,14 @@ void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
   gcUnlock(vm);
 }
 
-bool gcWriteBarrierLock(MsVM* vm) {
-  GcHeap* heap = vm->heap;
-  if (heap->conc == NULL || !gcIsMarking(heap)) {
-    return false;  // 仅 MARKING 期存在并发扫描：其余阶段结构性变更无需互斥
+void gcWriteBarrierLock(MsVM* vm) {
+  if (vm->heap->conc != NULL) {  // 基础设施存在即加锁（阶段无关）：谓词在堆生命周期内稳定，加/解锁对称
+    gcLock(vm);
   }
-  gcLock(vm);
-  return true;
 }
 
-void gcWriteBarrierUnlock(MsVM* vm, bool locked) {
-  if (locked) {
+void gcWriteBarrierUnlock(MsVM* vm) {
+  if (vm->heap->conc != NULL) {
     gcUnlock(vm);
   }
 }
@@ -2605,13 +2595,13 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 `MsObjCoroutine* co = ...; int32_t count = ...;` 之后、`if (count > co->stackCap) {` 之前加：
 
 ```c
-        bool yieldLock = gcWriteBarrierLock(vm);  // T027：已发布协程的快照批量写与 GC 整对象扫描互斥（spec §3）
+        gcWriteBarrierLock(vm);  // T027：已发布协程的快照批量写与 GC 整对象扫描互斥（spec §3）
 ```
 
 `cur->defers = NULL;        // 指针防双悬` 之后、`msVmCloseUpvalues(vm, ...)` 之前加：
 
 ```c
-        gcWriteBarrierUnlock(vm, yieldLock);  // 锁区间内无分配/无用户代码；闭合 upvalue 的屏障在锁外
+        gcWriteBarrierUnlock(vm);  // 锁区间内无分配/无用户代码；闭合 upvalue 的屏障在锁外
 ```
 
 （RESUME 仅读取 `co->stack`，无需锁。）
@@ -3937,7 +3927,7 @@ Commit: `📝 docs(tasks): mark T027 complete with verification evidence`
   §12 测试 → Task 4/5/7/8（单测）、Task 7/9（fixtures）、Task 10（fuzz + CI 夜跑）、Task 11（ASan、T026 迁移在 Task 4）。
   无缺口。
 - **占位符扫描**：无 TBD/TODO；每个改动步骤均给出代码或精确的"位置 → 改动"表。
-- **类型一致性**：`gcWriteBarrierLock` 返回 `bool`、`gcWriteBarrierUnlock(vm, locked)` 全计划一致；`gcMajorFinishMark`
+- **类型一致性**：`gcWriteBarrierLock/Unlock(vm)` 为无状态配对（对稳定谓词 `conc != NULL` 求值），全计划一致；`gcMajorFinishMark`
   （标记终止）/`gcMajorFinish`（标记 + 清扫 + finalize）与 `gc_sweep.h`/`gc_mark.h` 声明一致；`msSlabSweepArena(heap, pool, arena)`、
   `gcFreeListTake(heap, size16)`、`gcOldActive(heap)` 签名在 Task 3 定义、Task 4/5 按同签名调用；测试用例名与
   `main` 表项一一对应。

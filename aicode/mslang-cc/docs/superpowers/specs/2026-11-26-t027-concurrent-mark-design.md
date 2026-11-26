@@ -103,11 +103,14 @@ young 对象或**本周期诞生的黑色 old 对象**上，二者均不被并�
 // gc/gc.h
 void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);  // 执行写入 *slot = newVal
 void gcWriteBarrierRemove(MsVM* vm, MsValue* slot);                        // 槽脱离扫描面前调用
-bool gcWriteBarrierLock(MsVM* vm);   // MARKING 期持 GC 锁并返回 true；返回值交回 Unlock（解锁不重判阶段）
-void gcWriteBarrierUnlock(MsVM* vm, bool locked);
+void gcWriteBarrierLock(MsVM* vm);   // 持 GC 锁（并发基础设施存在即加锁，阶段无关）
+void gcWriteBarrierUnlock(MsVM* vm);
 ```
 
 锁区间内只做内存结构变更（直写 realloc/memmove/清零/翻转/归并），置色调用在区间外经屏障进行。
+加/解锁对同一稳定谓词求值（`conc != NULL`：堆生命周期内只在首次 major 置位、heapFree 清除），故无需回传加锁状态——
+不存在"丢弃返回值 → 永久持锁"的误用类（实现期裁决：原设计的 `bool` 返回值在 MSVC 的 C 模式下无法做编译期强制丢弃检查）。
+代价：首次 major 之后，结构性变更在阶段 OFF 时也取一次无竞争锁（GC 线程此时休眠）；Push/Set/Put 单槽写快路径不受影响。
 
 `msWriteBarrier`（T027 混合屏障，23 §4）: 标记激活期持锁执行 `shade(*slot)` + `shade(newVal)` 后写入
 （Yuasa 删除 + Dijkstra 插入，对任意宿主代别无条件）；其后沿用 T026 标卡规则（`newVal` 为 young 且宿主
