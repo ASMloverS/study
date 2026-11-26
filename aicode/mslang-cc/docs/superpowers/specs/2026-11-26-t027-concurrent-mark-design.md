@@ -18,6 +18,8 @@ mutator assist、heapGoal pacer；WeakRef；handle 注册表；slab 并入 major
 - 栈图沿用 T026"整栈皆 MsValue"的精确扫描（无逐帧 frame map）；栈顶以上的死槽仅产生浮动垃圾。
 - 卡表不兼作 old 侧标记根（23 §5）: 混合屏障全覆盖容器写路径后无此需要。
 - 屏障规则为"全宿主无条件 插入 + 删除"（23 §4 字面为"old 灰则 shade(new)"，见 §5 存活论证）。
+- T026 的 minor 耗时采样环存在下标缺陷（`count` 封顶 64 后 `% 64` 恒 0，满 64 次后仅 slot 0 更新，统计取自陈旧样本）：
+  随统计环抽出（§10）统一改走 `gcStatSample`（实现期审查发现）。
 
 明确不做: 标记并行化（多 GC 线程）、old 压缩、`runtime` 模块本身与 gcStats 对外 API（T036）、
 handle scope 栈（T033）、逐帧 frame map、old 区读屏障。

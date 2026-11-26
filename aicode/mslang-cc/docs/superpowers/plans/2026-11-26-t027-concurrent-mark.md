@@ -36,8 +36,8 @@ T026 疏散式 full 退役，`gcCollectAll` = `gcMinor` + 同步完整周期。
   （`TEST(name)` 签名 `static void name(TestCtx* ctx)`）；`main`/用例表模式抄 `tests/unit/test_gc_young.c:710-746`。
 - 新源文件经 `target_sources(ms_gc PRIVATE ...)` 追加（CMakeLists.txt:116-121 先例）；新单测经 `tests/CMakeLists.txt`
   的 `ms_add_test(<name> ms_obj ms_gc ms_vm ms_compiler ms_binder)` 注册。
-- `PlatAtomic`（`src/plat/plat_atomic.h`，`<stdatomic.h>` 封装）尚无使用者；MSVC 侧 `/experimental:c11atomics` 已在
-  `cmake/CompilerWarnings.cmake` 全局开启。Task 1 首先验证其可编译。
+- `PlatAtomic`（`src/plat/plat_atomic.h`，`<stdatomic.h>` 封装）此前仅 `tests/unit/test_common.c` 使用——本任务起经 `gc.h`
+  进入全部主库编译单元；MSVC 侧 `/experimental:c11atomics` 已在 `cmake/CompilerWarnings.cmake` 全局开启。
 - 提交信息格式 `<gitmoji> <type>(<scope>): <message>`；文本 UTF-8 无 BOM、LF、无行尾空白；每次写入/编辑 ≤100 行。
 
 ---
@@ -86,6 +86,13 @@ TEST(fullFloorEnv) {  // MS_GC_FULL_FLOOR：十进制字节覆盖首轮 pacer �
   msVmInit(&vm);
   EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);
   msVmFree(&vm);
+  const char* rejected[] = {"-1", "64abc", "99999999999999999999"};  // 负数 / 尾随垃圾 / 溢出（ERANGE）
+  for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
+    setEnv("MS_GC_FULL_FLOOR", rejected[i]);
+    msVmInit(&vm);
+    EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);
+    msVmFree(&vm);
+  }
   setEnv("MS_GC_FULL_FLOOR", "");
 }
 ```
@@ -170,9 +177,9 @@ Expected: 编译错误 `cannot open include file: 'gc/gc_stats.h'`
 
 #include "gc/gc.h"
 
-// 样本入环（ns → µs）：count 为累计样本数（环覆盖后不再增长，上限 64）
+// 样本入环（ns → µs）：count 封顶 64 兼作有效样本数——环满后整体前移淘汰最旧、最新居尾（恒按时间序）
 void gcStatSample(ms_u64* ring, int32_t* count, ms_u64 ns);
-// 环内样本分位（µs；pct ∈ [0,1]；count ≤ 0 返回 0）：拷贝后插入排序 + 线性插值
+// 环内样本分位（µs；pct ∈ [0,1]；count ≤ 0 返回 0；count ≤ 64 为内部不变量断言）：拷贝后插入排序 + 线性插值
 unsigned long long gcRingPercentile(const ms_u64* ring, int32_t count, double pct);
 // major STW 分位：stw = 1 取 STW#1 环，否则 STW#2 环
 unsigned long long gcStwPercentile(const GcHeap* heap, int stw, double pct);
@@ -187,6 +194,7 @@ unsigned long long gcStwPercentile(const GcHeap* heap, int stw, double pct);
 #include <string.h>
 
 unsigned long long gcRingPercentile(const ms_u64* ring, int32_t count, double pct) {
+  MS_ASSERT(count <= 64);  // 环容量 64：count 由 gcStatSample 封顶（内部不变量，防栈缓冲溢出）
   if (count <= 0) {
     return 0;
   }
@@ -211,10 +219,15 @@ unsigned long long gcRingPercentile(const ms_u64* ring, int32_t count, double pc
 }
 
 void gcStatSample(ms_u64* ring, int32_t* count, ms_u64 ns) {
-  ring[(*count) % 64] = ns / 1000u;  // 环样本：保留最近 64 次
+  ms_u64 us = ns / 1000u;
   if (*count < 64) {
-    (*count)++;
+    ring[(*count)++] = us;  // 未满：尾部追加
+    return;
   }
+  // 环满：count 封顶兼作有效样本数（无独立回绕游标，count % 64 恒 0），故整体前移淘汰最旧、最新居尾
+  //（ring 恒按时间序）；每轮收集仅一笔样本，63 字搬移相对收集成本可忽略
+  memmove(ring, ring + 1, sizeof(ms_u64) * 63);
+  ring[63] = us;
 }
 
 unsigned long long gcStwPercentile(const GcHeap* heap, int stw, double pct) {
@@ -230,6 +243,18 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {  // 分位实�
   return gcRingPercentile(heap->minorNs, heap->minorNsCount, pct);
 }
 ```
+
+同文件 `gcMinor` 收尾的采样三行（`ms_u64 us = ...;`、`heap->minorNs[heap->minorNsCount % 64] = us;`、
+`if (heap->minorNsCount < 64) {...++...}`）替换为——T026 该环在 count 封顶后下标恒 0，满 64 次后只剩 slot 0 在更新，
+`gc: minor p50/p99` 取自陈旧样本；随统计环抽出统一修掉（spec §1 实现期裁决）：
+
+```c
+  ms_u64 ns = (ms_u64)(tsEnd.tv_sec - tsStart.tv_sec) * 1000000000u +
+              (ms_u64)(tsEnd.tv_nsec - tsStart.tv_nsec);
+  gcStatSample(heap->minorNs, &heap->minorNsCount, ns);  // 与 STW 环共用采样：保留最近 64 次
+```
+
+`src/gc/gc.h`：`int minorNsCount;` 改 `int32_t minorNsCount;`（与 `gcStatSample` 形参类型一致）。
 
 - [ ] **Step 1.5: 实现——`src/gc/gc.h`**
 
@@ -347,6 +372,17 @@ Expected: `gc_mark` 4 用例 PASS（`all tests passed`）；`gc_young` PASS（`g
 Run: `ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): major cycle phase, stats ring extraction and pacer floor env`
+
+- [ ] **Step 1.9: 审查后返工**（Task 1 两段审查通过的后续提交；内容已并入上方 Step 1.1/1.4/1.6 的最终代码）
+
+范围仅三项：(1) `gcRingPercentile` 入口加 `MS_ASSERT(count <= 64)`；(2) `fullFloorEnv` 补负数/尾随垃圾/溢出三个拒绝分支；
+(3) `gcMinor` 采样改走 `gcStatSample`（修 T026 环满后恒写 slot 0 的缺陷），`minorNsCount` 改 `int32_t`。
+审查中未采纳的建议（记录以免重复提出）：`pct` 越界防御（头文件已声明前置条件）、三份 env 解析样板去重（既有模式的重构，
+超出任务范围）、`gcHeapFree` 统计字段复位（堆生命周期终结，零实害）。
+
+Run: `cmake --build build; ctest --test-dir build --output-on-failure`
+Expected: `100% tests passed, 0 tests failed out of 197`（`gc: minor p50/p99` 无 golden 数值依赖：`young_churn.err` 仅 `gc: minor=` 针串）
+Commit: `🔧 fix(gc): minor pause sampling shares the stats ring; ring bound assert and env guard tests`
 
 ---
 
