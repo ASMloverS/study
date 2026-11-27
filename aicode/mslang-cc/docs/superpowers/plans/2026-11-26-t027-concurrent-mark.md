@@ -3937,10 +3937,21 @@ python -m unittest tests.unit.test_run_tests tests.unit.test_fuzz_gc
 ```
 Expected: 三配置各 `201` 全绿；Python 两套 `OK`
 
-- [ ] **Step 11.4: 格式门禁**（CI `format` job：`clang-format --dry-run --Werror`）
+- [ ] **Step 11.4: 格式门禁**（CI `format` job 用 `clang-format --dry-run --Werror`；本机 `C:\Tools\LLVM\bin\clang-format.exe` 18.1.8）
 
-Run: `git diff --name-only ebee06715 -- src tools tests | Where-Object { $_ -match '\.(c|h)$' } | ForEach-Object { C:\Tools\LLVM\bin\clang-format.exe --dry-run --Werror $_ }`
-Expected: 无输出（退出码 0）。有违规则对相关文件 `clang-format -i` 后重跑 Step 11.3 的构建与 ctest
+**基线本身不满足该门禁**（实测 `ebee06715`：`src/vm/vm.c` 有 2721 条"code should be clang-formatted"，其余多数文件数十条，
+多为尾注释对齐）——因此**禁止对既有文件整体 `clang-format -i`**（会重排数千行无关代码，违反外科手术式改动纪律）。口径分两类：
+
+1. **T027 新增文件**须零违规（全新文件可自由格式化）：`src/gc/gc_mark.c/.h`、`gc_sweep.c/.h`、`gc_stats.c/.h`、
+   `weakref.c/.h`、`handles.c/.h`、`src/vm/weakref_methods.c`、`tests/unit/test_gc_mark.c`、`tests/unit/test_gc_weakref.c`、
+   `tools/fuzz_gc.py` 不在此列（Python）。
+   Run: `C:\Tools\LLVM\bin\clang-format.exe --dry-run --Werror <新增文件...>` → 须无输出；有违规则**仅对这些文件**
+   执行 `clang-format -i`，然后重跑 Step 11.3 的全新构建与全量 ctest
+2. **既有文件**：本任务不得**新增**违规。逐文件比较基线与当前的违规条数，当前 ≤ 基线即通过；基线条数的取法：
+   `git show ebee06715:aicode/mslang-cc/<path> > <temp>` 后 `clang-format --dry-run --Werror --assume-filename=<path> <temp>`
+   并统计 `error:` 行数。若当前多于基线：只把 T027 新增/改动的那几行手工调成 clang-format 的期望形态，不要整体格式化
+
+Expected: 新增文件零违规；既有文件违规数均不高于基线（在任务文档"验证口径"行记录实测对比）
 
 - [ ] **Step 11.5: 文档与任务状态**
 
