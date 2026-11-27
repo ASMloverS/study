@@ -231,8 +231,7 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
   for (int i = 0; i < 10000; i++) {
     (void)allocNode(&vm, (ms_u64)i);  // 死对象
     // T026 语义迁移：回收仅发生在 VM 回边安全点（分配点永不回收）——纯 C 循环无回边即无回收；
-    // 每轮显式过安全点建模回边：guard 置 gcPendingFull → 此处疏散式 full（里程碑 C：young
-    // promote-all + old 死链整释，不再内部先行 minor）
+    // 每轮显式过安全点建模回边：guard 置 gcPendingFull → 此处同步 full（T027：minor + 标记-清扫 major）
     gcSafepoint(&vm);
     size_t now = gcHeapBytes(&vm);
     if (now > maxSeen) {

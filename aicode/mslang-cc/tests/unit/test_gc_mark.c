@@ -416,6 +416,208 @@ TEST(sealOfPostSnapshotTailLinks) {  // 窗口内被超越的是快照之后的�
   msVmFree(&vm);
 }
 
+TEST(sealAfterSweepLinksOnce) {  // old 链已扫完、尚未 finalize：封口照常入链恰一次（游标已空，不会再被重扫）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);  // 尾块 X 的唯一对象：置色存活 → 扫后无空闲段、不在链上
+  GcBlock* x = h->oldBlocks;
+  keep->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->sweepCursor == NULL && h->partialBlocks == NULL);
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // 窗口已关：X 被超越 → 封口入链
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == NULL && x->freeBytes == MS_OLD_BLOCK - 48);
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, blockOf(h, gcOldAlloc(&vm, MS_OLD_BLOCK - 64)) == x);  // 余量当周期即可用
+  msVmFree(&vm);
+}
+
+// ---- 同步标记-清扫 major（Task 4）----
+
+// 测试负载（test_gc_young TestNode 同构）：NULL 行为类型 + child + magic
+typedef struct TestNode {
+  MsObj head;
+  MsValue child;
+  ms_u64 magic;
+} TestNode;
+
+static size_t nodeSize(void) { return (sizeof(TestNode) + 15) & ~(size_t)15; }
+
+static TestNode* youngNode(MsVM* vm, ms_u64 magic) {
+  TestNode* n = (TestNode*)gcYoungAlloc(vm, MS_OBJ_ITERATOR, nodeSize());
+  n->child = msValueNil();  // MsValue 字段先置 nil（markFn 纪律）
+  n->magic = magic;
+  return n;
+}
+
+static void testMarkNode(MsVM* vm, MsObj* obj) { gcMarkSlot(vm, &((TestNode*)obj)->child); }
+
+// 两轮 minor 存活 → 晋升 old（T026 年龄 2）；期间以 VM 栈槽为 root，返回即 old 居留
+static TestNode* oldNode(MsVM* vm, ms_u64 magic) {
+  TestNode* n = youngNode(vm, magic);
+  msVmPush(vm, msValueObj(&n->head));
+  gcMinor(vm);
+  gcMinor(vm);
+  TestNode* promoted = (TestNode*)vm->stack[vm->stackTop - 1].as.obj;  // root 槽重取（移动式 minor）
+  vm->stackTop--;
+  return promoted;
+}
+
+TEST(tricolorInvariant) {  // 同步周期：标记后无白可达；清扫后经 root 可达者同址完好、垃圾出账
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);  // 确定性：mutator 自行标记
+  TestNode* a = oldNode(&vm, 0xA);
+  TestNode* b = oldNode(&vm, 0xB);
+  a->child = msValueObj(&b->head);  // 直填：a、b 均为本测试构造中的未发布对象
+  (void)oldNode(&vm, 0xD);          // 垃圾
+  (void)oldNode(&vm, 0xE);          // 垃圾
+  msVmPush(&vm, msValueObj(&a->head));  // 栈 root 仅持 a
+  size_t activeBefore = gcOldActive(h);
+  gcCollectAll(&vm);                    // minor + 同步完整周期
+  TestNode* aNow = (TestNode*)vm.stack[vm.stackTop - 1].as.obj;
+  EXPECT(ctx, aNow == a);               // 非移动
+  TestNode* bNow = (TestNode*)aNow->child.as.obj;
+  EXPECT(ctx, bNow == b && bNow->magic == 0xB);  // 经 a 可达的 b 存活
+  EXPECT_EQ(ctx, 0xA, (long long)aNow->magic);
+  EXPECT(ctx, gcOldActive(h) < activeBefore);
+  EXPECT_EQ(ctx, 2, (long long)h->oldCount);
+  EXPECT_EQ(ctx, 1, (long long)h->majorCount);
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+  msVmFree(&vm);
+}
+
+TEST(validateMarksMidCycle) {  // 标记完成、清扫之前：自 roots 遍历无非白可达（三色不变式内部断言）
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);
+  TestNode* a = oldNode(&vm, 1);
+  TestNode* b = oldNode(&vm, 2);
+  TestNode* c = oldNode(&vm, 3);
+  a->child = msValueObj(&b->head);
+  b->child = msValueObj(&c->head);
+  msVmPush(&vm, msValueObj(&a->head));
+  gcMajorStart(&vm);
+  EXPECT_EQ(ctx, GC_PHASE_MARKING, (int)gcPhaseLoad(h));
+  gcMajorFinishMark(&vm);  // STW#2：排空 → SWEEPING（清扫游标已备，尚未清扫）
+  EXPECT_EQ(ctx, GC_PHASE_SWEEPING, (int)gcPhaseLoad(h));
+  EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
+  gcMajorFinish(&vm);      // 同步清扫 + finalize
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+  EXPECT_EQ(ctx, 3, (long long)h->oldCount);
+  TestNode* aNow = (TestNode*)vm.stack[vm.stackTop - 1].as.obj;
+  TestNode* cNow = (TestNode*)((TestNode*)aNow->child.as.obj)->child.as.obj;  // a → b → c 链完好
+  EXPECT_EQ(ctx, 3, (long long)cNow->magic);
+  msVmFree(&vm);
+}
+
+TEST(youngToOldEdgeCovered) {  // STW#1 young 走查：仅被 young list 引用的 old 对象存活（spec §5 基例）
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);
+  TestNode* target = oldNode(&vm, 0x77);  // 唯一引用将来自 young list
+  MsObjList* holder = msObjListNew(&vm);  // young
+  EXPECT(ctx, holder != NULL && gcIsYoung(h, &holder->head));
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&target->head)));
+  msVmPush(&vm, msValueObj(&holder->head));  // 栈仅持 young list
+  gcMajorStart(&vm);
+  gcMajorFinishMark(&vm);
+  EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
+  gcMajorFinish(&vm);
+  EXPECT_EQ(ctx, 0x77, (long long)target->magic);  // 未被误收（误收即 ASan UAF）
+  EXPECT_EQ(ctx, 1, (long long)h->oldCount);
+  msVmFree(&vm);
+}
+
+TEST(promotedCopyKeepsGrantedSize) {  // Task 3 返工遗留覆盖：晋升副本落入余量 < 32B 的空闲段——整段授予的 size 不被 gcCopyOf 的 memcpy 压回请求尺寸
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 相邻白对象 ×3：清扫后合并为 base 起 144B 段
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = h->oldBlocks;
+  MsObj* fill = fillBlock(&vm, b);
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  MsObj* rest = (MsObj*)(b->base + 48);  // 取走段首 48B 后余 96B 段
+  EXPECT(ctx, gcOldAlloc(&vm, 48) == (MsObj*)b->base && b->freeHead == rest && rest->size == 96);
+  TestNode* n = (TestNode*)gcYoungAlloc(&vm, MS_OBJ_ITERATOR, 80);  // 80B young 对象
+  n->child = msValueNil();
+  n->magic = 0x6;
+  msVmPush(&vm, msValueObj(&n->head));
+  gcMinor(&vm);
+  gcMinor(&vm);  // 两轮存活 → 晋升：96 − 80 = 16 < 32 → 整段授予
+  MsObj* promoted = vm.stack[vm.stackTop - 1].as.obj;
+  vm.stackTop--;
+  EXPECT(ctx, promoted == rest && promoted->size == 96);
+  EXPECT_EQ(ctx, 0x6, (long long)((TestNode*)promoted)->magic);
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+}
+
+TEST(bornDuringMarkNotSwept) {  // MARKING 期诞生于 old 的对象直接置黑：不被本周期清扫回收；清扫步清位
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);
+  gcMajorStart(&vm);
+  EXPECT_EQ(ctx, MS_OBJ_MARK, (int)gcBornFlags(h));
+  MsObj* born = gcOldAlloc(&vm, 64);
+  EXPECT(ctx, (born->flags & MS_OBJ_MARK) != 0);
+  gcMajorFinishMark(&vm);
+  gcMajorFinish(&vm);
+  EXPECT(ctx, (born->flags & MS_OBJ_FREE) == 0);  // 黑：未并入空闲段
+  EXPECT_EQ(ctx, 0, (int)(born->flags & MS_OBJ_MARK));  // 清扫步已清位（下轮可重新置色）
+  EXPECT_EQ(ctx, 0, (int)gcBornFlags(h));  // 阶段回到 OFF：诞生色恢复为白
+  msVmFree(&vm);
+}
+
+TEST(automaticMajorViaSafepoint) {  // pacer：oldActive ≥ heapGoal → 安全点启动周期；线程停用 → 同点完成；heapGoal 重算
+  char saved[64];  // 先拷再改：受控非 stress（诊断门不消费 gcPendingFull）；跑后还原套件注入
+  const char* stress = getenv("MS_GC_STRESS");
+  snprintf(saved, sizeof(saved), "%s", stress != NULL ? stress : "");
+  setEnv("MS_GC_STRESS", "");
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);
+  gcCollectAll(&vm);  // 建立基线（heapGoal 离开 SIZE_MAX）
+  ms_u64 majors = h->majorCount;
+  h->heapGoal = 1;  // 微阈：下一次经 guard 的分配即触发
+  h->gcPendingFull = false;
+  TestNode* kept = oldNode(&vm, 9);  // 有根 old 对象：STW#1 入灰，STW#2 排空方有扫描字节可计
+  msVmPush(&vm, msValueObj(&kept->head));
+  MsObjList* trig = msObjListNew(&vm);  // msObjAlloc 入口 guard 记账
+  EXPECT(ctx, trig != NULL);
+  EXPECT(ctx, h->gcPendingFull);  // 分配点只记账不回收
+  EXPECT_EQ(ctx, (long long)majors, (long long)h->majorCount);
+  gcSafepoint(&vm);  // STW#1 →（线程停用）STW#2 → 清扫 → finalize
+  EXPECT_EQ(ctx, (long long)(majors + 1), (long long)h->majorCount);
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+  EXPECT(ctx, !h->gcPendingFull);
+  EXPECT(ctx, h->heapGoal >= gcOldActive(h));
+  EXPECT(ctx, h->stw1Count >= 1 && h->stw2Count >= 1);
+  EXPECT(ctx, h->assistCount >= 1 && h->assistBytes > 0);  // 排空经 assist 计数
+  EXPECT(ctx, !vm.hasError);
+  msVmFree(&vm);
+  setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -437,6 +639,13 @@ int main(int argc, char** argv) {
       sealedResidualNeverUnderflows,
       sealOfPendingTailSkipsPartialLink,
       sealOfPostSnapshotTailLinks,
+      sealAfterSweepLinksOnce,
+      tricolorInvariant,
+      validateMarksMidCycle,
+      youngToOldEdgeCovered,
+      promotedCopyKeepsGrantedSize,
+      bornDuringMarkNotSwept,
+      automaticMajorViaSafepoint,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

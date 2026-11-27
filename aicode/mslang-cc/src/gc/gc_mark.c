@@ -1,19 +1,45 @@
-// 并发标记 major（T027）：GC 锁与并发基础设施；三色置色/STW/assist（Task 4）与 GC 线程（Task 5）随后落入。
+// 并发标记 major（T027）：GC 锁（对 mutator 可重入）与并发基础设施；三色置色/扫描/STW#1/STW#2/assist/
+// 同步完成与校验。GC 线程（gcThreadMain）归 Task 5——本任务周期一律由 mutator 同步完成
 // 互斥模型（spec §3）：GC 线程每步持锁，单对象扫描中途不释放；mutator 的屏障写、结构性变更、minor、STW 持锁
 #include "gc/gc_mark.h"
 
+#include <math.h>
 #include <stdlib.h>
 
 #include "common/common.h"
+#include "gc/gc_old.h"
+#include "gc/gc_sweep.h"
+#include "gc/gc_stats.h"
+#include "obj/obj_func.h"
+#include "plat/plat_time.h"
+
+#define GC_ASSIST_MAX_OBJECTS 256         // 单次 assist 对象数上限
+#define GC_MARK_BATCH 256                 // 每步对象数上限
+#define GC_MARK_BATCH_BYTES (16u * 1024u)  // 每步字节上限
+#define GC_STW2_MAX_QUEUE 4096            // STW#2 重扫后灰队列放弃阈
+#define GC_STW2_MAX_ABORTS 4              // STW#2 连续放弃上限
 
 void gcLock(MsVM* vm) {
-  MS_ASSERT(vm->heap->conc != NULL);
-  platMutexLock(&vm->heap->conc->lock);
+  GcConcurrent* c = vm->heap->conc;
+  MS_ASSERT(c != NULL);
+  ms_u64 self = platThreadId();
+  if ((ms_u64)platAtomicLoad(&c->lockOwner, memory_order_relaxed) == self) {
+    c->lockDepth++;  // 重入：持锁的 mutator 在嵌套路径再次取锁（minor 晋升期分配、锁区间内 STW）
+    return;
+  }
+  platMutexLock(&c->lock);  // 非 owner 读到陈旧值也无害：只会多等一次互斥量
+  platAtomicStore(&c->lockOwner, (ms_i64)self, memory_order_relaxed);
+  c->lockDepth = 1;
 }
 
 void gcUnlock(MsVM* vm) {
-  MS_ASSERT(vm->heap->conc != NULL);
-  platMutexUnlock(&vm->heap->conc->lock);
+  GcConcurrent* c = vm->heap->conc;
+  MS_ASSERT(c != NULL && (ms_u64)platAtomicLoad(&c->lockOwner, memory_order_relaxed) == platThreadId());
+  if (--c->lockDepth > 0) {
+    return;
+  }
+  platAtomicStore(&c->lockOwner, 0, memory_order_relaxed);
+  platMutexUnlock(&c->lock);
 }
 
 bool gcLockIfActive(MsVM* vm) {
@@ -39,6 +65,7 @@ void gcConcurrentEnsure(MsVM* vm) {
   MS_ASSERT(c != NULL);
   platMutexInit(&c->lock);
   platCondInit(&c->wake);
+  platAtomicInit(&c->lockOwner, 0);  // 原子对象显式初始化（calloc 零字节不构成 C11 原子初始化）
   heap->conc = c;
 }
 
@@ -62,4 +89,280 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
   free(c->visit);
   free(c);
   heap->conc = NULL;
+}
+
+// 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
+// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更 → 对旧值置色（置色在锁区间外进行：
+// 区间内只做结构变更）。置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
+
+void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
+  GcHeap* heap = vm->heap;
+  gcLock(vm);
+  gcShade(heap, *slot);   // Yuasa 删除：被覆写的旧值不失联
+  gcShade(heap, newVal);  // Dijkstra 插入：新值对黑宿主可见
+  *slot = newVal;         // 写入与 GC 线程的整对象扫描互斥（消除 16 字节 MsValue 撕裂读）
+  gcUnlock(vm);
+  gcCardMarkIfCross(heap, host, newVal);  // T026 标卡（区间表仅 mutator 改写：锁外安全）
+}
+
+void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
+  GcHeap* heap = vm->heap;
+  gcLock(vm);
+  gcShade(heap, *slot);
+  gcUnlock(vm);
+}
+
+// 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。
+// 加/解锁对同一稳定谓词求值（conc 仅在首次 major 置位、heapFree 清除），故无需回传加锁状态——
+// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）。
+// 代价：首次 major 之后阶段 OFF 时也取一次锁——GC 线程此时休眠，为无竞争锁；Push/Set/Put 单槽写不经本锁。
+// 纪律：锁区间内只做内存结构变更（无分配/无安全点），conc 在区间内无翻转窗口
+
+void gcWriteBarrierLock(MsVM* vm) {
+  if (vm->heap->conc != NULL) {  // 基础设施存在即加锁（阶段无关）：谓词在堆生命周期内稳定，加/解锁对称
+    gcLock(vm);
+  }
+}
+
+void gcWriteBarrierUnlock(MsVM* vm) {
+  if (vm->heap->conc != NULL) {
+    gcUnlock(vm);
+  }
+}
+
+void gcShade(GcHeap* heap, MsValue v) {
+  if (v.kind != MS_VAL_OBJ) {
+    return;
+  }
+  MsObj* obj = v.as.obj;
+  if ((obj->flags & MS_OBJ_MARK) != 0 || gcIsYoung(heap, obj)) {
+    return;  // 已置色 / young（major 不回收 young；其 old 目标由 STW#1 young 走查覆盖）
+  }
+  obj->flags |= MS_OBJ_MARK;
+  GcConcurrent* c = heap->conc;
+  if (c->markIdle) {  // 终止握手撤销：新工作入队即唤醒 GC 线程
+    c->markIdle = false;
+    platCondSignal(&c->wake);
+  }
+  MS_ARRAY_PUSH(c->gray, c->grayCount, c->grayCap, obj);
+}
+
+void gcBornOldNote(MsVM* vm, size_t bytes) {
+  GcHeap* heap = vm->heap;
+  if (heap->conc == NULL || !gcIsMarking(heap)) {
+    return;
+  }
+  GcConcurrent* c = heap->conc;
+  c->assistDebt += bytes;  // 按分配量分摊标记（23 §8）
+  c->markTotalEst += bytes;
+}
+
+// 对象扫描（持锁）：开放 upvalue 的 location 是 VM 栈槽——仅由 STW 根扫描覆盖，标记方不读
+static void gcScanObject(MsVM* vm, MsObj* obj) {
+  if (obj->type == MS_OBJ_UPVALUE) {
+    MsObjUpvalue* u = (MsObjUpvalue*)obj;
+    if (u->location != &u->closed) {
+      return;
+    }
+  }
+  gcMarkChildren(vm, obj);  // MARK 模式：gcMarkSlot → gcShade（young 目标跳过）
+}
+
+// 出栈扫描至多 maxObjects 个对象（字节预算 GC_MARK_BATCH_BYTES：单对象超限独占一步）；false = 队列已空
+static bool gcMarkStepLocked(MsVM* vm, int32_t maxObjects) {
+  GcConcurrent* c = vm->heap->conc;
+  if (c->grayCount == 0) {
+    return false;
+  }
+  size_t bytes = 0;
+  for (int32_t n = 0; n < maxObjects && c->grayCount > 0; n++) {
+    MsObj* obj = c->gray[--c->grayCount];
+    gcScanObject(vm, obj);
+    bytes += obj->size;
+    if (bytes >= GC_MARK_BATCH_BYTES) {
+      break;
+    }
+  }
+  c->markScannedBytes += bytes;
+  return true;
+}
+
+// perm 永不清扫：每周期全数置灰（对象头走查，不读字段），其子引用经扫描保活；STW#2 再走一遍补扫周期内新建者
+static void gcEnqueuePerm(GcHeap* heap) {
+  for (const GcBlock* blk = heap->permBlocks; blk != NULL; blk = blk->next) {
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump; obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      gcShade(heap, msValueObj(obj));
+    }
+  }
+}
+
+// young 走查（STW#1，持锁）：逐对象 markFn，仅给非 young 目标置色——覆盖"Young 对象独占引用的 old 对象"
+// （spec §5 基例；young 对象本身不置色：major 不回收 young）
+static void gcWalkYoung(MsVM* vm) {
+  GcHeap* heap = vm->heap;
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
+       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+    gcMarkChildren(vm, obj);
+  }
+}
+
+static void gcThreadStart(MsVM* vm) {
+  vm->heap->gcThreadOff = true;  // Task 4：GC 线程尚未接入——周期一律由 mutator 同步完成（Task 5 替换）
+}
+
+// assist（持锁，mutator；23 §8）：all = 排空（STW#2）；否则配额 = 欠账 × 剩余标记量 / (heapGoal − oldActive)，
+// 单次至多 GC_ASSIST_MAX_OBJECTS 个对象——比例随标记进度动态变化
+static void gcAssistLocked(MsVM* vm, bool all) {
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  ms_i64 t0 = platTimeMonotonicNs();
+  size_t active = gcOldActive(heap);
+  double headroom = (double)(heap->heapGoal > active ? heap->heapGoal - active : 1);  // 分母下限 1
+  ms_u64 remaining = c->markTotalEst > c->markScannedBytes ? c->markTotalEst - c->markScannedBytes : 0;
+  double quota = all ? HUGE_VAL : (double)c->assistDebt * (double)remaining / headroom;
+  c->assistDebt = 0;
+  ms_u64 before = c->markScannedBytes;
+  int32_t n = 0;
+  while (c->grayCount > 0 && (all || (n < GC_ASSIST_MAX_OBJECTS &&
+                                       (double)(c->markScannedBytes - before) < quota))) {
+    (void)gcMarkStepLocked(vm, 1);
+    n++;
+  }
+  heap->assistCount++;
+  heap->assistBytes += c->markScannedBytes - before;
+  heap->assistNs += (ms_u64)(platTimeMonotonicNs() - t0);
+}
+
+// STW#2（持锁，mutator）：重扫 roots + perm → 排空残余灰 → 统计 → 置 SWEEPING（清扫游标已备）。
+// false = 本次放弃（重扫后队列过长且放弃次数未满：保持 MARKING，GC 线程续跑，稍后重试）
+static bool gcStw2Locked(MsVM* vm) {
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  ms_i64 t0 = platTimeMonotonicNs();
+  gcMarkRoots(vm);
+  gcEnqueuePerm(heap);
+  if (!heap->gcThreadOff && c->grayCount > GC_STW2_MAX_QUEUE && c->stw2Aborts < GC_STW2_MAX_ABORTS) {
+    c->stw2Aborts++;
+    c->markIdle = false;
+    platCondSignal(&c->wake);
+    return false;
+  }
+  gcAssistLocked(vm, true);  // 排空残余灰（计入 assist 统计）
+  c->markIdle = true;
+  heap->majorCount++;  // 标记终止即计一次 major
+  ms_u64 stw2Ns = (ms_u64)(platTimeMonotonicNs() - t0);
+  gcStatSample(heap->stw2Ns, &heap->stw2Count, stw2Ns);
+  heap->majorNs += (c->lastStw1Ns + stw2Ns) / 1000u;  // major STW 总量（29 §4 口径）
+  platAtomicStore(&heap->phase, GC_PHASE_SWEEPING, memory_order_relaxed);
+  gcSweepBegin(vm);
+  platCondSignal(&c->wake);
+  return true;
+}
+
+void gcMajorStart(MsVM* vm) {  // STW#1（23-gc §4 阶段 1）
+  GcHeap* heap = vm->heap;
+  MS_ASSERT(gcPhaseLoad(heap) == GC_PHASE_OFF);
+  gcConcurrentEnsure(vm);
+  GcConcurrent* c = heap->conc;
+  gcLock(vm);
+  heap->collecting = true;
+  ms_i64 t0 = platTimeMonotonicNs();
+  c->grayCount = 0;
+  c->markIdle = false;
+  c->stw2Aborts = 0;
+  c->markScannedBytes = 0;
+  c->markTotalEst = gcOldActive(heap);
+  c->assistDebt = 0;
+  platAtomicStore(&heap->phase, GC_PHASE_MARKING, memory_order_relaxed);  // 先置位：gcMarkSlot 进入置色态
+  gcMarkRoots(vm);      // 固定 roots（栈/globals/upvalue 对象/IC/异常/模块表/intern）
+  gcEnqueuePerm(heap);
+  gcWalkYoung(vm);
+  gcThreadStart(vm);
+  platCondSignal(&c->wake);
+  c->lastStw1Ns = (ms_u64)(platTimeMonotonicNs() - t0);
+  gcStatSample(heap->stw1Ns, &heap->stw1Count, c->lastStw1Ns);
+  heap->collecting = false;
+  gcUnlock(vm);
+}
+
+void gcMajorSafepoint(MsVM* vm) {  // MARKING 期安全点（23-gc §6 握手）
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  gcLock(vm);
+  if (gcPhaseLoad(heap) == GC_PHASE_MARKING) {  // 持锁复核（GC 线程可推进阶段）
+    heap->collecting = true;
+    if (heap->gcThreadOff) {
+      // GC 线程停用：无人推进清扫——本安全点同步完成整个周期（STW#2 → 清扫全部 → finalize）
+      (void)gcStw2Locked(vm);
+      while (gcSweepStep(vm)) {
+      }
+      gcSweepFinalize(vm);
+    } else if (c->markIdle) {
+      (void)gcStw2Locked(vm);  // GC 线程已排空：STW#2（清扫交 GC 线程）
+    } else if (c->assistDebt > 0) {
+      gcMarkRoots(vm);  // 栈重扫：新入栈对象尽早置色，减小 STW#2
+      gcAssistLocked(vm, false);
+    }
+    heap->collecting = false;
+  }
+  gcUnlock(vm);
+}
+
+void gcMajorFinishMark(MsVM* vm) {  // 同步完成的 STW#2（不放弃）
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  gcLock(vm);
+  if (gcPhaseLoad(heap) == GC_PHASE_MARKING) {
+    heap->collecting = true;
+    c->stw2Aborts = GC_STW2_MAX_ABORTS;  // 同步路径必须排空
+    (void)gcStw2Locked(vm);
+    heap->collecting = false;
+  }
+  gcUnlock(vm);
+}
+
+void gcMajorFinish(MsVM* vm) {  // 同步完成：标记 → 清扫全部 → finalize（→ OFF）；无周期 no-op
+  GcHeap* heap = vm->heap;
+  if (heap->conc == NULL || gcPhaseLoad(heap) == GC_PHASE_OFF) {
+    return;
+  }
+  gcMajorFinishMark(vm);
+  gcLock(vm);
+  heap->collecting = true;
+  while (gcSweepStep(vm)) {
+  }
+  gcSweepFinalize(vm);
+  heap->collecting = false;
+  gcUnlock(vm);
+}
+
+void gcSetGcThreadEnabled(GcHeap* heap, bool enabled) {
+  heap->gcThreadOff = !enabled;
+}
+
+// 测试模式校验（spec §5）：标记完成后自 roots 遍历，返回"可达但未置色"的非 young 对象数（0 = 三色不变式成立）。
+// 以 MS_OBJ_VISIT 作访问位（独立访问队列：不污染灰队列与 MARK 位），结束清位
+int32_t gcDebugValidateMarks(MsVM* vm) {
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  MS_ASSERT(gcPhaseLoad(heap) != GC_PHASE_OFF);  // 须在标记完成、清扫开始前调用
+  gcLock(vm);
+  c->validating = true;
+  c->visitCount = 0;
+  gcMarkRoots(vm);
+  gcWalkYoung(vm);  // young→old 边由 STW#1 的 young 走查覆盖：一并校验（young 对象本身不入访问队列）
+  for (int32_t i = 0; i < c->visitCount; i++) {
+    gcScanObject(vm, c->visit[i]);  // validating 态：gcMarkSlot → gcVisitPush
+  }
+  int32_t bad = 0;
+  for (int32_t i = 0; i < c->visitCount; i++) {
+    MsObj* obj = c->visit[i];
+    if ((obj->flags & MS_OBJ_MARK) == 0) {
+      bad++;
+    }
+    obj->flags &= (ms_u8)~MS_OBJ_VISIT;
+  }
+  c->validating = false;
+  gcUnlock(vm);
+  return bad;
 }

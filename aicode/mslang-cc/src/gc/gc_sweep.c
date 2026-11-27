@@ -9,6 +9,7 @@
 #include "gc/card_table.h"
 #include "gc/gc_mark.h"
 #include "gc/gc_old.h"
+#include "obj/slab.h"
 
 #define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段授予）
 
@@ -24,6 +25,9 @@ void gcSweepBegin(MsVM* vm) {
   heap->sweepEnd = heap->oldTail != NULL ? heap->oldTail->bump : NULL;  // 尾块上界：其后对象为白且不扫
   heap->sweepCursor = heap->oldBlocks;
   heap->sweepPrev = NULL;
+  heap->sweepPermCursor = heap->permBlocks;  // old 链扫毕后依次：perm 清位 → slab arena 回池
+  heap->sweepPool = 0;
+  heap->sweepArena = heap->slabArena[0];
   heap->partialBlocks = NULL;  // free-list 随逐块清扫重建
   heap->releasedCount = 0;
   heap->sweepStartNs = platTimeMonotonicNs();
@@ -127,7 +131,26 @@ bool gcSweepStep(MsVM* vm) {
     }
     return true;
   }
-  return false;  // （Task 4：perm 清位与 slab arena 清理接入于此）
+  if (heap->sweepPermCursor != NULL) {  // perm 永不清扫：仅清标记位（下轮可重新置色）
+    GcBlock* blk = heap->sweepPermCursor;
+    heap->sweepPermCursor = blk->next;
+    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump; obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      obj->flags &= (ms_u8)~MS_OBJ_MARK;
+    }
+    return true;
+  }
+  while (heap->sweepPool < MS_SLAB_COUNT &&
+         (heap->slabChunk[heap->sweepPool] == 0 || heap->sweepArena == NULL)) {  // 跳过无 chunk 尺寸/已走完的池
+    heap->sweepPool++;
+    heap->sweepArena = heap->sweepPool < MS_SLAB_COUNT ? heap->slabArena[heap->sweepPool] : NULL;
+  }
+  if (heap->sweepPool >= MS_SLAB_COUNT) {
+    return false;  // 本周期清扫完
+  }
+  GcSlabArena* arena = heap->sweepArena;
+  heap->sweepArena = arena->next;
+  msSlabSweepArena(heap, heap->sweepPool, arena);
+  return true;
 }
 
 void gcSweepFinalize(MsVM* vm) {
@@ -225,7 +248,7 @@ void gcSealTailResidual(GcHeap* heap) {
     last->next = node;
   } else {
     tail->freeHead = node;
-    // 入 partial 链——除非它正是本清扫窗口尚未扫到的快照尾块：sweepRegular 重建其 free-list 后会自行入链，
+    // 入 partial 链——除非它正是本清扫窗口尚未扫到的快照尾块：sweepRegular 重建后（若有空闲段）自行入链，
     // 此处先入链即双重入链（nextPartial 成环 → gcFreeListTake 活锁）；其封口节点随重建丢弃，下一轮清扫回收
     if (heap->sweepCursor == NULL || tail != heap->sweepTail) {
       tail->nextPartial = heap->partialBlocks;

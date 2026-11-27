@@ -73,7 +73,6 @@ typedef struct GcHeap {
   size_t slabBytes;                          // slab arena 在用字节（oldActive 组成；回收对称递减）
   int32_t slabCount;                         // slab 在用 chunk 数（gcHeapObjCount 组成）
   GcMode mode;                 // 追踪模式（gcMarkSlot 分派；MARK=标记清除）
-  bool fullEvac;               // FORWARD 模式下是否疏散 old（full GC）
   struct GcRange* ranges;      // 地址区间注册表（T026 Task 5：块/arena 创建登记；gc/card_table.h 定义）
   int32_t rangeCount, rangeCap;
   MsObj*** pins;               // pin 修正表（native/测试跨 GC 持引用重定向）
@@ -83,7 +82,6 @@ typedef struct GcHeap {
   MsObj* cardScanOwner;        // 当前扫描宿主（粘性卡判定；root 阶段与 young 副本扫描恒 NULL）
   MsObj** sticky;              // 粘性卡宿主向量（minor 收尾清卡后重标；容量跨次复用）
   int32_t stickyCount, stickyCap;
-  struct GcBlock* deadBlocks;  // full 疏散期旧 old 链暂存（收尾释放幸存外整链）
   ms_u64 minorCount, majorCount, promotedBytes;
   ms_u64 minorNs[64];          // minor 耗时样本环（µs）
   int32_t minorNsCount;
@@ -101,6 +99,8 @@ typedef struct GcHeap {
   bool forceGc;               // 诊断开关：env MS_FORCE_GC——每安全点强制 full
   bool gcThreadOff;           // GC 线程停用：mutator 自行标记（单测确定性 / 线程创建失败降级）
   struct GcBlock *partialBlocks;                              // 有空闲段的已清扫块链（nextPartial）
+  // 封口守卫（gcSealTailResidual 的 tail == sweepTail 判定）的依据：游标非空期间 oldTail 只能是 sweepTail 或快照后新块——
+  // 尾块回退（sweepLarge）仅发生在处理 sweepTail 的那一步且同时清空游标
   struct GcBlock *sweepTail, *sweepCursor, *sweepPrev, *sweepPermCursor;  // 清扫快照与游标
   struct GcSlabArena* sweepArena;                             // slab 清扫游标（配合 sweepPool）
   ms_u8* sweepEnd;            // 尾块清扫上界（STW#2 时的 bump：之后分配的对象不被扫到）
@@ -155,13 +155,15 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
   }
 }
 
-// 混合写屏障慢路径与结构性变更锁：屏障执行写入——写入与 GC 线程扫描互斥，消除 MsValue（16 字节 tag+union）
-// 撕裂读。慢路径与锁暂以桩居 gc.c，Task 4/5 迁入 gc/gc_mark.c 填实
+// 混合写屏障慢路径（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，消除 MsValue
+//（16 字节 tag+union）撕裂读
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
 // 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。
 // 加/解锁对同一稳定谓词求值（conc 仅在首次 major 置位、heapFree 清除），故无需回传加锁状态——
-// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）
+// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）。
+// 代价：首次 major 之后阶段 OFF 时也取一次锁——GC 线程此时休眠，为无竞争锁；Push/Set/Put 单槽写不经本锁。
+// 纪律：锁区间内只做内存结构变更（无分配/无安全点），conc 在区间内无翻转窗口
 void gcWriteBarrierLock(MsVM* vm);
 void gcWriteBarrierUnlock(MsVM* vm);
 
@@ -178,8 +180,8 @@ static inline void msWriteBarrier(MsVM* vm, MsObj* host, MsValue* slot, MsValue 
 }
 
 // 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
-// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更（锁区间内不得调用本函数）→ 对旧值置色。
-// 置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
+// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更 → 对旧值置色（置色在锁区间外进行：
+// 区间内只做结构变更）。置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
 static inline void gcWriteBarrierRemove(MsVM* vm, MsValue* slot) {
   GcHeap* h = vm->heap;
   if (h->conc != NULL && slot->kind == MS_VAL_OBJ && gcIsMarking(h)) {
@@ -194,8 +196,8 @@ void gcSetMarkFn(MsObjType type, MarkChildrenFn fn);
 typedef void (*FreeDataFn)(MsObj* obj);
 // freeFn 注册扩展点：对象被 sweep/heapFree 释放前回调（释放对象内独立分配的数据，如 list items）
 void gcSetFreeFn(MsObjType type, FreeDataFn fn);
-// 模式分派追踪入口（T026）：MARK=标记清除（置 MARK 入灰队）；FORWARD=槽修正（gcForwardSlot，Task 6 实装）
-// 标记入口：root 扫描与已注册 markFn 共用（仅追踪 MS_VAL_OBJ）；仅限收集周期内调用（收集期外置 MARK 不入队会漏扫 children）
+// 模式分派追踪入口（T026）：MARK=标记清除（T027：major 周期 MARKING 期置色入并发灰队列）；FORWARD=槽修正（gcForwardSlot）
+// 标记入口：root 扫描与已注册 markFn 共用（仅追踪 MS_VAL_OBJ）；仅限收集周期内调用（无 major 周期时 MARK 模式不置色）
 // mutator 纪律：C 局部/held MsValue 不是 root——分配新对象前须先把既有引用落栈/全局，防分配-填充窗口期被回收
 // slot 为引用居所（栈槽/字段槽/表槽）——FORWARD 模式下原地改写为转发地址
 void gcMarkSlot(MsVM* vm, MsValue* slot);
@@ -214,18 +216,16 @@ void gcMarkRoots(MsVM* vm);
 void gcMarkChildren(MsVM* vm, MsObj* obj);
 // 类型 freeFn 分发（未注册 = 无独立数据；死对象/heapFree 释放前回调）
 void gcFreeData(MsObj* obj);
-// old/perm 块链逐对象 MARK 位清零（含 large 单对象块；full 收尾复用，gc.c 定义）
-void gcClearBlockMarks(const struct GcBlock* head);
 // pin 修正表（T026，23-gc §2）：跨 GC 持引用的 C 槽位注册，收集尾按转发指针重定向；
 // pins 非 root——对象存活性须另行保证（栈/全局/容器可达）
 void gcPinRegister(MsVM* vm, MsObj** pin);
 void gcPinUnregister(MsVM* vm, MsObj** pin);
-// 整堆回收（T026 里程碑 C 起为疏散式 full GC：gc/gc_young.c 定义）；runtime.gc() 全量路径归 T036
+// 整堆回收（T027 起：gcMinor + 同步标记-清扫 major 周期；gc/gc_young.c 定义）；runtime.gc() 全量路径归 T036
 void gcCollectAll(MsVM* vm);
-// 分配点 guard（msObjAlloc/msObjAllocPerm/msSlabAlloc 入口调；2026-11-24 裁决）：总字节
-// （young+old+perm+slab）≥ HEAP_MAX 或 oldActive（old+slab）≥ heapGoal → 仅置 gcPendingFull——
-// 分配点只记账不回收（C 调用方跨窗口持裸指针），由最近回边安全点 gcSafepoint 执行 full，
-// full 后总量仍 ≥ HEAP_MAX 即在该处置 OOM 错误槽。恒返回 false：guard 非 OOM 置槽点
+// 分配点 guard（msObjAlloc/msObjAllocPerm/msSlabAlloc 入口调；2026-11-24 裁决）：总量（空闲段不计）≥ HEAP_MAX
+// 或阶段 OFF 且 oldActive（old+slab）≥ heapGoal → 仅置 gcPendingFull——分配点只记账不回收（C 调用方跨窗口
+// 持裸指针），由最近回边安全点 gcSafepoint 处置：超 HEAP_MAX 则同步 full，full 后总量仍 ≥ HEAP_MAX 即在该处
+// 置 OOM 错误槽；否则启动 major 周期（STW#1）。恒返回 false：guard 非 OOM 置槽点
 //（返回值保留给未来分配点即时失败）；未超限时不干预分配（与既有无关错误槽解耦，legacy 语义）
 bool msVmAllocGuard(MsVM* vm);
 // 安全点（T026 触发裁决）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。

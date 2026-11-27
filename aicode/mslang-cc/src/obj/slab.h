@@ -1,5 +1,5 @@
 // slab 对象池（T022 → T026 arena 化）：Upvalue/BoundMethod/Iterator 定长 chunk 居 64KB arena
-// （old 性质，不复制）；free-list 同址复用 + 尾 arena bump；死 chunk 经 sweep 入池（msSlabSweep）
+// （old 性质，不复制）；free-list 同址复用 + 尾 arena bump；死 chunk 经 major 清扫入池（msSlabSweepArena）
 #ifndef INCLUDE_MS_OBJ_SLAB_H_
 #define INCLUDE_MS_OBJ_SLAB_H_
 
@@ -14,7 +14,7 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size);
 bool msSlabRecycle(GcHeap* heap, MsObj* obj);
 // chunk 定长尺寸注册 + arena 链头清零（gcHeapInit 调用；尺寸取池类 sizeof 编译期来源）
 void gcSlabInit(GcHeap* heap);
-// gcCollectAll 的 arena sweep 面：in-use 未标记且非永久的 chunk 回收入池（与链表 sweep 同语义）
-void msSlabSweep(GcHeap* heap);
+// major 清扫的 arena 面：在用未置色且非永久的 chunk 回收入池（gcSweepStep 每步一个 arena，调用方持 GC 锁）
+void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a);
 
 #endif  // INCLUDE_MS_OBJ_SLAB_H_

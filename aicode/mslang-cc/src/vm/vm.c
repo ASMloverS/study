@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "gc/gc_stats.h"
 #include "gc/gc_young.h"
 #include "module/module.h"
 #include "obj/obj_bigint.h"
@@ -165,6 +166,15 @@ void msVmFree(MsVM* vm) {
               (unsigned long long)gcMinorPercentile(vm->heap, 0.5),
               (unsigned long long)gcMinorPercentile(vm->heap, 0.99));
       fprintf(stderr, "gc: major total=%lluus\n", (unsigned long long)vm->heap->majorNs);
+      // T027 major 统计（29 §4：STW 两段分位；assist / 清扫 / 存活）
+      fprintf(stderr, "gc: major=%llu stw1 p50=%lluus p99=%lluus stw2 p50=%lluus p99=%lluus\n",
+              (unsigned long long)vm->heap->majorCount, (unsigned long long)gcStwPercentile(vm->heap, 1, 0.5),
+              (unsigned long long)gcStwPercentile(vm->heap, 1, 0.99),
+              (unsigned long long)gcStwPercentile(vm->heap, 2, 0.5),
+              (unsigned long long)gcStwPercentile(vm->heap, 2, 0.99));
+      fprintf(stderr, "gc: major assist=%llu sweep=%lluus live=%llu\n",
+              (unsigned long long)vm->heap->assistCount, (unsigned long long)(vm->heap->sweepNs / 1000u),
+              (unsigned long long)vm->heap->majorLiveBytes);
     }
   }
 #endif

@@ -1,12 +1,13 @@
 // slab 池实现（T022，22 §9 → T026 arena 化）：{type, size} → 池类静态注册表（尺寸编译期常量）
 // 池对象居 64KB arena 定长 chunk（old 性质，永不复制）；回收洞经 free-list 同址复用，不经 bump；
-// arena 整体由 gcHeapFree 释放；死 chunk 回收仅经 full GC 的 msSlabSweep（minor 不置 MARK）
+// arena 整体由 gcHeapFree 释放；死 chunk 回收仅经 major 清扫的 msSlabSweepArena（minor 不置色）
 #include "obj/slab.h"
 
 #include <string.h>
 
 #include "common/common.h"
 #include "gc/card_table.h"
+#include "gc/gc_mark.h"
 #include "obj/obj_func.h"
 #include "obj/obj_iter.h"
 #include "obj/obj_list.h"
@@ -145,11 +146,12 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     heap->slabMalloc[pool]++;  // 新 chunk（沿用"池空新块"逐对象计数口径）
   }
   obj->type = (ms_u8)type;
-  obj->flags = 0;
+  obj->flags = gcBornFlags(heap);  // T027 分配色（spec §5）：MARKING 期诞生即黑
   obj->size = chunkSize;  // 定长（枚举按 slabChunk 步进，size 仅供记账对称）
   // T026：arena 为 old 性质，永不复制；四计数汇总口径（slabBytes/slabCount 即总量组成）
   heap->slabBytes += chunkSize;
   heap->slabCount++;
+  gcBornOldNote(vm, chunkSize);
   return obj;
 }
 
@@ -171,27 +173,20 @@ bool msSlabRecycle(GcHeap* heap, MsObj* obj) {
   return true;
 }
 
-// gcCollectAll（full 疏散）的 arena sweep 面：in-use 未标记（full 追踪置 MARK）且非永久 → 入池；
-// slabOff：清 in-use 收口记账但不入池（防下轮重复判死）。池类均无 freeFn。
-// minor 不得调用（FORWARD 模式不置 MARK，全量回收会误判活 chunk）
-void msSlabSweep(GcHeap* heap) {
-  for (int p = 0; p < MS_SLAB_COUNT; p++) {
-    size_t chunkSize = heap->slabChunk[p];
-    for (GcSlabArena* a = heap->slabArena[p]; a != NULL; a = a->next) {
-      ms_u8* data = arenaData(a);
-      for (int32_t i = 0; i < a->chunkCount; i++) {
-        if (!chunkInUse(a, i)) {
-          continue;  // free-list 回收洞 / 未发 chunk：无有效对象头可判
-        }
-        MsObj* obj = (MsObj*)(data + (size_t)i * chunkSize);
-        // T027 备忘：本位保活按 flag 判定（生产 slab 池类永不经 perm 路由，位恒零——合成对象测试面）；
-        // 与 from-space 专用保身裁决的位永生残余不一致点，届时统一为居所门控
-        if (obj->flags & (MS_OBJ_MARK | MS_OBJ_PERMANENT)) {
-          obj->flags &= (ms_u8)~MS_OBJ_MARK;
-        } else {
-          chunkRetire(heap, (MsSlabPool)p, a, i, obj);
-        }
-      }
+// major 清扫的 arena 面（gc/gc_sweep.c 每步一个 arena，调用方持 GC 锁）：在用未置色且非永久的 chunk 回收入池
+// （幸存 chunk 的 MARK 位随清扫清除）；池类均无 freeFn。minor 不得调用（FORWARD 模式不置色，会误判活 chunk）
+void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a) {
+  size_t chunkSize = heap->slabChunk[pool];
+  ms_u8* data = arenaData(a);
+  for (int32_t i = 0; i < a->chunkCount; i++) {
+    if (!chunkInUse(a, i)) {
+      continue;  // free-list 回收洞 / 未发 chunk：无有效对象头可判
+    }
+    MsObj* obj = (MsObj*)(data + (size_t)i * chunkSize);
+    if (obj->flags & (MS_OBJ_MARK | MS_OBJ_PERMANENT)) {
+      obj->flags &= (ms_u8)~MS_OBJ_MARK;
+    } else {
+      chunkRetire(heap, (MsSlabPool)pool, a, i, obj);
     }
   }
 }

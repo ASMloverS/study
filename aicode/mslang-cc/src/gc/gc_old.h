@@ -22,7 +22,6 @@ typedef struct GcBlock {
   MsObj* freeHead;              // T027 地址有序空闲段单链（节点 = MsObj 头：size 段长、next 后继、MS_OBJ_FREE）
   size_t freeBytes;             // 空闲段总字节
   struct GcBlock* nextPartial;  // partialBlocks 链（freeBytes > 0 的已清扫/已封口块）
-  bool live;  // T026 full 疏散：large 块存活标记（引用经脏卡/roots 触达即置位；死块整释）
 } GcBlock;
 
 MsObj* gcOldAlloc(MsVM* vm, size_t size);                    // 尾块不足→新块；晋升/young 溢出目的地

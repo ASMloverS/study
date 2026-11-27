@@ -123,9 +123,9 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
   size_t size16 = align16(size);
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
+  bool lk = gcLockIfActive(vm);  // 追加与清扫步的 perm 清位走查互斥（permTail/bump 读写）；函数内无嵌套取锁
   bool oversize = size16 > MS_OLD_BLOCK;
-  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump：不回收不释放；
-                                                            //  Task 4 起清扫步仅清其标记位——届时追加须持锁）
+  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump：不回收不释放）
     chainAppend(&heap->permBlocks, &heap->permTail, blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, true));
   }
   MsObj* obj = blockBump(heap->permTail, size16);
@@ -134,6 +134,7 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
   obj->type = (ms_u8)type;
   obj->flags = MS_OBJ_PERMANENT;
   obj->next = NULL;
+  gcUnlockIfActive(vm, lk);
   return obj;
 }
 

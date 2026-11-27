@@ -7,7 +7,9 @@
 
 #include "gc/card_table.h"
 #include "gc/gc.h"
+#include "gc/gc_mark.h"
 #include "gc/gc_old.h"
+#include "gc/gc_sweep.h"
 #include "gc/gc_young.h"
 #include "obj/obj_class.h"
 #include "obj/obj_func.h"
@@ -365,12 +367,13 @@ TEST(largeTupleBornOldTracksYoungRefs) {  // T026 回归：大对象（>32KB）�
   msVmFree(&vm);
 }
 
-// ---- full 疏散式整堆回收（T026 里程碑 C）----
+// ---- 整堆回收（T027 起：minor + 同步标记-清扫 major）----
 
-TEST(fullEvacReclaimsOldGarbage) {  // old 垃圾整释：oldBytes 回落、幸存者换址、FORWARDED 金丝雀、
-  MsVM vm;                          // heapGoal 按存活重算（≠ SIZE_MAX）
+TEST(majorSweepReclaimsOldGarbage) {  // T027：old 垃圾经标记-清扫出账（非移动）；幸存者同址；heapGoal 重算
+  MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);  // 确定性：同步完成
   GcHeap* h = vm.heap;
   vm.stack = malloc(sizeof(MsValue) * 3);
   vm.stackTop = 3;
@@ -383,33 +386,27 @@ TEST(fullEvacReclaimsOldGarbage) {  // old 垃圾整释：oldBytes 回落、幸�
   gcMinor(&vm);  // 两轮存活 → 晋升 old（age2）
   MsObj* keepOld = vm.stack[0].as.obj;
   EXPECT(ctx, !gcIsYoung(h, keepOld) && gcRangeFind(h, (ms_u8*)keepOld) != NULL);
-  size_t oldAfterPromo = h->oldBytes;
-  EXPECT(ctx, oldAfterPromo > 0);
   for (int i = 0; i < 5; i++) {  // 制造 old 垃圾：逐个 root→晋升→失根
     TestNode* junk = youngNode(&vm, (ms_u64)(0x100 + i));
     vm.stack[1] = msValueObj(&junk->head);
     gcMinor(&vm);
     gcMinor(&vm);
     EXPECT(ctx, !gcIsYoung(h, vm.stack[1].as.obj));
-    vm.stack[1] = msValueNil();  // 失根：old 垃圾（旧实现永不回收）
+    vm.stack[1] = msValueNil();  // 失根：old 垃圾
   }
-  size_t oldBefore = h->oldBytes;
-  EXPECT(ctx, oldBefore > oldAfterPromo);
-  TestNode* yng = youngNode(&vm, 0x77);  // young 幸存者（root）：full 全量晋升（promote-all）
+  size_t activeBefore = gcOldActive(h);
+  TestNode* yng = youngNode(&vm, 0x77);  // young 幸存者（root）：full 的 minor 复制（age1 仍 young）
   vm.stack[2] = msValueObj(&yng->head);
   gcCollectAll(&vm);
-  EXPECT(ctx, h->oldBytes < oldBefore);               // old 垃圾整释（疏散后仅幸存者入账）
-  EXPECT(ctx, h->oldBytes >= nodeSize());             // 幸存者在账
-  EXPECT(ctx, h->heapGoal != SIZE_MAX);               // pacer 已按存活激活
-  EXPECT(ctx, h->heapGoal >= (size_t)((double)h->oldBytes * h->goalRatio));  // 下限即本轮存活口径
-  MsObj* keepNow = vm.stack[0].as.obj;                // root 槽重取（疏散换址）
-  EXPECT(ctx, keepNow != keepOld);                    // 常规 old 幸存者地址改变（复制疏散）
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)keepNow) != NULL);
-  EXPECT_EQ(ctx, 0xA1, (long long)((TestNode*)keepNow)->magic);  // 误拷/漏拷即失败
-  // old 原件居 dead 链随块释放（post-return 读即 UAF）：其转发正确性经槽修正链自证（上方
-  // root 槽即转发结果）；FORWARDED 金丝雀改验 young 原件（半空间不即弃，头可读）
+  EXPECT(ctx, gcOldActive(h) < activeBefore);   // old 垃圾出账（空闲段不计入 oldActive）
+  EXPECT(ctx, h->oldFree > 0 || h->oldBytes < activeBefore);
+  EXPECT(ctx, h->heapGoal != SIZE_MAX);         // pacer 已按存活重算
+  EXPECT(ctx, h->heapGoal >= gcOldActive(h));
+  MsObj* keepNow = vm.stack[0].as.obj;
+  EXPECT(ctx, keepNow == keepOld);              // 非移动：幸存者原址
+  EXPECT_EQ(ctx, 0xA1, (long long)((TestNode*)keepNow)->magic);  // 误扫/漏扫即失败
   MsObj* yngNow = vm.stack[2].as.obj;
-  EXPECT(ctx, yngNow != &yng->head && !gcIsYoung(h, yngNow));  // promote-all：换址入 old
+  EXPECT(ctx, yngNow != &yng->head && gcIsYoung(h, yngNow));  // young 幸存者经 minor 复制
   EXPECT_EQ(ctx, 0x77, (long long)((TestNode*)yngNow)->magic);
   EXPECT(ctx, (yng->head.flags & MS_OBJ_FORWARDED) != 0 && yng->head.next == yngNow);  // 转发金丝雀
   EXPECT(ctx, !vm.hasError);
@@ -419,7 +416,7 @@ TEST(fullEvacReclaimsOldGarbage) {  // old 垃圾整释：oldBytes 回落、幸�
   msVmFree(&vm);
 }
 
-TEST(largeBlockSurvivalAndFree) {  // 有根大对象：同址存活（块回挂）；失根大对象：整块释放（oldBytes 回落）
+TEST(largeBlockSurvivalAndFree) {  // 有根大对象：同址存活（置色存活）；失根大对象：整块释放（oldBytes 回落）
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
@@ -449,9 +446,9 @@ TEST(largeBlockSurvivalAndFree) {  // 有根大对象：同址存活（块回挂
   vm.stackTop = 1;  // drop 失根：大对象死面
   gcCollectAll(&vm);
   MsObjTuple* keepNow = (MsObjTuple*)vm.stack[0].as.obj;
-  EXPECT(ctx, keepNow == keep);                    // large 幸存不复制：原址（块 live 回挂）
+  EXPECT(ctx, keepNow == keep);                    // large 幸存不复制：原址（置色存活，块不摘链）
   EXPECT(ctx, h->oldBytes < before);               // 失根大块整释（> 32KB 出账）
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)keepNow) != NULL);  // 回挂块区间重登记命中
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)keepNow) != NULL);  // 幸存块区间命中（清扫器不改写区间注册表）
   EXPECT(ctx, keepNow->items[0].as.i == 0 && keepNow->items[n - 1].as.i == (ms_i64)(n - 1));  // 载荷完好
   free(vm.stack);
   vm.stack = NULL;
@@ -480,7 +477,7 @@ TEST(icKeysStableAcrossFull) {  // perm 路由稳定面：intern 串/Shape/Class
   EXPECT(ctx, (void*)msInternBytes(&vm, "stable", 6) == sAddr);  // 再 intern 同址（表 ⊆ perm 不动）
   EXPECT(ctx, (void*)klass == klassAddr && (void*)klass->seed == seedAddr);  // perm 不动：原址原指
   EXPECT(ctx, ((MsObj*)shapeAddr)->type == MS_OBJ_SHAPE);  // shape 原址原物（perm 块头未动）
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)sAddr) != NULL);       // perm 块区间重登记命中
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)sAddr) != NULL);       // perm 块区间命中
   EXPECT(ctx, gcRangeFind(h, (ms_u8*)shapeAddr) != NULL);
   EXPECT(ctx, gcRangeFind(h, (ms_u8*)klassAddr) != NULL);
   EXPECT(ctx, klass->seed != NULL && klass->methods != NULL);  // 块内容可读（误释放即堆损坏）
@@ -488,18 +485,18 @@ TEST(icKeysStableAcrossFull) {  // perm 路由稳定面：intern 串/Shape/Class
   msVmFree(&vm);
 }
 
-TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPendingFull → 安全点 full（majorCount 递增）
-  setEnv("MS_GC_STRESS", "");  // 受控非 stress（诊断门跳过 gcPendingFull 消费——安全点 full 分支须可达）
+TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPendingFull → 安全点启动 major 周期 → 同步完成计数
+  setEnv("MS_GC_STRESS", "");  // 受控非 stress（诊断门不消费 gcPendingFull）
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
-  gcCollectAll(&vm);  // 先行 full：heapGoal 离开 SIZE_MAX（此后手工微阈构造触发线）
+  gcCollectAll(&vm);  // 先行 full：heapGoal 离开 SIZE_MAX
   ms_u64 majors = h->majorCount;
   EXPECT(ctx, majors >= 1);
-  h->heapGoal = 1024;  // 手工微阈：slab 在用字节越过即触发（构造：full 后重置 pacing 触发线）
+  h->heapGoal = 1024;  // 手工微阈：slab 在用字节越过即触发
   h->gcPendingFull = false;
   int spins = 0;
-  while (!h->gcPendingFull && spins++ < 1000) {  // guard 路径分配 old-active（slab chunk 计入）
+  while (!h->gcPendingFull && spins++ < 1000) {
     MsObj* u = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
     EXPECT(ctx, u != NULL);
     if (u == NULL) {
@@ -508,8 +505,10 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
   }
   EXPECT(ctx, h->gcPendingFull);  // oldActive（old+slab）≥ heapGoal 经 guard 置位
   EXPECT_EQ(ctx, (long long)majors, (long long)h->majorCount);  // 分配点只记账不回收
-  gcSafepoint(&vm);  // 安全点消费：full 执行
+  gcSafepoint(&vm);      // 安全点：STW#1 启动周期
+  gcMajorFinish(&vm);    // 同步完成（单测不依赖 GC 线程时序）
   EXPECT_EQ(ctx, (long long)(majors + 1), (long long)h->majorCount);
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
   EXPECT(ctx, !h->gcPendingFull);
   EXPECT(ctx, !vm.hasError);  // 微阈的是 goal 非 HEAP_MAX：不触 OOM
   msVmFree(&vm);
@@ -558,7 +557,7 @@ TEST(heapMaxOom) {  // HEAP_MAX 强制：full 后仍超 → 安全点置 OOM 槽
   msVmFree(&vm);
 }
 
-TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注册表重建（perm/幸存 old/slab 区间命中）
+TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 区间注册表（perm/幸存 old/slab 区间命中；T027 清扫器不改写注册表）
   MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
@@ -571,7 +570,7 @@ TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注�
   TestNode* survivor = youngNode(&vm, 9);
   vm.stack[0] = msValueObj(&survivor->head);
   gcMinor(&vm);
-  gcMinor(&vm);  // 晋升 old（full 后疏散换址）
+  gcMinor(&vm);  // 晋升 old（T027 起非移动）
   MsObj* u = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
   EXPECT(ctx, u != NULL);
   if (u != NULL) {
@@ -589,10 +588,10 @@ TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注�
   EXPECT(ctx, gcCardDirtyCount(h) >= 1);
   gcCollectAll(&vm);
   EXPECT_EQ(ctx, 0, (long long)gcCardDirtyCount(h));                    // 清卡归零
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)permKey) != NULL);                 // perm 重登记
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)vm.stack[0].as.obj) != NULL);      // 疏散幸存 old 重登记
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)permKey) != NULL);                 // perm 区间命中
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)vm.stack[0].as.obj) != NULL);      // 幸存 old 区间命中（非移动）
   if (u != NULL) {
-    EXPECT(ctx, gcRangeFind(h, (ms_u8*)vm.stack[1].as.obj) != NULL);    // slab arena 重登记（槽不变址）
+    EXPECT(ctx, gcRangeFind(h, (ms_u8*)vm.stack[1].as.obj) != NULL);    // slab arena 区间命中（槽不变址）
     EXPECT(ctx, vm.stack[1].as.obj == u);
   }
   EXPECT_EQ(ctx, 9, (long long)((TestNode*)vm.stack[0].as.obj)->magic);  // 幸存者载荷完好
@@ -604,8 +603,8 @@ TEST(fullKeepsCardsConsistent) {  // full 收尾一致性：清卡归零 + 注�
 
 // ---- 复审修正回归（里程碑 C review）----
 
-TEST(largeSurvivesOneFullNotTwo) {  // 复审 Fix 1：large 块 live 位跨 full 残留 → 死块被无条件
-  MsVM vm;                          // 回挂（≥32KB 永久泄漏 + freeFn 永不执行）；回挂时须复位
+TEST(largeSurvivesOneFullNotTwo) {  // 复审 Fix 1 回归面：large 块一轮有根存活、二轮失根即整释（T026 疏散时代的
+  MsVM vm;                          // "live 位残留 → 死块回挂泄漏"缺陷，在标记-清扫下保持同一断言面）
   msVmInit(&vm);
   GcHeap* h = vm.heap;
   vm.stack = malloc(sizeof(MsValue));
@@ -622,27 +621,28 @@ TEST(largeSurvivesOneFullNotTwo) {  // 复审 Fix 1：large 块 live 位跨 full
     return;
   }
   vm.stack[0] = msValueObj(&big->head);
-  gcCollectAll(&vm);  // full #1：有根 → live 置位 → 原址回挂（回挂点复位 live）
+  gcCollectAll(&vm);  // full #1：有根 → 置色存活 → 原址（非移动）
   EXPECT(ctx, vm.stack[0].as.obj == &big->head);  // 原址存活（large 不复制）
   EXPECT(ctx, gcRangeFind(h, (ms_u8*)big) != NULL);
   size_t afterFirst = h->oldBytes;
   EXPECT(ctx, afterFirst >= (size_t)big->head.size);
   vm.stackTop = 0;      // 失根：large 死面
   size_t bigSize = big->head.size;  // 先存尺寸（full 后原块释放：旧址读即 UAF）
-  gcCollectAll(&vm);    // full #2：残留 live 位即无条件回挂泄漏（复位后正确整释）
+  gcCollectAll(&vm);    // full #2：失根 → 整块摘链释放
   EXPECT_EQ(ctx, 2, (long long)h->majorCount);
   EXPECT(ctx, afterFirst - h->oldBytes >= bigSize);       // 至少让出大块尺寸
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)big) == NULL);  // 注册表重建后旧地址未命中（勿解引用：块已释放）
+  EXPECT(ctx, gcRangeFind(h, (ms_u8*)big) == NULL);  // finalize 后旧地址未命中（勿解引用：块已释放）
   free(vm.stack);
   vm.stack = NULL;
   vm.stackTop = 0;
   msVmFree(&vm);
 }
 
-TEST(permBitOldChainEvacuates) {  // 复审 Fix 2：PERMANENT 位而居 old 链（非 perm 链）——full 疏散
-  MsVM vm;                       // 复制随槽重定向（旧缺陷：MARK 锁存 + 块整释 → 槽悬垂）；失根即死
+TEST(permBitOldChainFollowsReachability) {  // PERMANENT 位而居 old 链（非 perm 链）：随可达性回收（obj.h 居所门控）
+  MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);
   GcHeap* h = vm.heap;
   vm.stack = malloc(sizeof(MsValue));
   vm.stackTop = 1;
@@ -652,19 +652,17 @@ TEST(permBitOldChainEvacuates) {  // 复审 Fix 2：PERMANENT 位而居 old 链�
   gcMinor(&vm);
   gcMinor(&vm);  // 两轮存活晋升 old：PERMANENT 位经 gcCopyOf 携带（obj.h 契约）
   MsObj* oldAddr = vm.stack[0].as.obj;
-  EXPECT(ctx, !gcIsYoung(h, oldAddr));                       // 居 old 链
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)oldAddr) != NULL);
-  EXPECT(ctx, oldAddr->flags & MS_OBJ_PERMANENT);            // 位仍在（非 perm 链居所）
-  gcCollectAll(&vm);  // 有根：门控分支——疏散复制（非锁存不动）
-  MsObj* evac = vm.stack[0].as.obj;  // root 槽重取
-  EXPECT(ctx, evac != oldAddr);                             // 换址（疏散，非 MARK 锁存）
-  EXPECT(ctx, evac->flags & MS_OBJ_PERMANENT);              // 位跨疏散携带
-  EXPECT(ctx, gcRangeFind(h, (ms_u8*)evac) != NULL);        // 新址 old 块（勿读 oldAddr：死链已释放）
-  EXPECT_EQ(ctx, 0x5EED, (long long)((TestNode*)evac)->magic);
-  vm.stackTop = 0;  // 失根：保身仅限 from-space（young）——old 链死面无此优待
+  EXPECT(ctx, !gcIsYoung(h, oldAddr) && gcRangeFind(h, (ms_u8*)oldAddr) != NULL);
+  EXPECT(ctx, oldAddr->flags & MS_OBJ_PERMANENT);
+  gcCollectAll(&vm);  // 有根：存活（非移动——同址）
+  MsObj* surv = vm.stack[0].as.obj;
+  EXPECT(ctx, surv == oldAddr);
+  EXPECT(ctx, surv->flags & MS_OBJ_PERMANENT);
+  EXPECT_EQ(ctx, 0x5EED, (long long)((TestNode*)surv)->magic);
+  vm.stackTop = 0;    // 失根：保身仅限 from-space（young）——old 链死面无此优待
   gcCollectAll(&vm);
-  EXPECT_EQ(ctx, 0, (long long)h->oldCount);  // 回收（残留即泄漏）
-  EXPECT_EQ(ctx, 0, (long long)h->oldBytes);
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);      // 回收（残留即泄漏）
+  EXPECT_EQ(ctx, 0, (long long)gcOldActive(h));   // 占位成为空闲段
   free(vm.stack);
   vm.stack = NULL;
   vm.stackTop = 0;
@@ -724,14 +722,14 @@ int main(int argc, char** argv) {
       promoteAfterTwo,
       barrierCrossGen,
       largeTupleBornOldTracksYoungRefs,
-      fullEvacReclaimsOldGarbage,
+      majorSweepReclaimsOldGarbage,
       largeBlockSurvivalAndFree,
       icKeysStableAcrossFull,
       heapGoalTriggersPendingFull,
       heapMaxOom,
       fullKeepsCardsConsistent,
       largeSurvivesOneFullNotTwo,
-      permBitOldChainEvacuates,
+      permBitOldChainFollowsReachability,
       safepointOomSyncsErrLine,
       statsLinesShape,
   };

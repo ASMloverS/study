@@ -87,6 +87,8 @@ void platCondSignal(PlatCond* c) { WakeConditionVariable(&c->cond); }
 
 void platCondBroadcast(PlatCond* c) { WakeAllConditionVariable(&c->cond); }
 
+ms_u64 platThreadId(void) { return (ms_u64)GetCurrentThreadId(); }
+
 #else
 
 struct PlatThread {
@@ -152,5 +154,7 @@ void platCondWait(PlatCond* c, PlatMutex* m) { pthread_cond_wait(&c->cond, &m->m
 void platCondSignal(PlatCond* c) { pthread_cond_signal(&c->cond); }
 
 void platCondBroadcast(PlatCond* c) { pthread_cond_broadcast(&c->cond); }
+
+ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // 左移保非 0 且单射
 
 #endif

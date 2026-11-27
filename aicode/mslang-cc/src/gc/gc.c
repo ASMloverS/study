@@ -14,6 +14,7 @@
 #include "gc/card_table.h"
 #include "gc/gc_mark.h"
 #include "gc/gc_old.h"
+#include "gc/gc_sweep.h"
 #include "gc/gc_young.h"
 #include "module/module.h"
 #include "obj/obj_func.h"
@@ -121,7 +122,6 @@ void gcHeapInit(GcHeap* heap) {
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
   heap->oldCount = heap->permCount = heap->slabCount = 0;
   heap->mode = GC_MARK;  // 收集期外恒 MARK（收集入口置 FORWARD）
-  heap->fullEvac = false;
   heap->ranges = NULL;  // T026：区间注册表空基（块/arena 创建时登记）
   heap->rangeCount = heap->rangeCap = 0;
   heap->pins = NULL;
@@ -131,7 +131,6 @@ void gcHeapInit(GcHeap* heap) {
   heap->cardScanOwner = NULL;  // 扫描宿主（收集期外恒 NULL）
   heap->sticky = NULL;         // 粘性卡宿主向量（容量跨次复用）
   heap->stickyCount = heap->stickyCap = 0;
-  heap->deadBlocks = NULL;     // full 疏散期旧 old 链暂存
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
   heap->minorNsCount = 0;
@@ -163,20 +162,6 @@ static void blocksFreeData(const GcBlock* head) {
         continue;  // T027 空闲节点非对象（段首 size 覆盖整段）
       }
       gcFreeData(obj);
-    }
-  }
-}
-
-// MARK 位清零走查（full 收集收尾复用；含 large 单对象块）
-void gcClearBlockMarks(const GcBlock* head) {
-  for (const GcBlock* blk = head; blk != NULL; blk = blk->next) {
-    if (blk->large) {
-      ((MsObj*)blk->base)->flags &= (ms_u8)~MS_OBJ_MARK;
-      continue;
-    }
-    for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
-         obj = (MsObj*)((ms_u8*)obj + obj->size)) {
-      obj->flags &= (ms_u8)~MS_OBJ_MARK;
     }
   }
 }
@@ -228,7 +213,6 @@ void gcHeapFree(GcHeap* heap) {
   heap->oldBytes = heap->permBytes = heap->slabBytes = 0;
   heap->oldCount = heap->permCount = heap->slabCount = 0;
   heap->mode = GC_MARK;
-  heap->fullEvac = false;
   heap->gcPending = heap->gcPendingFull = false;
   free(heap->pins);  // pin 修正表（槽位属调用方，仅释放数组）
   heap->pins = NULL;
@@ -239,7 +223,6 @@ void gcHeapFree(GcHeap* heap) {
   heap->cardScanOwner = NULL;
   heap->toBase = heap->toBump = heap->toLimit = NULL;
   heap->toCount = 0;
-  heap->deadBlocks = NULL;
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
   heap->majorNs = 0;
@@ -255,7 +238,7 @@ void gcHeapFree(GcHeap* heap) {
 
 size_t gcHeapBytes(const MsVM* vm) {
   const GcHeap* h = vm->heap;
-  return h->youngBytes + h->oldBytes + h->permBytes + h->slabBytes;  // 四计数汇总（T026 §1）
+  return h->youngBytes + (h->oldBytes - h->oldFree) + h->permBytes + h->slabBytes;  // 空闲段不计入"在用"
 }
 
 int32_t gcHeapObjCount(const MsVM* vm) {
@@ -265,6 +248,17 @@ int32_t gcHeapObjCount(const MsVM* vm) {
 
 // ---- 标记清除（root = 栈 + 全局表；模块帧值栈即整个栈，无 native 帧）----
 
+// 校验访问队列入队（gcDebugValidateMarks；持锁）：young 不入队（其 old 目标经 young 走查校验）
+static void gcVisitPush(MsVM* vm, MsObj* obj) {
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  if (gcIsYoung(heap, obj) || (obj->flags & MS_OBJ_VISIT) != 0) {
+    return;
+  }
+  obj->flags |= MS_OBJ_VISIT;
+  MS_ARRAY_PUSH(c->visit, c->visitCount, c->visitCap, obj);
+}
+
 // 模式分派追踪入口（T026）：MARK=标记清除；FORWARD=槽修正（gcForwardSlot，gc_young.c 实装）
 void gcMarkSlot(MsVM* vm, MsValue* slot) {
   if (slot->kind != MS_VAL_OBJ) {
@@ -272,15 +266,19 @@ void gcMarkSlot(MsVM* vm, MsValue* slot) {
   }
   GcHeap* heap = vm->heap;
   if (heap->mode == GC_FORWARD) {
-    gcForwardSlot(vm, slot);  // 收集期热路径：槽修正（young 复制/转发、old 疏散重定向）
+    gcForwardSlot(vm, slot);  // 收集期热路径：槽修正（young 复制/转发）
     return;
+  }
+  GcConcurrent* c = heap->conc;
+  if (c == NULL || (!c->validating && !gcIsMarking(heap))) {
+    return;  // 无 major 周期：MARK 模式不置色（minor/full 的 FORWARD 路径已在上方分派）
   }
   MsObj* obj = slot->as.obj;
-  if (obj->flags & MS_OBJ_MARK) {
+  if (c->validating) {
+    gcVisitPush(vm, obj);  // 校验态：访问队列（MS_OBJ_VISIT 作访问位，不污染 MARK 位）
     return;
   }
-  obj->flags |= MS_OBJ_MARK;
-  MS_ARRAY_PUSH(heap->gray, heap->grayCount, heap->grayCap, obj);
+  gcShade(heap, *slot);
 }
 
 // 值语义兼容壳：局部值只读标记用途（无槽地址，FORWARD 模式不可用）
@@ -343,25 +341,6 @@ void gcFreeData(MsObj* obj) {
   }
 }
 
-// T027 屏障慢路径/结构性变更锁：本任务阶段为桩（phase 恒 OFF 不可达）——Task 4（置色）/Task 5（持锁）实装
-void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
-  *slot = newVal;
-  gcCardMarkIfCross(vm->heap, host, newVal);
-}
-
-void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
-  (void)vm;
-  (void)slot;
-}
-
-void gcWriteBarrierLock(MsVM* vm) {
-  (void)vm;  // 并发基础设施尚不存在（conc == NULL）：no-op
-}
-
-void gcWriteBarrierUnlock(MsVM* vm) {
-  (void)vm;
-}
-
 void gcPinRegister(MsVM* vm, MsObj** pin) {
   GcHeap* heap = vm->heap;
   MS_ASSERT(pin != NULL && *pin != NULL);
@@ -379,19 +358,18 @@ void gcPinUnregister(MsVM* vm, MsObj** pin) {
   MS_ASSERT(false);  // 未注册指针不可除名（契约）
 }
 
-// 整堆回收（T026 里程碑 C 起为疏散式 full GC）：实装移驻 gc/gc_young.c（gc.h 声明保留）。
-// 算法（23-gc §5）：old 链让位 deadBlocks → roots 全闭包（gcForwardSlot：young/常规 old 复制转发，
-// perm/slab/large 锁存追踪）→ large 幸存块回挂 → 死面 freeFn → slab sweep → MARK 清位 → pin 修正 →
-// 清卡 → 注册表整体重建（裁决 150ac1d2e）→ heapGoal 按存活重算。runtime.gc() 全量路径归 T036
+// 整堆回收（T027 起：gcMinor + 同步标记-清扫 major 周期）：实现居 gc/gc_young.c（gc.h 声明保留）；
+// 周期控制（STW#1/STW#2/清扫/finalize）见 gc/gc_mark.c 与 gc/gc_sweep.c。runtime.gc() 全量路径归 T036
 
 bool msVmAllocGuard(MsVM* vm) {
-  // T026 触发口径：总字节（young+old+perm+slab）≥ HEAP_MAX 或 oldActive（old+slab）≥ heapGoal
-  // 即置 gcPendingFull——分配点只记账不回收（C 调用方跨窗口持裸指针），由最近回边安全点
-  // gcSafepoint 执行 full；full 后仍超 HEAP_MAX 即在该处置 OOM 错误槽。
-  // 恒返回 false：guard 不再是 OOM 置槽点（错误掩蔽面随之消失——hasError 与分配解耦）
+  // T027 触发口径：总量（空闲段不计）≥ HEAP_MAX → 安全点同步 full + OOM 判定；
+  // 阶段 OFF 且 oldActive ≥ heapGoal → 安全点启动 major 周期（STW#1）。分配点只记账不回收
   GcHeap* heap = vm->heap;
-  size_t total = heap->youngBytes + heap->oldBytes + heap->permBytes + heap->slabBytes;
-  if (total >= heap->threshold || heap->oldBytes + heap->slabBytes >= heap->heapGoal) {
+  size_t total = heap->youngBytes + (heap->oldBytes - heap->oldFree) + heap->permBytes + heap->slabBytes;
+  if (total >= heap->threshold) {
+    heap->gcPendingFull = true;
+  } else if (heap->conc == NULL ||
+             (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal)) {
     heap->gcPendingFull = true;
   }
   return false;

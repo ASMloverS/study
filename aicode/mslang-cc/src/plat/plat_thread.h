@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 
+#include "common/common.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -51,5 +53,7 @@ void platCondDestroy(PlatCond* c);
 void platCondWait(PlatCond* c, PlatMutex* m);  // 存在虚假唤醒，调用方必须以谓词循环包裹
 void platCondSignal(PlatCond* c);
 void platCondBroadcast(PlatCond* c);
+
+ms_u64 platThreadId(void);  // 调用线程标识，恒非 0（仅作相等比较：GC 锁重入判定）
 
 #endif

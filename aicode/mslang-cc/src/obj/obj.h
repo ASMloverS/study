@@ -38,6 +38,7 @@ typedef enum MsObjType {
 #define MS_OBJ_AGE1 ((ms_u8)(1u << 3))          // 年龄位 1
 #define MS_OBJ_FORWARDED ((ms_u8)(1u << 4))     // from-space 副本已转发（next 字段复用为目标地址）
 #define MS_OBJ_FREE ((ms_u8)(1u << 5))       // old 块 free-list 空闲节点（T027，spec §7）：头即节点，size 为段长、next 为后继
+#define MS_OBJ_VISIT ((ms_u8)(1u << 6))       // 校验访问位（gcDebugValidateMarks；仅测试模式置位）
 #define MS_OBJ_AGE(x) ((ms_u8)(((x) & 3) << 2))
 #define MS_OBJ_AGE_OF(f) ((int)(((f) >> 2) & 3))
 
