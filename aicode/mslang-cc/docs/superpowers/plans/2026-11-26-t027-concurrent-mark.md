@@ -1239,7 +1239,7 @@ bool gcSweepStep(MsVM* vm) {
     GcBlock* blk = heap->sweepCursor;
     bool last = blk == heap->sweepTail;
     heap->sweepCursor = last ? NULL : blk->next;
-    // 仍在链上者推进 sweepPrev；已摘链入待释放表者（死 large / 整块释放）sweepPrev 不变
+    // 仍在链上者推进 sweepPrev；已摘链入待释放表者（死 large / 整块空闲）sweepPrev 不变
     bool onChain = blk->large ? sweepLarge(heap, blk) : sweepRegular(heap, blk);
     if (onChain) {
       heap->sweepPrev = blk;
