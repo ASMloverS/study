@@ -152,6 +152,33 @@ static MsObjList* oldListRaw(MsVM* vm) {
   return list;
 }
 
+// 走查闭合断言：自块 base 按 size 步进须恰止于 bump（16B 孤儿残隙一类缺陷在此显形）
+static void expectWalkCloses(TestCtx* ctx, const GcBlock* blk) {
+  ms_u8* p = blk->base;
+  while (p < blk->bump) {
+    MsObj* obj = (MsObj*)p;
+    if (obj->size < sizeof(MsObj) || (obj->size & 15) != 0) {
+      EXPECT(ctx, false);  // 走查协议破坏：残隙 / 垃圾头
+      return;
+    }
+    p += obj->size;
+  }
+  EXPECT(ctx, p == blk->bump);
+}
+
+static GcBlock* blockOf(const GcHeap* h, const MsObj* obj) {  // 对象所在 old 块
+  for (GcBlock* b = h->oldBlocks; b != NULL; b = b->next) {
+    if ((const ms_u8*)obj >= b->base && (const ms_u8*)obj < b->limit) {
+      return b;
+    }
+  }
+  return NULL;
+}
+
+static MsObj* fillBlock(MsVM* vm, GcBlock* blk) {  // 把尾块 blk 填满（bump == limit）：其后的小分配只能走 free-list
+  return gcOldAlloc(vm, MS_OLD_BLOCK - (size_t)(blk->bump - blk->base));
+}
+
 TEST(freeListReuseAfterSweep) {  // 清扫：白回收（freeFn 释放 items）、黑同址保留、空闲段入 free-list 且可同址复用
   MsVM vm;
   msVmInit(&vm);
@@ -206,6 +233,144 @@ TEST(sweepReleasesDeadLarge) {  // 死 large 块：清扫摘链入待释放表�
   msVmFree(&vm);
 }
 
+TEST(slackGrantKeepsWalkProtocol) {  // 余量 < 32B 的段整段授予：对象 size = 段长，尾部不留残隙
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);  // 相邻死对象 ×2：清扫后合并为 96B 段（type 0 = string，无 freeFn）
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, keep);
+  MsObj* fill = fillBlock(&vm, b);
+  EXPECT(ctx, blockOf(h, fill) == b && b->bump == b->limit);
+  keep->flags = MS_OBJ_MARK;
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 96, (long long)h->oldFree);
+  MsObj* p = gcOldAlloc(&vm, 80);  // 96 − 80 = 16 < 32：整段授予
+  EXPECT_EQ(ctx, 96, (long long)p->size);
+  EXPECT_EQ(ctx, 0, (long long)h->oldFree);  // 按授予尺寸出账
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+}
+
+TEST(tailSealedOnSupersede) {  // 尾块被超越前封口：余量成正常空闲节点且 bump = limit（节点恒在 [base, bump) 内）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* a = gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, a);
+  size_t residual = (size_t)(b->limit - b->bump);
+  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求放不下尾块：慢路径新块前封口（尚无 free-list → 入 partial 链）
+  EXPECT(ctx, b->bump == b->limit);
+  EXPECT_EQ(ctx, residual, (long long)b->freeBytes);
+  EXPECT_EQ(ctx, residual, (long long)h->oldFree);
+  EXPECT(ctx, h->partialBlocks == b && b->freeHead == (MsObj*)(b->limit - residual));
+  MsObj* p = gcOldAlloc(&vm, 48);  // 新尾块已满：取封口节点（分裂）
+  EXPECT(ctx, p == (MsObj*)(b->limit - residual) && p->size == 48);
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+
+  msVmInit(&vm);  // 已清扫的尾块（已有 free-list）被 large 超越：余量接在地址有序链末尾
+  h = vm.heap;
+  MsObj* c0 = gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);  // 白：清扫后成 48B 空闲段
+  GcBlock* c = blockOf(h, c0);
+  c0->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, h->oldTail == c && c->freeBytes == 48);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  EXPECT(ctx, c->bump == c->limit);
+  EXPECT(ctx, c->freeHead == (MsObj*)(c->base + 48) && c->freeHead->next == (MsObj*)(c->base + 96));
+  EXPECT(ctx, c->freeHead->next->next == NULL);
+  EXPECT_EQ(ctx, MS_OLD_BLOCK - 48, (long long)c->freeBytes);  // 48（原有）+ MS_OLD_BLOCK − 96（封口）
+  EXPECT_EQ(ctx, MS_OLD_BLOCK - 48, (long long)h->oldFree);
+  expectWalkCloses(ctx, c);
+  msVmFree(&vm);
+}
+
+TEST(splitTakesFrontAndUnlinksFullBlock) {  // 分裂：前段分配、余量成新节点原址保序；连续死对象合并；块取满后摘出 partial 链
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);
+  MsObj* d0 = gcOldAlloc(&vm, 48);  // 相邻死对象 ×3：清扫后合并为 144B 段
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, keep);
+  MsObj* fill = fillBlock(&vm, b);
+  EXPECT(ctx, blockOf(h, fill) == b && b->bump == b->limit);
+  keep->flags = MS_OBJ_MARK;
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, h->partialBlocks == b && b->freeHead == d0 && d0->size == 144 && d0->next == NULL);
+  MsObj* p = gcOldAlloc(&vm, 48);  // 144 − 48 ≥ 32：分裂，余量 96B 成新节点
+  MsObj* rest = (MsObj*)((ms_u8*)d0 + 48);
+  EXPECT(ctx, p == d0 && p->size == 48);
+  EXPECT(ctx, b->freeHead == rest && rest->size == 96);
+  EXPECT_EQ(ctx, 96, (long long)b->freeBytes);
+  EXPECT(ctx, h->partialBlocks == b);
+  MsObj* q = gcOldAlloc(&vm, 80);  // 96 − 80 < 32：整段授予，块取满 → 摘出 partial 链
+  EXPECT(ctx, q == rest && q->size == 96);
+  EXPECT(ctx, b->freeHead == NULL && b->freeBytes == 0 && h->partialBlocks != b);
+  EXPECT_EQ(ctx, 0, (long long)h->oldFree);
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+}
+
+TEST(regularBlockReleasedAfterFinalize) {  // 整块空闲的常规块：清扫摘链入待释放表（区间仍在），finalize 才除名并释放
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  GcBlock* dead = blockOf(h, gcOldAlloc(&vm, 48));  // 块 1：唯一对象为白
+  MsObj* tailObj = gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求：块 2 成为尾块（尾块不整块释放）
+  size_t before = h->oldBytes;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->oldBlocks == h->oldTail && h->oldBlocks->base == (ms_u8*)tailObj);
+  EXPECT_EQ(ctx, 1, (long long)h->releasedCount);
+  EXPECT(ctx, h->releasedBlocks[0] == dead && gcRangeFind(h, dead->base) != NULL);
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, gcRangeFind(h, dead->base) == NULL);
+  EXPECT_EQ(ctx, 0, (long long)h->releasedCount);
+  EXPECT_EQ(ctx, before - MS_OLD_BLOCK, (long long)h->oldBytes);
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);
+  msVmFree(&vm);
+}
+
+TEST(sealedResidualNeverUnderflows) {  // 回归：被超越尾块的余量先入 oldBytes 再入 oldFree（否则差值回绕成伪堆满）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* live[3];
+  for (int i = 0; i < 3; i++) {
+    live[i] = gcOldAlloc(&vm, 48);
+    (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求超越 live[i] 所在尾块：留下近 128KB 余量
+  }
+  for (int i = 0; i < 3; i++) {
+    live[i]->flags = MS_OBJ_MARK;
+  }
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 3, (long long)h->oldCount);
+  EXPECT_EQ(ctx, 144 + h->slabBytes, (long long)gcOldActive(h));
+  EXPECT_EQ(ctx, 144 + h->slabBytes, (long long)h->majorLiveBytes);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -220,6 +385,11 @@ int main(int argc, char** argv) {
       lockStubsIdle,
       freeListReuseAfterSweep,
       sweepReleasesDeadLarge,
+      slackGrantKeepsWalkProtocol,
+      tailSealedOnSupersede,
+      splitTakesFrontAndUnlinksFullBlock,
+      regularBlockReleasedAfterFinalize,
+      sealedResidualNeverUnderflows,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

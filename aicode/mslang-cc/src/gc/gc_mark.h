@@ -4,8 +4,9 @@
 #define INCLUDE_MS_GC_GC_MARK_H_
 
 #include <stdbool.h>
-#include "gc/gc.h"
+
 #include "plat/plat_thread.h"
+#include "gc/gc.h"
 
 // GcHeap::conc：首次 major 惰性分配（gcConcurrentEnsure），gcHeapFree 首步释放（gcConcurrentFree）
 typedef struct GcConcurrent {

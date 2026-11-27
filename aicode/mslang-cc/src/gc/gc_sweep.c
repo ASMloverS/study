@@ -2,15 +2,15 @@
 #include "gc/gc_sweep.h"
 
 #include <stdlib.h>
-#include <string.h>
+
+#include "plat/plat_time.h"
 
 #include "common/common.h"
 #include "gc/card_table.h"
 #include "gc/gc_mark.h"
 #include "gc/gc_old.h"
-#include "plat/plat_time.h"
 
-#define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段分配）
+#define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段授予）
 
 size_t gcOldActive(const GcHeap* heap) {
   return heap->oldBytes - heap->oldFree + heap->slabBytes;
@@ -18,6 +18,7 @@ size_t gcOldActive(const GcHeap* heap) {
 
 void gcSweepBegin(MsVM* vm) {
   GcHeap* heap = vm->heap;
+  MS_ASSERT(heap->sweepCursor == NULL && heap->releasedCount == 0);  // 上一周期已 finalize（否则待释放块被丢弃）
   heap->cycleNo++;
   heap->sweepTail = heap->oldTail;  // 清扫范围：old 链头至 STW#2 时的尾块（之后新建的块不被扫到）
   heap->sweepEnd = heap->oldTail != NULL ? heap->oldTail->bump : NULL;  // 尾块上界：其后对象为白且不扫
@@ -87,15 +88,8 @@ static bool sweepRegular(GcHeap* heap, GcBlock* blk) {
       run->size += obj->size;
     }
   }
-  // 非当前尾块的尾部欠额 [bump, limit)（大请求致尾块提前让位的历史余量）并入 free-list
-  if (blk != heap->oldTail && (size_t)(blk->limit - blk->bump) >= GC_FREE_MIN) {
-    MsObj* tailNode = (MsObj*)blk->bump;
-    tailNode->type = 0xFF;
-    tailNode->flags = MS_OBJ_FREE;
-    tailNode->size = (size_t)(blk->limit - blk->bump);
-    *link = tailNode;
-    link = &tailNode->next;
-  }
+  // 仅 [base, end) 内的死对象成段。被超越的尾块余量不在此处理：尾块被追加超越时已"封口"
+  //（gcSealTailResidual：余量成正常空闲节点且 bump = limit，节点恒在 [base, bump) 内——走查协议得以成立）
   *link = NULL;
   for (MsObj* node = blk->freeHead; node != NULL; node = node->next) {
     blk->freeBytes += node->size;
@@ -144,10 +138,13 @@ void gcSweepFinalize(MsVM* vm) {
     free(heap->releasedBlocks[i]);
   }
   heap->releasedCount = 0;
+  if (heap->sweepStartNs != 0) {  // 重复 finalize 不重复累计（起点在此清零）
+    heap->sweepNs += (ms_u64)(platTimeMonotonicNs() - heap->sweepStartNs);
+    heap->sweepStartNs = 0;
+  }
   heap->sweepCursor = heap->sweepPermCursor = NULL;
   heap->sweepTail = NULL;
   heap->sweepArena = NULL;
-  heap->sweepNs += (ms_u64)(platTimeMonotonicNs() - heap->sweepStartNs);
   // heapGoal = 存活 × MS_GC_GOAL（23-gc §9）；old 存活 = oldBytes − oldFree（空闲段不计）；溢出封顶 SIZE_MAX
   size_t live = heap->oldBytes - heap->oldFree + heap->permBytes + heap->slabBytes;
   double goal = (double)live * heap->goalRatio;
@@ -173,6 +170,8 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
       continue;
     }
     MsObj* next = node->next;
+    size_t granted = node->size;  // 余量不足 GC_FREE_MIN 时整段授予：段长与请求皆 16 的倍数，余量恰 16B——放不下 24B 的
+                                  // 节点头；若只授予请求尺寸，尾部 16B 既非对象也非空闲节点，按 size 步进的走查在此读垃圾头
     if (node->size - size16 >= GC_FREE_MIN) {  // 分裂：前段分配，余量成新节点（原址保序）
       MsObj* rest = (MsObj*)((ms_u8*)node + size16);
       rest->type = 0xFF;
@@ -181,14 +180,15 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
       rest->next = node->next;
       node->size = size16;
       next = rest;
+      granted = size16;
     }
     if (prevNode != NULL) {
       prevNode->next = next;
     } else {
       blk->freeHead = next;
     }
-    blk->freeBytes -= size16;
-    heap->oldFree -= size16;
+    blk->freeBytes -= granted;
+    heap->oldFree -= granted;
     if (blk->freeHead == NULL) {  // 块已满：摘出 partial 链
       if (prev != NULL) {
         prev->nextPartial = blk->nextPartial;
@@ -200,4 +200,36 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
     return node;
   }
   return NULL;
+}
+
+// 尾块封口（调用方持锁；在尾块即将被追加的新块超越之前调用）：余量 [bump, limit) ≥ GC_FREE_MIN 时封成一个
+// 正常空闲节点并把 bump 推到 limit。节点恒在 [base, bump) 内——按 size 步进的走查协议得以成立；oldBytes 与
+// oldFree 同步加账，oldBytes − oldFree 口径不变。封口块随后可被 free-list 分配、被清扫合并，整块释放时按
+// bump − base 出账。不封口的后果：余量若直接计入 oldFree 会令 oldBytes − oldFree 下溢；若回收成 bump 之外的
+// 节点，从中分配的对象走查不到（freeFn 不执行、永不被清扫、下轮重建节点时覆写其对象头）
+void gcSealTailResidual(GcHeap* heap) {
+  GcBlock* tail = heap->oldTail;
+  if (tail == NULL || tail->large || (size_t)(tail->limit - tail->bump) < GC_FREE_MIN) {
+    return;
+  }
+  MsObj* node = (MsObj*)tail->bump;
+  node->type = 0xFF;
+  node->flags = MS_OBJ_FREE;
+  node->size = (size_t)(tail->limit - tail->bump);
+  node->next = NULL;
+  if (tail->freeHead == NULL) {  // 尚无 free-list（新尾块，或上轮清扫无死对象）：入 partial 链
+    tail->freeHead = node;
+    tail->nextPartial = heap->partialBlocks;
+    heap->partialBlocks = tail;
+  } else {  // 已在 partial 链：余量地址最高，接在地址有序单链末尾
+    MsObj* last = tail->freeHead;
+    while (last->next != NULL) {
+      last = last->next;
+    }
+    last->next = node;
+  }
+  tail->freeBytes += node->size;
+  heap->oldBytes += node->size;
+  heap->oldFree += node->size;
+  tail->bump = tail->limit;
 }

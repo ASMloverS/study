@@ -55,7 +55,9 @@ static MsObj* gcCopyOf(MsVM* vm, MsObj* src) {
     heap->toBump += size16;
     heap->toCount++;
   }
+  size_t granted = promote ? dest->size : size16;
   memcpy(dest, src, size16);
+  dest->size = granted;
   // MARK/FORWARDED 清零；PERMANENT 保留（永久语义跨代携带，obj.h"仅保自身"契约）
   dest->flags = (ms_u8)(MS_OBJ_AGE(age) | (src->flags & MS_OBJ_PERMANENT));
   if (dest->type == MS_OBJ_STRING) {
@@ -376,6 +378,9 @@ void gcCollectAll(MsVM* vm) {
     }
     for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
          obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      if (obj->flags & MS_OBJ_FREE) {
+        continue;  // T027 空闲节点非对象（type = 0xFF 越界 freeFn 表；段首 size 覆盖整段）
+      }
       if (!(obj->flags & MS_OBJ_FORWARDED)) {
         gcFreeData(obj);
       }

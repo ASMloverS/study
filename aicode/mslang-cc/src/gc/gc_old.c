@@ -66,7 +66,7 @@ static MsObj* gcOldAllocSlow(MsVM* vm, size_t size16) {
       MsObj* obj = gcFreeListTake(heap, size16);
       if (obj != NULL) {
         heap->oldCount++;
-        return oldObjReady(heap, obj, size16);
+        return oldObjReady(heap, obj, obj->size);  // 整段授予时 obj->size > size16：须以段长为准，尾部不留孤儿残隙
       }
       if (gcPhaseLoad(heap) != GC_PHASE_SWEEPING || !gcSweepStep(vm)) {
         break;
@@ -74,6 +74,7 @@ static MsObj* gcOldAllocSlow(MsVM* vm, size_t size16) {
     }
   }
   bool oversize = size16 > MS_OLD_BLOCK;  // 超单块容量：独立成块接尾（不参与后续 bump 复用）
+  gcSealTailResidual(heap);  // 现尾块即将被超越：其余量先封口（必须在尾指针变更之前）
   GcBlock* blk = blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, false);
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
   heap->oldBytes += size16;
@@ -106,6 +107,7 @@ MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
   bool lk = gcLockIfActive(vm);
+  gcSealTailResidual(heap);  // 常规尾块被 large 块超越：其余量（可达近 128KB）先封口，否则永久搁置
   GcBlock* blk = blockNew(heap, size16, true, false);  // 独立块：数据区恰容纳单对象
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
   blk->bump = blk->limit;  // 单对象占满：枚举协议一次步进出块
@@ -122,7 +124,8 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
   bool oversize = size16 > MS_OLD_BLOCK;
-  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump，永不清扫）
+  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump：不回收不释放；
+                                                            //  Task 4 起清扫步仅清其标记位——届时追加须持锁）
     chainAppend(&heap->permBlocks, &heap->permTail, blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, true));
   }
   MsObj* obj = blockBump(heap->permTail, size16);
