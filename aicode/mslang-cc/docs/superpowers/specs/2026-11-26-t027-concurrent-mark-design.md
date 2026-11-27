@@ -180,7 +180,11 @@ void gcWriteBarrierUnlock(MsVM* vm);
 - 清扫一块: 自 `base` 按 `size` 步进至 `min(bump, sweepEnd)`；已置色 → 清 MARK、计入存活；
   未置色且非空闲 → `freeFn` 后并入空闲段；相邻空闲段合并。整块空闲的非尾块整体释放（摘链须持锁）。
 - slab arena: 清扫时置 `sweptCycle = 周期号`；分配时 arena 已清 → 白，未清 → 黑。死 chunk 经 `msSlabRecycle` 语义回池。
-- 分配顺序: 尾块 bump → `partialBlocks` 首次适应（余量 ≥ 32B 则分裂）→ SWEEPING 中 assist 清扫一块再试（至多 8 次）→ 新块。
+- 分配顺序: 尾块 bump → `partialBlocks` 首次适应（余量 ≥ 32B 则分裂，否则**整段授予**——授予尺寸可大于请求，调用方以
+  `obj->size` 为准；晋升复制 `memcpy` 后须恢复授予尺寸）→ SWEEPING 中 assist 清扫一块再试（至多 8 次）→ 新块。
+- 尾块封口（`gcSealTailResidual`，持锁）: 尾块即将被追加的新块超越之前（块容量级请求走慢路径、`gcLargeAlloc`），其余量
+  `[bump, limit)` 封成一个正常空闲节点并把 `bump` 推到 `limit`，`oldBytes` 与 `oldFree` 同步加账。空闲节点因此恒在
+  `[base, bump)` 内，"按 `size` 步进"的走查协议成立；被超越的尾块不搁置余量，`oldBytes − oldFree` 也不会下溢。
 - `oldBytes` 仍为 Σ(bump − base)；`oldCount` 随清扫递减、随 free-list 命中递增。
 - 死 large 块与整块空闲的常规块: 清扫器持锁记账并摘链并入待释放表（`releasedBlocks`）；真正 `free()` 与 `gcRangeRemove`
   推迟到 finalize（mutator 执行）——mutator 的 `gcCardMark` 无锁读取区间注册表，清扫器永不改写它。
@@ -237,7 +241,7 @@ gc: major assist=N sweep=..us live=..
 | 三色不变式 | 标记完成后 `gcDebugValidateMarks` 通过；清扫后存活者魔数完好 |
 | 删除屏障 | 灰对象旧值被覆写后仍存活（即使仅被黑色诞生对象直填引用） |
 | assist 配额 | GC 线程停用 + 分配风暴 → `assistCount > 0`、周期完成、对象完好 |
-| sweep | 混合活死 old: 白回收、黑同址保留、free-list 同址复用、死 large 块释放 |
+| sweep | 混合活死 old: 白回收、黑同址保留、free-list 同址复用（分裂 / 整段授予）、尾块封口、死 large 块与整块空闲常规块延迟释放 |
 | STW 时长 | N 个周期样本数 = N；P99 宽裕上限（防退化闸）；打印实测 p50/p99 |
 | 真线程并发周期 | 标记期经屏障改图，周期完成后校验和正确；多轮重复 |
 | 标记期诞生对象 | 晋升/溢出/large/slab 诞生对象不被误收 |

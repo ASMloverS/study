@@ -985,10 +985,13 @@ Expected: 编译错误 `cannot open include file: 'gc/gc_sweep.h'`
 
 #define GC_SWEEP_ASSIST_MAX 8  // 分配慢路径单次至多 assist 的清扫步数（gc_old.c 消费）
 
-void gcSweepBegin(MsVM* vm);     // STW#2 末尾（持锁）：清扫快照（尾块/bump 上界）与游标复位
+void gcSweepBegin(MsVM* vm);     // 持锁调用：清扫快照（尾块/bump 上界）与游标复位；上一周期须已 finalize（断言）
 bool gcSweepStep(MsVM* vm);      // 持锁调用：清扫一步（一个 old/perm 块或一个 slab arena）；false = 本周期清扫完
-void gcSweepFinalize(MsVM* vm);  // mutator：释放待释放块 + 重算 heapGoal + 阶段 → OFF
-MsObj* gcFreeListTake(GcHeap* heap, size_t size16);  // 持锁调用：partialBlocks 首次适应（可分裂）
+void gcSweepFinalize(MsVM* vm);  // mutator：释放待释放块 + 重算 heapGoal + 阶段 → OFF。内部自取 GC 锁——
+                                 // 本任务阶段调用方不得持锁（互斥量不可重入；Task 4 起锁可重入）
+MsObj* gcFreeListTake(GcHeap* heap, size_t size16);  // 持锁调用：partialBlocks 首次适应；余量 < 32B 则整段授予
+                                                     //（返回对象的 size 可大于请求——调用方须以 obj->size 为准）
+void gcSealTailResidual(GcHeap* heap);               // 持锁调用：尾块即将被追加的新块超越之前封口（余量成空闲节点）
 size_t gcOldActive(const GcHeap* heap);              // oldBytes − oldFree + slabBytes
 
 #endif  // INCLUDE_MS_GC_GC_SWEEP_H_
@@ -1003,8 +1006,9 @@ size_t gcOldActive(const GcHeap* heap);              // oldBytes − oldFree + s
 #define INCLUDE_MS_GC_GC_MARK_H_
 
 #include <stdbool.h>
-#include "gc/gc.h"
+
 #include "plat/plat_thread.h"
+#include "gc/gc.h"
 
 // GcHeap::conc：首次 major 惰性分配（gcConcurrentEnsure），gcHeapFree 首步释放（gcConcurrentFree）
 typedef struct GcConcurrent {
@@ -1113,15 +1117,15 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
 #include "gc/gc_sweep.h"
 
 #include <stdlib.h>
-#include <string.h>
+
+#include "plat/plat_time.h"
 
 #include "common/common.h"
 #include "gc/card_table.h"
 #include "gc/gc_mark.h"
 #include "gc/gc_old.h"
-#include "plat/plat_time.h"
 
-#define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段分配）
+#define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段授予）
 
 size_t gcOldActive(const GcHeap* heap) {
   return heap->oldBytes - heap->oldFree + heap->slabBytes;
@@ -1129,6 +1133,7 @@ size_t gcOldActive(const GcHeap* heap) {
 
 void gcSweepBegin(MsVM* vm) {
   GcHeap* heap = vm->heap;
+  MS_ASSERT(heap->sweepCursor == NULL && heap->releasedCount == 0);  // 上一周期已 finalize（否则待释放块被丢弃）
   heap->cycleNo++;
   heap->sweepTail = heap->oldTail;  // 清扫范围：old 链头至 STW#2 时的尾块（之后新建的块不被扫到）
   heap->sweepEnd = heap->oldTail != NULL ? heap->oldTail->bump : NULL;  // 尾块上界：其后对象为白且不扫
@@ -1141,13 +1146,13 @@ void gcSweepBegin(MsVM* vm) {
 ```
 
 ```c
-// 死 large 块：记账后摘链入待释放表（真正 free 与区间除名推迟到 finalize——mutator 的 gcCardMark 无锁读区间注册表，
-// 清扫器不得改写它）
-static void sweepLarge(GcHeap* heap, GcBlock* blk) {
+// 死 large 块：记账后摘链入待释放表，返回 false；存活 → 清 MARK，返回 true（仍在链上）。
+// 真正 free 与区间除名推迟到 finalize——mutator 的 gcCardMark 无锁读区间注册表，清扫器不得改写它
+static bool sweepLarge(GcHeap* heap, GcBlock* blk) {
   MsObj* obj = (MsObj*)blk->base;
   if (obj->flags & MS_OBJ_MARK) {
     obj->flags &= (ms_u8)~MS_OBJ_MARK;
-    return;
+    return true;
   }
   gcFreeData(obj);
   heap->oldCount--;
@@ -1162,6 +1167,7 @@ static void sweepLarge(GcHeap* heap, GcBlock* blk) {
   }
   blk->next = NULL;
   MS_ARRAY_PUSH(heap->releasedBlocks, heap->releasedCount, heap->releasedCap, blk);
+  return false;
 }
 
 // 常规块清扫；返回 false = 整块空闲且非当前尾块（已摘链释放）。
@@ -1199,15 +1205,8 @@ static bool sweepRegular(GcHeap* heap, GcBlock* blk) {
       run->size += obj->size;
     }
   }
-  // 非当前尾块的尾部欠额 [bump, limit)（大请求致尾块提前让位的历史余量）并入 free-list
-  if (blk != heap->oldTail && (size_t)(blk->limit - blk->bump) >= GC_FREE_MIN) {
-    MsObj* tailNode = (MsObj*)blk->bump;
-    tailNode->type = 0xFF;
-    tailNode->flags = MS_OBJ_FREE;
-    tailNode->size = (size_t)(blk->limit - blk->bump);
-    *link = tailNode;
-    link = &tailNode->next;
-  }
+  // 仅 [base, end) 内的死对象成段。被超越的尾块余量不在此处理：尾块被追加超越时已"封口"
+  //（gcSealTailResidual：余量成正常空闲节点且 bump = limit，节点恒在 [base, bump) 内——走查协议得以成立）
   *link = NULL;
   for (MsObj* node = blk->freeHead; node != NULL; node = node->next) {
     blk->freeBytes += node->size;
@@ -1239,10 +1238,11 @@ bool gcSweepStep(MsVM* vm) {
     GcBlock* blk = heap->sweepCursor;
     bool last = blk == heap->sweepTail;
     heap->sweepCursor = last ? NULL : blk->next;
-    if (blk->large) {
-      sweepLarge(heap, blk);  // 死者摘链：sweepPrev 不变
-    } else if (sweepRegular(heap, blk)) {
-      heap->sweepPrev = blk;  // 仍在链上
+    // 四种情形统一：仍在链上（存活 large / 保留的常规块）才推进 sweepPrev；已摘链（死 large / 整块释放）不动——
+    // 否则后继块摘链时 sweepPrev->next 会把存活前驱一并剪出链
+    bool onChain = blk->large ? sweepLarge(heap, blk) : sweepRegular(heap, blk);
+    if (onChain) {
+      heap->sweepPrev = blk;
     }
     return true;
   }
@@ -1257,10 +1257,13 @@ void gcSweepFinalize(MsVM* vm) {
     free(heap->releasedBlocks[i]);
   }
   heap->releasedCount = 0;
+  if (heap->sweepStartNs != 0) {  // 重复 finalize 不重复累计（起点在此清零）
+    heap->sweepNs += (ms_u64)(platTimeMonotonicNs() - heap->sweepStartNs);
+    heap->sweepStartNs = 0;
+  }
   heap->sweepCursor = heap->sweepPermCursor = NULL;
   heap->sweepTail = NULL;
   heap->sweepArena = NULL;
-  heap->sweepNs += (ms_u64)(platTimeMonotonicNs() - heap->sweepStartNs);
   // heapGoal = 存活 × MS_GC_GOAL（23-gc §9）；old 存活 = oldBytes − oldFree（空闲段不计）；溢出封顶 SIZE_MAX
   size_t live = heap->oldBytes - heap->oldFree + heap->permBytes + heap->slabBytes;
   double goal = (double)live * heap->goalRatio;
@@ -1286,6 +1289,8 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
       continue;
     }
     MsObj* next = node->next;
+    size_t granted = node->size;  // 余量不足 GC_FREE_MIN 时整段授予：段长与请求皆 16 的倍数，余量恰 16B——放不下 24B 的
+                                  // 节点头；若只授予请求尺寸，尾部 16B 既非对象也非空闲节点，按 size 步进的走查在此读垃圾头
     if (node->size - size16 >= GC_FREE_MIN) {  // 分裂：前段分配，余量成新节点（原址保序）
       MsObj* rest = (MsObj*)((ms_u8*)node + size16);
       rest->type = 0xFF;
@@ -1294,14 +1299,15 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
       rest->next = node->next;
       node->size = size16;
       next = rest;
+      granted = size16;
     }
     if (prevNode != NULL) {
       prevNode->next = next;
     } else {
       blk->freeHead = next;
     }
-    blk->freeBytes -= size16;
-    heap->oldFree -= size16;
+    blk->freeBytes -= granted;
+    heap->oldFree -= granted;
     if (blk->freeHead == NULL) {  // 块已满：摘出 partial 链
       if (prev != NULL) {
         prev->nextPartial = blk->nextPartial;
@@ -1314,6 +1320,38 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
   }
   return NULL;
 }
+
+// 尾块封口（调用方持锁；在尾块即将被追加的新块超越之前调用）：余量 [bump, limit) ≥ GC_FREE_MIN 时封成一个
+// 正常空闲节点并把 bump 推到 limit。节点恒在 [base, bump) 内——按 size 步进的走查协议得以成立；oldBytes 与
+// oldFree 同步加账，oldBytes − oldFree 口径不变。封口块随后可被 free-list 分配、被清扫合并，整块释放时按
+// bump − base 出账。不封口的后果：余量若直接计入 oldFree 会令 oldBytes − oldFree 下溢；若回收成 bump 之外的
+// 节点，从中分配的对象走查不到（freeFn 不执行、永不被清扫、下轮重建节点时覆写其对象头）
+void gcSealTailResidual(GcHeap* heap) {
+  GcBlock* tail = heap->oldTail;
+  if (tail == NULL || tail->large || (size_t)(tail->limit - tail->bump) < GC_FREE_MIN) {
+    return;
+  }
+  MsObj* node = (MsObj*)tail->bump;
+  node->type = 0xFF;
+  node->flags = MS_OBJ_FREE;
+  node->size = (size_t)(tail->limit - tail->bump);
+  node->next = NULL;
+  if (tail->freeHead == NULL) {  // 尚无 free-list（新尾块，或上轮清扫无死对象）：入 partial 链
+    tail->freeHead = node;
+    tail->nextPartial = heap->partialBlocks;
+    heap->partialBlocks = tail;
+  } else {  // 已在 partial 链：余量地址最高，接在地址有序单链末尾
+    MsObj* last = tail->freeHead;
+    while (last->next != NULL) {
+      last = last->next;
+    }
+    last->next = node;
+  }
+  tail->freeBytes += node->size;
+  heap->oldBytes += node->size;
+  heap->oldFree += node->size;
+  tail->bump = tail->limit;
+}
 ```
 
 - [ ] **Step 3.5: 实现——`src/gc/gc_old.h/.c`**
@@ -1322,8 +1360,8 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
 
 ```c
   MsObj* freeHead;              // T027 地址有序空闲段单链（节点 = MsObj 头：size 段长、next 后继、MS_OBJ_FREE）
-  size_t freeBytes;             // 空闲段总字节（含非尾块尾部欠额）
-  struct GcBlock* nextPartial;  // partialBlocks 链（freeBytes > 0 的已清扫块）
+  size_t freeBytes;             // 空闲段总字节
+  struct GcBlock* nextPartial;  // partialBlocks 链（freeBytes > 0 的已清扫/已封口块）
 ```
 
 `src/gc/gc.h`：`GcHeap` 追加 `ms_u64 sweepStartNs;  // 本周期清扫起点（STW#2 末）`；`gc.c` `gcHeapInit`/`gcHeapFree` 置 0。
@@ -1361,7 +1399,7 @@ static MsObj* gcOldAllocSlow(MsVM* vm, size_t size16) {
       MsObj* obj = gcFreeListTake(heap, size16);
       if (obj != NULL) {
         heap->oldCount++;
-        return oldObjReady(heap, obj, size16);
+        return oldObjReady(heap, obj, obj->size);  // 整段授予时 obj->size > size16：须以段长为准，尾部不留孤儿残隙
       }
       if (gcPhaseLoad(heap) != GC_PHASE_SWEEPING || !gcSweepStep(vm)) {
         break;
@@ -1369,6 +1407,7 @@ static MsObj* gcOldAllocSlow(MsVM* vm, size_t size16) {
     }
   }
   bool oversize = size16 > MS_OLD_BLOCK;  // 超单块容量：独立成块接尾（不参与后续 bump 复用）
+  gcSealTailResidual(heap);  // 现尾块即将被超越：其余量先封口（必须在尾指针变更之前）
   GcBlock* blk = blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, false);
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
   heap->oldBytes += size16;
@@ -1401,6 +1440,7 @@ MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
   bool lk = gcLockIfActive(vm);
+  gcSealTailResidual(heap);  // 常规尾块被 large 块超越：其余量（可达近 128KB）先封口，否则永久搁置
   GcBlock* blk = blockNew(heap, size16, true, false);  // 独立块：数据区恰容纳单对象
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
   blk->bump = blk->limit;  // 单对象占满：枚举协议一次步进出块
@@ -1417,7 +1457,8 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
   bool oversize = size16 > MS_OLD_BLOCK;
-  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump，永不清扫）
+  if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump：不回收不释放；
+                                                             //  Task 4 起清扫步仅清其标记位——届时追加须持锁）
     chainAppend(&heap->permBlocks, &heap->permTail, blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, true));
   }
   MsObj* obj = blockBump(heap->permTail, size16);
@@ -1443,6 +1484,11 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
 - 同文件 `gcCollectAll`（疏散式，Task 4 退役）步骤 (a) 链让位处——`heap->deadBlocks = heap->oldBlocks; heap->oldBlocks = NULL;`
   两行之后——临时追加 `heap->partialBlocks = NULL; heap->oldFree = 0;`。**位置不可后移**：链让位后幸存者经 `gcOldAlloc`
   晋升复制，若 free-list 仍指向旧链（已判死、稍后整链释放）的块，晋升副本会落进即将释放的内存（use-after-free）。
+- 同文件 `gcCollectAll`（疏散式，Task 4 退役）步骤 (e) "死面 free" 的常规块走查循环体首行同样加 `MS_OBJ_FREE` 跳过——
+  它也经 `gcFreeData` 按 `type` 分发，空闲节点的 `type = 0xFF` 会越界读函数表。
+- 同文件 `gcCopyOf`：晋升副本可能来自 free-list 的**整段授予**（`dest->size > size16`），而 `memcpy` 会以 `src->size`
+  把它覆写回请求尺寸、复活 16B 残隙——memcpy 前记下授予尺寸，之后恢复：
+  `size_t granted = promote ? dest->size : size16;`（memcpy 之前）、`dest->size = granted;`（memcpy 之后）。
 - 字段改名（Task 1 按 `deadLarge*` 落地）：`gc.h`/`gc.c` 的 `deadLarge/deadLargeCount/deadLargeCap` →
   `releasedBlocks/releasedCount/releasedCap`（语义扩展：死 large 块与整块空闲的常规块都入此表，finalize 统一释放）。
 
@@ -1462,6 +1508,216 @@ Expected: `gc_mark` 9 用例 PASS（Task 1 的 5 + Task 2 的 2 + 本任务 2）
 
 Run: `ctest --test-dir build --output-on-failure` → `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): old block free-list allocator and per-block sweep`
+
+- [ ] **Step 3.10: 审查后返工**（Task 3 两段审查后的提交；最终代码已并入上方 Step 3.3-3.6 的代码块，此处只列范围）
+
+质量审查在仓库外做了可执行复现，证实了一个 Critical：free-list 非分裂整取留下 **16B 孤儿残隙**——段长与请求皆 16 的倍数，
+余量恰 16B，放不下 24B 的节点头；若只授予请求尺寸，这 16B 既非对象也非空闲节点，按 `obj->size` 步进的走查在此读到
+垃圾头（实测读到 `type=0` 被当成 string 分发 freeFn，并以 `size=10` 野步进）。范围八项：
+
+1. **整段授予**（三触点，缺一即残隙复活）：`gcFreeListTake` 非分裂分支保持 `node->size`、按授予尺寸出账；
+   `gcOldAllocSlow` 的 free-list 路径 `oldObjReady(heap, obj, obj->size)`；`gcCopyOf` 在 `memcpy` 前记下 `dest->size`、之后恢复
+2. **尾块封口** `gcSealTailResidual`（取代"清扫时为非尾块造欠额节点"的原设计——原设计的欠额计入 `oldFree` 却不计入
+   `oldBytes`，`oldBytes − oldFree` 会下溢；且从中分配的对象位于 `bump` 之上，走查不到，最坏时块被误判整块空闲而释放）。
+   `sweepRegular` 不再造欠额节点
+3. `sweepLarge` 返回"是否仍在链上"，`gcSweepStep` 四情形统一推进 `sweepPrev`（实现者先于审查发现：原版对存活 large 前驱
+   不推进，后继块摘链时把它一并剪出链）
+4. 疏散式 `gcCollectAll` 步骤 (e) 死面走查补 `MS_OBJ_FREE` 跳过（同样经 `gcFreeData` 按 `type` 分发）
+5. `gcSweepFinalize` 锁契约写入头注释（内部自取锁：本任务阶段调用方不得持锁）；`gcSweepBegin` 断言上一周期已 finalize；
+   `sweepNs` 以 `sweepStartNs` 归零防重复累计
+6. 注释：`gc_old.h` 的 `freeBytes` 去掉"含尾部欠额"；`gc_old.c` 的 perm 注释改"不回收不释放"
+7. include 顺序：平台头先于项目头（`gc_sweep.c`、`gc_mark.h`）；`gc_sweep.c` 去掉未用的 `<string.h>`
+8. 补 5 个测试（下方代码；`gc_mark` 现为 14 用例）
+
+先写测试并确认其中 `slackGrantKeepsWalkProtocol`、`tailSealedOnSupersede`、`sealedResidualNeverUnderflows` 三条在旧代码下为红，
+再改实现转绿：
+
+```c
+// 走查闭合断言：自块 base 按 size 步进须恰止于 bump（16B 孤儿残隙一类缺陷在此显形）
+static void expectWalkCloses(TestCtx* ctx, const GcBlock* blk) {
+  ms_u8* p = blk->base;
+  while (p < blk->bump) {
+    MsObj* obj = (MsObj*)p;
+    if (obj->size < sizeof(MsObj) || (obj->size & 15) != 0) {
+      EXPECT(ctx, false);  // 走查协议破坏：残隙 / 垃圾头
+      return;
+    }
+    p += obj->size;
+  }
+  EXPECT(ctx, p == blk->bump);
+}
+
+static GcBlock* blockOf(const GcHeap* h, const MsObj* obj) {  // 对象所在 old 块
+  for (GcBlock* b = h->oldBlocks; b != NULL; b = b->next) {
+    if ((const ms_u8*)obj >= b->base && (const ms_u8*)obj < b->limit) {
+      return b;
+    }
+  }
+  return NULL;
+}
+
+static MsObj* fillBlock(MsVM* vm, GcBlock* blk) {  // 把尾块 blk 填满（bump == limit）：其后的小分配只能走 free-list
+  return gcOldAlloc(vm, MS_OLD_BLOCK - (size_t)(blk->bump - blk->base));
+}
+
+TEST(slackGrantKeepsWalkProtocol) {  // 余量 < 32B 的段整段授予：对象 size = 段长，尾部不留残隙
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);  // 相邻死对象 ×2：清扫后合并为 96B 段（type 0 = string，无 freeFn）
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, keep);
+  MsObj* fill = fillBlock(&vm, b);
+  EXPECT(ctx, blockOf(h, fill) == b && b->bump == b->limit);
+  keep->flags = MS_OBJ_MARK;
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 96, (long long)h->oldFree);
+  MsObj* p = gcOldAlloc(&vm, 80);  // 96 − 80 = 16 < 32：整段授予
+  EXPECT_EQ(ctx, 96, (long long)p->size);
+  EXPECT_EQ(ctx, 0, (long long)h->oldFree);  // 按授予尺寸出账
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+}
+
+TEST(tailSealedOnSupersede) {  // 尾块被超越前封口：余量成正常空闲节点且 bump = limit（节点恒在 [base, bump) 内）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* a = gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, a);
+  size_t residual = (size_t)(b->limit - b->bump);
+  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求放不下尾块：慢路径新块前封口（尚无 free-list → 入 partial 链）
+  EXPECT(ctx, b->bump == b->limit);
+  EXPECT_EQ(ctx, residual, (long long)b->freeBytes);
+  EXPECT_EQ(ctx, residual, (long long)h->oldFree);
+  EXPECT(ctx, h->partialBlocks == b && b->freeHead == (MsObj*)(b->limit - residual));
+  MsObj* p = gcOldAlloc(&vm, 48);  // 新尾块已满：取封口节点（分裂）
+  EXPECT(ctx, p == (MsObj*)(b->limit - residual) && p->size == 48);
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+
+  msVmInit(&vm);  // 已清扫的尾块（已有 free-list）被 large 超越：余量接在地址有序链末尾
+  h = vm.heap;
+  MsObj* c0 = gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);  // 白：清扫后成 48B 空闲段
+  GcBlock* c = blockOf(h, c0);
+  c0->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, h->oldTail == c && c->freeBytes == 48);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  EXPECT(ctx, c->bump == c->limit);
+  EXPECT(ctx, c->freeHead == (MsObj*)(c->base + 48) && c->freeHead->next == (MsObj*)(c->base + 96));
+  EXPECT(ctx, c->freeHead->next->next == NULL);
+  EXPECT_EQ(ctx, MS_OLD_BLOCK - 48, (long long)c->freeBytes);  // 48（原有）+ MS_OLD_BLOCK − 96（封口）
+  EXPECT_EQ(ctx, MS_OLD_BLOCK - 48, (long long)h->oldFree);
+  expectWalkCloses(ctx, c);
+  msVmFree(&vm);
+}
+
+TEST(splitTakesFrontAndUnlinksFullBlock) {  // 分裂：前段分配、余量成新节点原址保序；连续死对象合并；块取满后摘出 partial 链
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);
+  MsObj* d0 = gcOldAlloc(&vm, 48);  // 相邻死对象 ×3：清扫后合并为 144B 段
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = blockOf(h, keep);
+  MsObj* fill = fillBlock(&vm, b);
+  EXPECT(ctx, blockOf(h, fill) == b && b->bump == b->limit);
+  keep->flags = MS_OBJ_MARK;
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, h->partialBlocks == b && b->freeHead == d0 && d0->size == 144 && d0->next == NULL);
+  MsObj* p = gcOldAlloc(&vm, 48);  // 144 − 48 ≥ 32：分裂，余量 96B 成新节点
+  MsObj* rest = (MsObj*)((ms_u8*)d0 + 48);
+  EXPECT(ctx, p == d0 && p->size == 48);
+  EXPECT(ctx, b->freeHead == rest && rest->size == 96);
+  EXPECT_EQ(ctx, 96, (long long)b->freeBytes);
+  EXPECT(ctx, h->partialBlocks == b);
+  MsObj* q = gcOldAlloc(&vm, 80);  // 96 − 80 < 32：整段授予，块取满 → 摘出 partial 链
+  EXPECT(ctx, q == rest && q->size == 96);
+  EXPECT(ctx, b->freeHead == NULL && b->freeBytes == 0 && h->partialBlocks != b);
+  EXPECT_EQ(ctx, 0, (long long)h->oldFree);
+  expectWalkCloses(ctx, b);
+  msVmFree(&vm);
+}
+
+TEST(regularBlockReleasedAfterFinalize) {  // 整块空闲的常规块：清扫摘链入待释放表（区间仍在），finalize 才除名并释放
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  GcBlock* dead = blockOf(h, gcOldAlloc(&vm, 48));  // 块 1：唯一对象为白
+  MsObj* tailObj = gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求：块 2 成为尾块（尾块不整块释放）
+  size_t before = h->oldBytes;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->oldBlocks == h->oldTail && h->oldBlocks->base == (ms_u8*)tailObj);
+  EXPECT_EQ(ctx, 1, (long long)h->releasedCount);
+  EXPECT(ctx, h->releasedBlocks[0] == dead && gcRangeFind(h, dead->base) != NULL);
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, gcRangeFind(h, dead->base) == NULL);
+  EXPECT_EQ(ctx, 0, (long long)h->releasedCount);
+  EXPECT_EQ(ctx, before - MS_OLD_BLOCK, (long long)h->oldBytes);
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);
+  msVmFree(&vm);
+}
+
+TEST(sealedResidualNeverUnderflows) {  // 回归：被超越尾块的余量先入 oldBytes 再入 oldFree（否则差值回绕成伪堆满）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* live[3];
+  for (int i = 0; i < 3; i++) {
+    live[i] = gcOldAlloc(&vm, 48);
+    (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 整块容量请求超越 live[i] 所在尾块：留下近 128KB 余量
+  }
+  for (int i = 0; i < 3; i++) {
+    live[i]->flags = MS_OBJ_MARK;
+  }
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 3, (long long)h->oldCount);
+  EXPECT_EQ(ctx, 144 + h->slabBytes, (long long)gcOldActive(h));
+  EXPECT_EQ(ctx, 144 + h->slabBytes, (long long)h->majorLiveBytes);
+  msVmFree(&vm);
+}
+```
+
+辅助函数 `blockOf`、`fillBlock`、`expectWalkCloses` 置于 `oldListRaw` 之后；`main` 表在 `sweepReleasesDeadLarge` 之后依次追加
+`slackGrantKeepsWalkProtocol`、`tailSealedOnSupersede`、`splitTakesFrontAndUnlinksFullBlock`、`regularBlockReleasedAfterFinalize`、
+`sealedResidualNeverUnderflows`。
+
+红的最小复现口径（旧代码 = `914768ca1`）：`slackGrant` 断 `p->size == 96`（旧为 80）；`tailSealed` 断 `b->bump == b->limit`（旧不封口）；
+`underflows` 断 `gcOldActive == 144 + slabBytes`（旧回绕）。`splitTakesFront…` 旧代码同样为红（`q->size`），`regularBlockReleased…`
+新旧皆绿，属补覆盖。
+
+`gcCollectAll` 步骤 (e) 的修复不单测：`forceGc` 尚未接入安全点（Task 4 接入的同一任务里删除该疏散路径），当前不可达——
+一行只为 Task 3 提交自身的健全性。
+
+Run: `cmake --build build` → `ctest --test-dir build --output-on-failure` → `100% tests passed, 0 tests failed out of 197`；
+`build\tests\test_gc_mark.exe` → `all tests passed`（14 用例）；三种 env 配置（缺省 / `MS_GC_YOUNG_KB=4` / `MS_GC_STRESS=1`）各跑一遍全量。
+
+审查中未采纳的建议（记录以免重复提出）：`gcSweepFinalize` 幂等专项测试（已有断言与归零守卫，行为由其余用例间接覆盖）；
+快照尾块（STW#2 后诞生对象不扫）专项测试（Task 3 无并发、无对应交错，延至 Task 4/5 随周期测试覆盖）；清扫中途被打断的游标悬挂
+（唯一可打断者是 Task 4 退役的 `gcCollectAll`，不可达）。
+
+Commit: `🐛 fix(gc): free-list whole-segment grant and tail sealing on supersede`
 
 ---
 
@@ -2048,7 +2304,7 @@ int32_t gcDebugValidateMarks(MsVM* vm) {
 
 - [ ] **Step 4.5: 实现——`src/gc/gc_young.c`**（追加 `#include "gc/gc_mark.h"`、`"gc/gc_sweep.h"`）
 
-(a) `gcCopyOf`（:40-74）：`promote` 去掉 `heap->fullEvac ||`；入口断言改 `MS_ASSERT(gcIsYoung(heap, src));`；
+(a) `gcCopyOf`（:40-74；授予尺寸保留 `dest->size = granted` 已随 Task 3 返工落地，勿删）：`promote` 去掉 `heap->fullEvac ||`；入口断言改 `MS_ASSERT(gcIsYoung(heap, src));`；
 `dest->flags` 一行改为（晋升副本的诞生色：MARKING 期即黑——构造直填豁免，spec §5）：
 
 ```c
@@ -2199,6 +2455,9 @@ heap->sweepArena = heap->slabArena[0];`（include `obj/slab.h`）；`gcSweepStep
   msSlabSweepArena(heap, heap->sweepPool, arena);
   return true;
 ```
+
+perm 清位步会走查 perm 链：`gc_old.c` 的 `gcPermAlloc` 追加新块须与它互斥——把函数体纳入
+`bool lk = gcLockIfActive(vm); … gcUnlockIfActive(vm, lk);`（函数内无屏障调用，无嵌套取锁）。
 
 字段清理：`gc.h` 删 `fullEvac`、`deadBlocks` 两字段（及 `gc.c` init/free 对应行、Task 3 的临时复位两行随疏散删除）；
 `gc_old.h` 删 `bool live;`。
@@ -2577,6 +2836,10 @@ static void gcThreadStart(MsVM* vm) {
   }
 }
 ```
+
+已知且接受的瞬态（勿当缺陷修）：快照尾块在 STW#2 之后、被清扫之前遭封口（mutator 慢路径超越）时，封口节点位于 `[sweepEnd, bump)`
+而不在 `sweepRegular` 的走查范围内——空闲链重建后它被丢弃（`freeBytes`/`oldFree` 对称减账，无安全问题），该块余量搁置至
+下一轮清扫（届时它已非快照尾块，走查至 `bump` 即回收）。
 
 - [ ] **Step 5.4: 实现——slab arena epoch 与分配锁**
 
