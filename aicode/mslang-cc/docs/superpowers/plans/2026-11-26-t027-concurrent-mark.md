@@ -1753,7 +1753,22 @@ void gcUnlock(MsVM* vm) {
 }
 ```
 
-`gcConcurrentFree` 之后追加：
+`gcConcurrentFree` 之后追加（屏障慢路径与锁的实装），并把 `gc.h` 两处契约注释补全为最终措辞（Task 2 审查的注释
+自含性建议；原"锁区间内调用将自死锁"的因由已随可重入锁失效，改述为纪律）：
+
+```c
+// 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。
+// 加/解锁对同一稳定谓词求值（conc 仅在首次 major 置位、heapFree 清除），故无需回传加锁状态——
+// 不存在"丢弃返回值 → 永久持锁"的误用类（MSVC 的 C 模式无法对丢弃返回值做编译期强制）。
+// 代价：首次 major 之后阶段 OFF 时也取一次锁——GC 线程此时休眠，为无竞争锁；Push/Set/Put 单槽写不经本锁。
+// 纪律：锁区间内只做内存结构变更（无分配/无安全点），conc 在区间内无翻转窗口
+```
+
+```c
+// 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
+// 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更 → 对旧值置色（置色在锁区间外进行：
+// 区间内只做结构变更）。置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
+```
 
 ```c
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {

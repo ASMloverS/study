@@ -76,6 +76,11 @@ GC 锁（`GcHeap` 持有的 `PlatMutex` + `PlatCond`）保护:
   经屏障的单槽写、list 的 realloc/memmove 挪位/翻转/归并、map 的 rehash/clear。
 - minor GC 全程、STW#1/STW#2 全程。
 - SWEEPING 期: slab 分配、free-list 读取/发布、块链增删。
+- old 侧分配（晋升/溢出/large）与 slab 分配在基础设施存在时**整体持锁**: 计数（`oldBytes`/`oldCount`/`objCount`/
+  slab 计数）只在锁内改动，与清扫器的递减互斥，免丢失更新。
+
+GC 锁对 mutator **可重入**（持锁线程标识 + 重入深度）: minor GC 全程持锁，其晋升经 `gcOldAlloc` 再次取锁；
+GC 线程从不嵌套，走同一入口。锁区间内只做内存结构变更（无分配/无安全点），`conc` 在区间内无翻转窗口。
 
 GC 线程**永不触碰**: young 对象（标记期跳过指向 young 的槽）、开放 upvalue 的 `location` 栈槽
 （仅扫已闭合的 `closed`）、任何 roots（栈/IC/注册表）。两者只由 mutator 在 STW/assist 中扫描。
@@ -177,8 +182,8 @@ void gcWriteBarrierUnlock(MsVM* vm);
 - slab arena: 清扫时置 `sweptCycle = 周期号`；分配时 arena 已清 → 白，未清 → 黑。死 chunk 经 `msSlabRecycle` 语义回池。
 - 分配顺序: 尾块 bump → `partialBlocks` 首次适应（余量 ≥ 32B 则分裂）→ SWEEPING 中 assist 清扫一块再试（至多 8 次）→ 新块。
 - `oldBytes` 仍为 Σ(bump − base)；`oldCount` 随清扫递减、随 free-list 命中递增。
-- 死 large 块: 清扫器持锁摘链并入待释放表；真正 `free()` 与 `gcRangeRemove` 推迟到 finalize（mutator 执行），
-  使清扫器永不改写 mutator 无锁读取的区间注册表。
+- 死 large 块与整块空闲的常规块: 清扫器持锁记账并摘链并入待释放表（`releasedBlocks`）；真正 `free()` 与 `gcRangeRemove`
+  推迟到 finalize（mutator 执行）——mutator 的 `gcCardMark` 无锁读取区间注册表，清扫器永不改写它。
 
 ## 8. WeakRef
 
