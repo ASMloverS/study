@@ -185,6 +185,8 @@ void gcWriteBarrierUnlock(MsVM* vm);
 - 尾块封口（`gcSealTailResidual`，持锁）: 尾块即将被追加的新块超越之前（块容量级请求走慢路径、`gcLargeAlloc`），其余量
   `[bump, limit)` 封成一个正常空闲节点并把 `bump` 推到 `limit`，`oldBytes` 与 `oldFree` 同步加账。空闲节点因此恒在
   `[base, bump)` 内，"按 `size` 步进"的走查协议成立；被超越的尾块不搁置余量，`oldBytes − oldFree` 也不会下溢。
+  尚待清扫的快照尾块封口后暂不入 `partialBlocks`（届时清扫重建后自行入链，恰一次——先入链会成环）；其封口节点
+  随重建丢弃，余量搁置至下一轮清扫回收（瞬态，无安全问题）。
 - `oldBytes` 仍为 Σ(bump − base)；`oldCount` 随清扫递减、随 free-list 命中递增。
 - 死 large 块与整块空闲的常规块: 清扫器持锁记账并摘链并入待释放表（`releasedBlocks`）；真正 `free()` 与 `gcRangeRemove`
   推迟到 finalize（mutator 执行）——mutator 的 `gcCardMark` 无锁读取区间注册表，清扫器永不改写它。

@@ -1336,16 +1336,20 @@ void gcSealTailResidual(GcHeap* heap) {
   node->flags = MS_OBJ_FREE;
   node->size = (size_t)(tail->limit - tail->bump);
   node->next = NULL;
-  if (tail->freeHead == NULL) {  // 尚无 free-list（新尾块，或上轮清扫无死对象）：入 partial 链
-    tail->freeHead = node;
-    tail->nextPartial = heap->partialBlocks;
-    heap->partialBlocks = tail;
-  } else {  // 已在 partial 链：余量地址最高，接在地址有序单链末尾
+  if (tail->freeHead != NULL) {  // 已有 free-list：余量地址最高，接在地址有序单链末尾
     MsObj* last = tail->freeHead;
     while (last->next != NULL) {
       last = last->next;
     }
     last->next = node;
+  } else {
+    tail->freeHead = node;
+    // 入 partial 链——除非它正是本清扫窗口尚未扫到的快照尾块：sweepRegular 重建其 free-list 后会自行入链，
+    // 此处先入链即双重入链（nextPartial 成环 → gcFreeListTake 活锁）；其封口节点随重建丢弃，下一轮清扫回收
+    if (heap->sweepCursor == NULL || tail != heap->sweepTail) {
+      tail->nextPartial = heap->partialBlocks;
+      heap->partialBlocks = tail;
+    }
   }
   tail->freeBytes += node->size;
   heap->oldBytes += node->size;
@@ -1557,6 +1561,7 @@ static GcBlock* blockOf(const GcHeap* h, const MsObj* obj) {  // 对象所在 ol
 }
 
 static MsObj* fillBlock(MsVM* vm, GcBlock* blk) {  // 把尾块 blk 填满（bump == limit）：其后的小分配只能走 free-list
+  MS_ASSERT((size_t)(blk->limit - blk->bump) >= MS_OLD_BLOCK / 2);  // 仅用于近乎空的块：请求须远大于对象头
   return gcOldAlloc(vm, MS_OLD_BLOCK - (size_t)(blk->bump - blk->base));
 }
 
@@ -1727,6 +1732,79 @@ Run: `cmake --build build` → `ctest --test-dir build --output-on-failure` → 
 
 Commit: `🐛 fix(gc): free-list whole-segment grant and tail sealing on supersede`
 
+#### 第二轮返工（质量复审 Important 1）——清扫窗口内封口的**成环活锁**
+
+质量复审在仓库外做了交错实验，推翻了控制者此前"已知且接受的瞬态、无安全问题"的裁决——该结论只对"尾块已有
+free-list"的分支成立：清扫窗口开着、游标尚未到达快照尾块 X（`freeHead == NULL`）时，mutator 超越 X，封口把 X 推入
+`partialBlocks`；随后 `sweepRegular(X)` 重建出空闲段后**再次**推入 → `X->nextPartial` 指回链上 → 成环 →
+`gcFreeListTake` 遇"无段可容"的请求永久循环（实测 5 秒未返回）。Task 3/4 不可达；Task 5 起经 `gcLargeAlloc`
+（无条件封口）平凡可达。范围三项：
+
+1. `gcSealTailResidual` 的"尚无 free-list"分支加守卫：X 正是本窗口尚未扫到的快照尾块（`sweepCursor != NULL &&
+   tail == sweepTail`）时**不入** `partialBlocks`——节点照造、`bump = limit` 照推、账照记；届时 `sweepRegular` 重建后
+   自行入链，恰一次。最终代码见 Step 3.4 代码块。快照之后的新尾块不在本窗口清扫范围内，照常入链。
+   代价：窗口内该余量暂不可分配（上一节已接受的瞬态）
+2. 补 2 个测试（下方）：单线程确定性交错——`gcSweepBegin` 之后、`gcSweepStep` 之前做一次分配，即模拟 Task 5 的锁让序
+3. `fillBlock` 加前置条件断言（Minor 3：块剩余须远大于对象头，防未来复用时请求过小）
+
+两条测试在旧代码（`f1c3674d1`）下均为红：`sealOfPendingTail…` 的 `h->partialBlocks == NULL` 与 `x->nextPartial == NULL`
+（实为自环）失败，末尾 `gcOldAlloc(64)` 挂死（**须带超时跑**）；`sealOfPostSnapshot…` 的 `blockOf(h, c) != x` 失败。
+
+```c
+TEST(sealOfPendingTailSkipsPartialLink) {  // 窗口内被超越的快照尾块：封口但暂不入 partial 链——尚待清扫，届时自行入链恰一次
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 白：快照尾块 X 的唯一对象
+  GcBlock* x = h->oldBlocks;
+  size_t residual = (size_t)(x->limit - x->bump);
+  gcSweepBegin(&vm);  // 快照：X = sweepTail；游标尚在链首，未扫到 X
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // 交错：窗口内 mutator 超越 X
+  EXPECT(ctx, x->bump == x->limit);
+  EXPECT_EQ(ctx, residual, (long long)h->oldFree);  // 账照记
+  EXPECT(ctx, h->partialBlocks == NULL);            // 待清扫的尾块不入链
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == NULL);  // 清扫重建后恰入链一次
+  EXPECT_EQ(ctx, 48, (long long)x->freeBytes);                   // 封口节点随重建丢弃（下一轮回收）
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 48, (long long)h->oldFree);
+  EXPECT(ctx, blockOf(h, gcOldAlloc(&vm, 64)) != x);  // 无段可容的请求：链表有界，不活锁
+  msVmFree(&vm);
+}
+
+TEST(sealOfPostSnapshotTailLinks) {  // 窗口内被超越的是快照之后的新尾块：不在本窗口清扫范围内，照常入 partial 链
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 快照尾块 X（白）
+  GcBlock* x = h->oldBlocks;
+  gcSweepBegin(&vm);
+  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 满块 N 超越 X：X 待清扫 → 封口不入链
+  GcBlock* c = blockOf(h, gcOldAlloc(&vm, 48));  // X 的封口余量暂不可用 → 另起新尾块 N2
+  EXPECT(ctx, c != x && c != x->next && h->oldTail == c);
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // N2 被超越：非快照尾块 → 照常入链
+  EXPECT(ctx, h->partialBlocks == c && c->freeBytes == MS_OLD_BLOCK - 48);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == c && c->nextPartial == NULL);
+  EXPECT_EQ(ctx, MS_OLD_BLOCK, (long long)h->oldFree);  // X 的 48B 空闲段 + N2 的封口余量
+  gcSweepFinalize(&vm);
+  expectWalkCloses(ctx, x);
+  expectWalkCloses(ctx, c);
+  msVmFree(&vm);
+}
+```
+
+`main` 表在 `sealedResidualNeverUnderflows` 之后依次追加两项（`gc_mark` 现为 **16** 用例）。
+
+复审其余建议的处置：Minor 2（晋升副本 × 整段授予的 `gcCopyOf` 恢复无测试）→ Task 4 Step 4.1 补
+`promotedCopyKeepsGrantedSize`（那里的 minor 晋升辅助才具备）；封口接链尾 O(块内节点数)、`gcSweepBegin` 断言在 release
+被编译掉——不处理。
+
+Run: 同上一节（clean-first 零警告；全量 197；`gc_mark` 16 用例逐个通过；三种 env 配置）
+Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not double-link partialBlocks`
+
 ---
 
 ## Task 4: 同步标记-清扫 major（疏散式 full 退役）
@@ -1743,8 +1821,8 @@ Commit: `🐛 fix(gc): free-list whole-segment grant and tail sealing on superse
 - Test: `tests/unit/test_gc_mark.c`（+5）、`tests/unit/test_gc_young.c`（迁移）
 
 - [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；所需头文件 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、`obj/obj_list.h`
-  Task 3 已 include，无需追加；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, bornDuringMarkNotSwept,
-  automaticMajorViaSafepoint`）
+  Task 3 已 include，无需追加；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, promotedCopyKeepsGrantedSize,
+  bornDuringMarkNotSwept, automaticMajorViaSafepoint`）
 
 ```c
 // 测试负载（test_gc_young TestNode 同构）：NULL 行为类型 + child + magic
@@ -1849,6 +1927,38 @@ TEST(youngToOldEdgeCovered) {  // STW#1 young 走查：仅被 young list 引用�
   gcMajorFinish(&vm);
   EXPECT_EQ(ctx, 0x77, (long long)target->magic);  // 未被误收（误收即 ASan UAF）
   EXPECT_EQ(ctx, 1, (long long)h->oldCount);
+  msVmFree(&vm);
+}
+
+TEST(promotedCopyKeepsGrantedSize) {  // Task 3 返工遗留覆盖：晋升副本落入余量 < 32B 的空闲段——整段授予的 size 不被 gcCopyOf 的 memcpy 压回请求尺寸
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 相邻白对象 ×3：清扫后合并为 144B 段
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcOldAlloc(&vm, 48);
+  GcBlock* b = h->oldBlocks;
+  MsObj* fill = fillBlock(&vm, b);
+  fill->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  MsObj* rest = (MsObj*)(b->base + 96);  // 取走段首 48B 后余 96B 段
+  EXPECT(ctx, gcOldAlloc(&vm, 48) == (MsObj*)b->base && b->freeHead == rest && rest->size == 96);
+  TestNode* n = (TestNode*)gcYoungAlloc(&vm, MS_OBJ_ITERATOR, 80);  // 80B young 对象
+  n->child = msValueNil();
+  n->magic = 0x6;
+  msVmPush(&vm, msValueObj(&n->head));
+  gcMinor(&vm);
+  gcMinor(&vm);  // 两轮存活 → 晋升：96 − 80 = 16 < 32 → 整段授予
+  MsObj* promoted = vm.stack[vm.stackTop - 1].as.obj;
+  vm.stackTop--;
+  EXPECT(ctx, promoted == rest && promoted->size == 96);
+  EXPECT_EQ(ctx, 0x6, (long long)((TestNode*)promoted)->magic);
+  expectWalkCloses(ctx, b);
   msVmFree(&vm);
 }
 
@@ -2613,7 +2723,7 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
 - [ ] **Step 4.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
-Expected: `gc_mark` 19 用例 PASS（Task 3 返工后的 14 + 本任务 5）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
+Expected: `gc_mark` 22 用例 PASS（Task 3 两次返工后的 16 + 本任务 6）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
 
 - [ ] **Step 4.9: 全量回归 + 提交**
 
@@ -2848,9 +2958,11 @@ static void gcThreadStart(MsVM* vm) {
 }
 ```
 
-已知且接受的瞬态（勿当缺陷修）：快照尾块在 STW#2 之后、被清扫之前遭封口（mutator 慢路径超越）时，封口节点位于 `[sweepEnd, bump)`
-而不在 `sweepRegular` 的走查范围内——空闲链重建后它被丢弃（`freeBytes`/`oldFree` 对称减账，无安全问题），该块余量搁置至
-下一轮清扫（届时它已非快照尾块，走查至 `bump` 即回收）。
+已知且接受的瞬态（勿当缺陷修）：快照尾块在 STW#2 之后、被清扫之前遭封口（mutator 慢路径 / `gcLargeAlloc` 超越）时，
+封口节点位于 `[sweepEnd, bump)` 而不在 `sweepRegular` 的走查范围内——空闲链重建后它被丢弃（`freeBytes`/`oldFree` 对称减账），
+该块余量搁置至下一轮清扫（届时它已非快照尾块，走查至 `bump` 即回收）。Task 3 第二轮返工已封住它的活性面：这种
+"尚待清扫的快照尾块"封口时**不**入 `partialBlocks`（先入链会被 `sweepRegular` 再次入链而成环，`gcFreeListTake` 活锁）——
+窗口内该余量暂不可分配，由清扫后的重建入链恰一次。
 
 - [ ] **Step 5.4: 实现——slab arena epoch 与分配锁**
 
@@ -2952,7 +3064,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 24 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 27 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3581,7 +3693,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 26 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 29 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
