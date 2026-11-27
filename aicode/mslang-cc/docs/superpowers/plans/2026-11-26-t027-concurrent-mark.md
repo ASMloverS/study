@@ -1808,6 +1808,11 @@ Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not doubl
 落地：`a80abb2d2`（clean-first 零警告；197/197 × 3 配置；`gc_mark` 16 用例逐个通过，无挂起）。红：用例 14 打印两条失败后于
 `gcOldAlloc(64)` 挂死（15 秒超时——活锁实证）；用例 15 首条失败 `c != x`。代码与计划代码块零差异，无偏离。
 
+**Task 3 关闭**：两轮复审后 spec ✅、质量 **Ready to merge: Yes**（无 Critical / Important）。复审给出了全分支枚举表（封口时尾块 ×
+清扫状态 × 有无 free-list，9 种组合均恰入链一次），并提炼出守卫判定所依赖的结构引理：**游标非空期间 `oldTail` 只能是
+`sweepTail` 或快照之后的新块**——尾块回退（`sweepLarge` 的 `oldTail = sweepPrev`）仅发生在处理 `sweepTail` 的那一步，而那一步
+同时清空游标。两条 Minor 与一条 INFO 不阻塞，转入 Task 4 **Step 4.0**。
+
 ---
 
 ## Task 4: 同步标记-清扫 major（疏散式 full 退役）
@@ -1821,7 +1826,40 @@ Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not doubl
   `gc.c`（`gcMarkSlot`/roots/记账/guard）、`gc_young.c`（`gcCollectAll`/`gcSafepoint`/`gcCopyOf`/`gcForwardSlot`/minor 锁）、
   `gc.h`、`gc_old.h`（`live` 删除）、`src/obj/slab.c/.h`、`gc/gc.h` 字段、`src/vm/vm.c`（统计行）、`src/obj/obj.c`、
   `src/plat/plat_thread.h/.c`（`platThreadId`：GC 锁重入判定）
-- Test: `tests/unit/test_gc_mark.c`（+5）、`tests/unit/test_gc_young.c`（迁移）
+- Test: `tests/unit/test_gc_mark.c`（+7：Step 4.0 的 1 + Step 4.1 的 6）、`tests/unit/test_gc_young.c`（迁移）
+
+- [ ] **Step 4.0: Task 3 审查遗留**（三项小改动，随 Step 4.1 的测试一并提交落地）
+
+(a) `src/gc/gc_sweep.c` `gcSealTailResidual` 守卫注释：`sweepRegular 重建其 free-list 后会自行入链` →
+    `sweepRegular 重建后（若有空闲段）自行入链`——`freeBytes == 0` 时正确地不入链，无损失
+(b) `src/gc/gc.h` `sweepTail` 字段注释补一行（封口守卫 `tail == sweepTail` 判定的依据，分散在三处代码、无一处明说）：
+    `游标非空期间 oldTail 只能是 sweepTail 或快照后新块——尾块回退（sweepLarge）仅发生在处理 sweepTail 的那一步且同时清空游标`
+(c) 补 1 个白盒用例（置于 `sealOfPostSnapshotTailLinks` 之后，`main` 表追加）：old 链已扫完、尚未 finalize（本任务起
+    perm/slab 清扫步延长此态）时封口照常入链恰一次——防守卫被收紧成 `sweepCursor == NULL && sweepTail == NULL` 一类回归：
+
+```c
+TEST(sealAfterSweepLinksOnce) {  // old 链已扫完、尚未 finalize：封口照常入链恰一次（游标已空，不会再被重扫）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObj* keep = gcOldAlloc(&vm, 48);  // 尾块 X 的唯一对象：置色存活 → 扫后无空闲段、不在链上
+  GcBlock* x = h->oldBlocks;
+  keep->flags = MS_OBJ_MARK;
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->sweepCursor == NULL && h->partialBlocks == NULL);
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // 窗口已关：X 被超越 → 封口入链
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == NULL && x->freeBytes == MS_OLD_BLOCK - 48);
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, blockOf(h, gcOldAlloc(&vm, MS_OLD_BLOCK - 64)) == x);  // 余量当周期即可用
+  msVmFree(&vm);
+}
+```
+
+（复审枚举表中"死 large 尾块摘链后尾指针回退到前驱 P、P 无 free-list → 封口入链"一行经可达性推演**不可达**：L 经
+`gcLargeAlloc` 追加之前 P 必已被封口（`bump = limit`），故 P 扫后要么有空闲段（已在链上，封口走接链尾分支）要么无余量
+（no-op）。无需用例，结论不变。）
 
 - [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；所需头文件 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、`obj/obj_list.h`
   Task 3 已 include，无需追加；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, promotedCopyKeepsGrantedSize,
@@ -2726,7 +2764,7 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
 - [ ] **Step 4.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
-Expected: `gc_mark` 22 用例 PASS（Task 3 两次返工后的 16 + 本任务 6）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
+Expected: `gc_mark` 23 用例 PASS（Task 3 的 16 + Step 4.0 的 1 + 本任务 6）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
 
 - [ ] **Step 4.9: 全量回归 + 提交**
 
@@ -3067,7 +3105,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 27 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 28 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3696,7 +3734,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 29 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 30 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
