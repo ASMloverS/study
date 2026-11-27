@@ -176,6 +176,7 @@ static GcBlock* blockOf(const GcHeap* h, const MsObj* obj) {  // 对象所在 ol
 }
 
 static MsObj* fillBlock(MsVM* vm, GcBlock* blk) {  // 把尾块 blk 填满（bump == limit）：其后的小分配只能走 free-list
+  MS_ASSERT((size_t)(blk->limit - blk->bump) >= MS_OLD_BLOCK / 2);  // 仅用于近乎空的块：请求须远大于对象头
   return gcOldAlloc(vm, MS_OLD_BLOCK - (size_t)(blk->bump - blk->base));
 }
 
@@ -371,6 +372,50 @@ TEST(sealedResidualNeverUnderflows) {  // 回归：被超越尾块的余量先�
   msVmFree(&vm);
 }
 
+TEST(sealOfPendingTailSkipsPartialLink) {  // 窗口内被超越的快照尾块：封口但暂不入 partial 链——尚待清扫，届时自行入链恰一次
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 白：快照尾块 X 的唯一对象
+  GcBlock* x = h->oldBlocks;
+  size_t residual = (size_t)(x->limit - x->bump);
+  gcSweepBegin(&vm);  // 快照：X = sweepTail；游标尚在链首，未扫到 X
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // 交错：窗口内 mutator 超越 X
+  EXPECT(ctx, x->bump == x->limit);
+  EXPECT_EQ(ctx, residual, (long long)h->oldFree);  // 账照记
+  EXPECT(ctx, h->partialBlocks == NULL);            // 待清扫的尾块不入链
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == NULL);  // 清扫重建后恰入链一次
+  EXPECT_EQ(ctx, 48, (long long)x->freeBytes);                   // 封口节点随重建丢弃（下一轮回收）
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 48, (long long)h->oldFree);
+  EXPECT(ctx, blockOf(h, gcOldAlloc(&vm, 64)) != x);  // 无段可容的请求：链表有界，不活锁
+  msVmFree(&vm);
+}
+
+TEST(sealOfPostSnapshotTailLinks) {  // 窗口内被超越的是快照之后的新尾块：不在本窗口清扫范围内，照常入 partial 链
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  (void)gcOldAlloc(&vm, 48);  // 快照尾块 X（白）
+  GcBlock* x = h->oldBlocks;
+  gcSweepBegin(&vm);
+  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 满块 N 超越 X：X 待清扫 → 封口不入链
+  GcBlock* c = blockOf(h, gcOldAlloc(&vm, 48));  // X 的封口余量暂不可用 → 另起新尾块 N2
+  EXPECT(ctx, c != x && c != x->next && h->oldTail == c);
+  (void)gcLargeAlloc(&vm, 40 * 1024);  // N2 被超越：非快照尾块 → 照常入链
+  EXPECT(ctx, h->partialBlocks == c && c->freeBytes == MS_OLD_BLOCK - 48);
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, h->partialBlocks == x && x->nextPartial == c && c->nextPartial == NULL);
+  EXPECT_EQ(ctx, MS_OLD_BLOCK, (long long)h->oldFree);  // X 的 48B 空闲段 + N2 的封口余量
+  gcSweepFinalize(&vm);
+  expectWalkCloses(ctx, x);
+  expectWalkCloses(ctx, c);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -390,6 +435,8 @@ int main(int argc, char** argv) {
       splitTakesFrontAndUnlinksFullBlock,
       regularBlockReleasedAfterFinalize,
       sealedResidualNeverUnderflows,
+      sealOfPendingTailSkipsPartialLink,
+      sealOfPostSnapshotTailLinks,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

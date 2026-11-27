@@ -217,16 +217,20 @@ void gcSealTailResidual(GcHeap* heap) {
   node->flags = MS_OBJ_FREE;
   node->size = (size_t)(tail->limit - tail->bump);
   node->next = NULL;
-  if (tail->freeHead == NULL) {  // 尚无 free-list（新尾块，或上轮清扫无死对象）：入 partial 链
-    tail->freeHead = node;
-    tail->nextPartial = heap->partialBlocks;
-    heap->partialBlocks = tail;
-  } else {  // 已在 partial 链：余量地址最高，接在地址有序单链末尾
+  if (tail->freeHead != NULL) {  // 已有 free-list：余量地址最高，接在地址有序单链末尾
     MsObj* last = tail->freeHead;
     while (last->next != NULL) {
       last = last->next;
     }
     last->next = node;
+  } else {
+    tail->freeHead = node;
+    // 入 partial 链——除非它正是本清扫窗口尚未扫到的快照尾块：sweepRegular 重建其 free-list 后会自行入链，
+    // 此处先入链即双重入链（nextPartial 成环 → gcFreeListTake 活锁）；其封口节点随重建丢弃，下一轮清扫回收
+    if (heap->sweepCursor == NULL || tail != heap->sweepTail) {
+      tail->nextPartial = heap->partialBlocks;
+      heap->partialBlocks = tail;
+    }
   }
   tail->freeBytes += node->size;
   heap->oldBytes += node->size;
