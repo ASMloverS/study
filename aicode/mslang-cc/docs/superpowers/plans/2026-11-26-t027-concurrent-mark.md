@@ -1476,6 +1476,7 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
 ```
 
 `gc_old.c` 追加 `#include "gc/gc_sweep.h"`、`#include "gc/gc_mark.h"`。
+（Task 4 返工后 `gcOldAlloc` 与 `gcLargeAlloc` 在 `gcUnlockIfActive` 之前各多一行 `gcBornOldNote(vm, obj->size);`——见 Step 4.10 第 2 项。）
 
 - [ ] **Step 3.6: 实现——空闲节点跳过与生命周期**
 
@@ -1826,7 +1827,7 @@ Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not doubl
   `gc.c`（`gcMarkSlot`/roots/记账/guard）、`gc_young.c`（`gcCollectAll`/`gcSafepoint`/`gcCopyOf`/`gcForwardSlot`/minor 锁）、
   `gc.h`、`gc_old.h`（`live` 删除）、`src/obj/slab.c/.h`、`gc/gc.h` 字段、`src/vm/vm.c`（统计行）、`src/obj/obj.c`、
   `src/plat/plat_thread.h/.c`（`platThreadId`：GC 锁重入判定）
-- Test: `tests/unit/test_gc_mark.c`（+7：Step 4.0 的 1 + Step 4.1 的 6）、`tests/unit/test_gc_young.c`（迁移）
+- Test: `tests/unit/test_gc_mark.c`（+11：Step 4.0 的 1 + Step 4.1 的 6 + Step 4.10 的 4）、`tests/unit/test_gc_young.c`（迁移）
 
 - [ ] **Step 4.0: Task 3 审查遗留**（三项小改动，随 Step 4.1 的测试一并提交落地）
 
@@ -2057,10 +2058,7 @@ Expected: 编译错误（`gcMajorStart`/`gcMajorFinishMark`/`gcDebugValidateMark
 `gc_mark.h`（`gcConcurrentFree` 声明之后追加）：
 
 ```c
-void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);  // 屏障慢路径（持锁置色后写入）
-void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-void gcWriteBarrierLock(MsVM* vm);   // 并发基础设施存在即持 GC 锁（spec §4，阶段无关）
-void gcWriteBarrierUnlock(MsVM* vm);
+// 屏障 API（msWriteBarrier/gcWriteBarrierRemove 及慢路径、结构性变更锁）的声明与契约见 gc/gc.h
 void gcShade(GcHeap* heap, MsValue v);      // 持锁调用：置色入灰队列（非 OBJ / young / 已置色 → 空操作）
 void gcBornOldNote(MsVM* vm, size_t bytes);  // old 侧分配记账（MARKING 期：assist 欠账 + 标记量估计）
 void gcMajorStart(MsVM* vm);        // STW#1（安全点；OFF → MARKING）
@@ -2107,13 +2105,13 @@ static void gcVisitPush(MsVM* vm, MsObj* obj) {
 ```c
 bool msVmAllocGuard(MsVM* vm) {
   // T027 触发口径：总量（空闲段不计）≥ HEAP_MAX → 安全点同步 full + OOM 判定；
-  // 阶段 OFF 且 oldActive ≥ heapGoal → 安全点启动 major 周期（STW#1）。分配点只记账不回收
+  // 阶段 OFF 且 oldActive ≥ heapGoal → 安全点启动 major 周期（STW#1）。分配点只记账不回收。
+  // heapGoal 初值即下限（gcHeapInit），conc == NULL 时照此判定（gcPhaseLoad 读堆字段，无需求助特判）
   GcHeap* heap = vm->heap;
   size_t total = heap->youngBytes + (heap->oldBytes - heap->oldFree) + heap->permBytes + heap->slabBytes;
   if (total >= heap->threshold) {
     heap->gcPendingFull = true;
-  } else if (heap->conc == NULL ||
-             (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal)) {
+  } else if (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal) {
     heap->gcPendingFull = true;
   }
   return false;
@@ -2362,7 +2360,7 @@ void gcMajorStart(MsVM* vm) {  // STW#1（23-gc §4 阶段 1）
   c->markIdle = false;
   c->stw2Aborts = 0;
   c->markScannedBytes = 0;
-  c->markTotalEst = gcOldActive(heap);
+  c->markTotalEst = gcOldActive(heap) + heap->permBytes;  // perm 对象在 STW#1 全部入灰队列，属本周期标记量（spec §6）
   c->assistDebt = 0;
   platAtomicStore(&heap->phase, GC_PHASE_MARKING, memory_order_relaxed);  // 先置位：gcMarkSlot 进入置色态
   gcMarkRoots(vm);      // 固定 roots（栈/globals/upvalue 对象/IC/异常/模块表/intern）
@@ -2505,6 +2503,7 @@ void gcForwardSlot(MsVM* vm, MsValue* slot) {
 void gcCollectAll(MsVM* vm) {
   gcMajorFinish(vm);
   gcMinor(vm);
+  vm->heap->gcPending = false;  // young 已空：溢出待收失义（T026 语义）
   gcMajorStart(vm);
   gcMajorFinish(vm);
 }
@@ -2545,8 +2544,10 @@ void gcSafepoint(MsVM* vm) {
         vm->hasError = true;  // 安全点处置槽：PRE_DISPATCH 即接管，无分配方 NULL 传播面
         return;
       }
-    } else if (gcPhaseLoad(heap) == GC_PHASE_OFF) {
-      gcMajorStart(vm);  // pacer：oldActive ≥ heapGoal → 启动 major 周期（STW#1）
+    } else if (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal) {
+      // pacer：按当前值复核（标志是分配点记下的提示——同一安全点的强制 full 或 SWEEP_DONE finalize 可能已让条件
+      // 不再成立；不复核会多跑一轮）；oldActive ≥ heapGoal → 启动 major 周期（STW#1）
+      gcMajorStart(vm);
       if (heap->gcThreadOff) {
         gcMajorFinish(vm);  // GC 线程停用：同点同步完成
       }
@@ -2770,6 +2771,149 @@ Expected: `gc_mark` 23 用例 PASS（Task 3 的 16 + Step 4.0 的 1 + 本任务 
 
 Run: `ctest --test-dir build --output-on-failure` → `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): synchronous mark-sweep major replacing evacuating full GC`
+
+- [ ] **Step 4.10: 审查后返工**（spec ✅ / 质量 With fixes；最终代码已并入上方对应代码块，此处列范围）
+
+1. **`heapGoal` 初值 = `MS_GC_FULL_FLOOR`**（用户裁决）。计划在守卫里写的 `heap->conc == NULL ||` 本意是"无并发基础设施时
+   视阶段为 OFF"，却写成了无条件置 pending——每个 VM 的首个安全点必跑一轮 major（空堆微秒级；Task 5 起还会在那里创建
+   GC 线程）。`gcPhaseLoad` 直接读堆字段、与 `conc` 无关，该分支本就多余。它还歪打正接地暴露了 T026 的潜在漏洞：只分配
+   大对象、从不 minor 的程序，`heapGoal` 永驻 `SIZE_MAX`，死大对象要到 4GB 硬上限才回收。改法三处：
+   - `src/gc/gc.c` `gcHeapInit`：`heap->heapGoal = SIZE_MAX;` → `heap->heapGoal = heap->fullFloor;`（`fullFloor` 含 env 覆盖
+     已在 :62-69 就位）；`msVmAllocGuard` 删 `heap->conc == NULL ||`（见 Step 4.3 代码块）
+   - `src/gc/gc_young.c` `gcMinor`：删除"首轮 full 前 pacer 基线"块（`if (heap->heapGoal == SIZE_MAX) {…}` 及其两行注释）——
+     初值不再是 `SIZE_MAX`，该块成为死代码
+   - 测试：`fullFloorEnv` 增两条初值断言；新增 `largeOnlyGrowthTriggersPacer`；`automaticMajorViaSafepoint` 与
+     `heapGoalTriggersPendingFull` 里"heapGoal 离开 SIZE_MAX"的注释改为"先行 full：清场，得到按存活重算的 heapGoal"
+2. **assist 欠账接线**（spec §6"每次 old 侧分配（晋升/溢出/large/slab）"）：`gcBornOldNote` 只接了 `msSlabAlloc`。改进
+   `src/gc/gc_old.c` 的 `gcOldAlloc`（快/慢路径汇合处，`gcUnlockIfActive` 之前）与 `gcLargeAlloc`（`gcUnlockIfActive` 之前）：
+   `gcBornOldNote(vm, obj->size);  // old 侧分配记账（spec §6）——所有 old 侧入口由构造覆盖`（在锁内）。slab 侧保持
+3. **`markTotalEst` 计入 `permBytes`**：`gcMajorStart` 的 `c->markTotalEst = gcOldActive(heap);` →
+   `gcOldActive(heap) + heap->permBytes`——全部 perm 对象在 STW#1 入灰队列、属本周期标记量；不含它们会让"剩余标记量"提前归零，
+   配额为 0 却清空欠账（见 Step 4.4 代码块）。spec §6 公式同步澄清
+4. **`gcCollectAll` 清 `gcPending`**（质量审查 I2：T026 语义回归）：`gcMinor(vm);` 之后加
+   `vm->heap->gcPending = false;  // young 已空：溢出待收失义（T026 语义）`。否则过期的待收标志让同一/下一安全点多跑一次 minor，
+   幸存者白长一岁（`MS_FORCE_GC=1` 下每个安全点长两岁）
+5. **屏障慢路径测试**（质量审查 I1，已实证的覆盖空洞）：仓库外实验删掉 Dijkstra 插入置色或 Yuasa 删除置色，全部测试仍绿——
+   同步模式下 `MARKING` 只存在于 `gcMajorStart → gcMajorFinish` 窗口内，期间无字节码执行，其余用例的屏障写都发生在阶段 OFF、
+   走快路径。补确定性用例 `barrierSlowPathsShadeDuringMarking`（无需线程），并做**变异检查**取证：临时注掉
+   `gcWriteBarrierSlow` 的 `gcShade(heap, newVal)` → 用例须红；还原后注掉两处 `gcShade(heap, *slot)` → 须红；还原转绿
+6. **文本级**：(a) `gc.h` `gcSafepoint` 契约注释改为六分支顺序（下方）；(b) 删 `gc_mark.h` 中与 `gc.h` 重复的四个屏障原型
+   （`gc.h` 是唯一声明处：内联快路径与 `obj_list.c`/`obj_map.c` 依赖它；`gc_mark.h` include `gc.h`，无消费者依赖重复份），
+   原位留一行 `// 屏障 API（msWriteBarrier/gcWriteBarrierRemove 及慢路径、结构性变更锁）的声明与契约见 gc/gc.h`；
+   (c) `gc_mark.c` include 组内字母序（`gc/gc_stats.h` 先于 `gc/gc_sweep.h`）；(d) `plat_thread.c` POSIX `platThreadId` 的注释
+   "左移保非 0 且单射"改为"左移保非 0；近似单射（主流平台成立）"——它是可重入锁判定的承重墙，不宜过claim；
+   (e) 两处失实注释：`obj.h:36` 的"随可达性疏散/回收"改"随可达性回收（标记-清扫，非移动）"；`test_obj_string.c:226` 的
+   `msSlabSweep` 改 `msSlabSweepArena`。历史叙述类注释（`test_class.c`、`test_obj_map.c`）不动
+
+`gc.h` `gcSafepoint` 注释：
+```c
+// 安全点（T027 触发裁决，spec §6）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。
+// 顺序：MS_GC_STRESS 诊断门（仅 minor）→ MS_FORCE_GC 强制 full → SWEEP_DONE finalize → MARKING 握手（STW#2）/ assist
+// → gcPendingFull 处置（总量 ≥ HEAP_MAX：同步 full + OOM 判定；否则复核 oldActive ≥ heapGoal 通过才 STW#1）
+// → gcPending（young 溢出待收）或 young ≥ 7/8：minor。分配点自身永不回收
+void gcSafepoint(MsVM* vm);
+```
+
+新增 4 个用例（`test_gc_mark.c`，置于 `automaticMajorViaSafepoint` 之后；`main` 表依次追加；`gc_mark` 现 23 → **27**）。
+第 1 项的 `fullFloorEnv` 增量与 `largeOnlyGrowthTriggersPacer`、第 2/3 项的 `oldAllocationFeedsAssistDebt`、第 4 项的
+`forcedFullClearsMinorPending` 在旧代码（`aab1dea47`）下均为红；屏障用例在旧代码下为绿（它是覆盖补全，敏感性靠变异检查证明）：
+
+```c
+TEST(barrierSlowPathsShadeDuringMarking) {  // MARKING 窗口内的屏障慢路径：插入屏障立即置色新值、删除屏障置色被覆写/被删的旧值
+                                            //（删任一 gcShade 即红——同步模式下其余用例的屏障写都发生在阶段 OFF、走快路径）
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);
+  MsObjList* holder = oldListRaw(&vm);  // old 宿主：其槽位不在 STW#1 的 young 走查内，子对象留到 STW#2 才被扫到
+  msVmPush(&vm, msValueObj(&holder->head));
+  TestNode* overwritten = oldNode(&vm, 0xF);  // 仅由 holder[0] 持有的 old 白对象
+  TestNode* removed = oldNode(&vm, 0xE);      // 仅由 holder[1] 持有
+  TestNode* inserted = oldNode(&vm, 0xD);     // 仅由 C 指针持有（非 root）
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&overwritten->head)));
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&removed->head)));
+  gcMajorStart(&vm);  // STW#1：roots 置灰（holder）；三个 old 对象仍白
+  EXPECT(ctx, !(overwritten->head.flags & MS_OBJ_MARK) && !(removed->head.flags & MS_OBJ_MARK) &&
+              !(inserted->head.flags & MS_OBJ_MARK));
+  EXPECT(ctx, msObjListSet(&vm, holder, 0, msValueNil()));  // 覆写慢路径的 Yuasa：旧值置色
+  EXPECT(ctx, overwritten->head.flags & MS_OBJ_MARK);
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&inserted->head)));  // 慢路径的 Dijkstra：新值立即置色
+  EXPECT(ctx, inserted->head.flags & MS_OBJ_MARK);
+  MsValue out = msValueNil();
+  EXPECT(ctx, msObjListRemoveAt(&vm, holder, 1, &out));  // 删除屏障：被删旧值置色
+  EXPECT(ctx, out.as.obj == &removed->head && (removed->head.flags & MS_OBJ_MARK));
+  gcMajorFinishMark(&vm);
+  EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
+  gcMajorFinish(&vm);
+  EXPECT(ctx, !(overwritten->head.flags & MS_OBJ_FREE));  // 已失根但本周期存活（下轮才回收）：误收即并入空闲段
+  EXPECT(ctx, !(removed->head.flags & MS_OBJ_FREE));
+  EXPECT_EQ(ctx, 0xF, (long long)overwritten->magic);
+  EXPECT_EQ(ctx, 0xE, (long long)removed->magic);
+  EXPECT_EQ(ctx, 0xD, (long long)((TestNode*)holder->items[1].as.obj)->magic);
+  msVmFree(&vm);
+}
+
+TEST(largeOnlyGrowthTriggersPacer) {  // heapGoal 初值 = 下限：只分配大对象、从不 minor 的程序也能触发 pacer
+  setEnv("MS_GC_FULL_FLOOR", "65536");
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);  // 排除"无并发基础设施"的特判：只验证阈值口径
+  EXPECT_EQ(ctx, 65536, (long long)h->heapGoal);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  (void)msVmAllocGuard(&vm);
+  EXPECT(ctx, !h->gcPendingFull);  // 40K < 64K
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  (void)msVmAllocGuard(&vm);
+  EXPECT(ctx, h->gcPendingFull);  // 80K ≥ 64K：无需任何 minor
+  EXPECT_EQ(ctx, 0, (long long)h->minorCount);
+  msVmFree(&vm);
+  setEnv("MS_GC_FULL_FLOOR", "");
+}
+```
+
+`fullFloorEnv`（Task 1 用例）在 `EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);` 与
+`EXPECT_EQ(ctx, 65536, (long long)vm.heap->fullFloor);` 之后各加一行同值的 `heapGoal` 断言（注释：`// 初值 = 下限`）。
+
+```c
+TEST(oldAllocationFeedsAssistDebt) {  // spec §6：每次 old 侧分配（晋升/large/slab）都计入 assist 欠账；perm 属本周期标记量
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  gcMajorStart(&vm);
+  GcConcurrent* c = h->conc;
+  EXPECT_EQ(ctx, (long long)(gcOldActive(h) + h->permBytes), (long long)c->markTotalEst);
+  size_t debt = (size_t)c->assistDebt;  // STW#1 清零
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  EXPECT_EQ(ctx, (long long)(debt + 48 + 40 * 1024), (long long)c->assistDebt);
+  gcMajorFinishMark(&vm);
+  gcMajorFinish(&vm);
+  msVmFree(&vm);
+}
+
+TEST(forcedFullClearsMinorPending) {  // gcCollectAll 内含 minor：过期的 gcPending 不得让下一安全点多跑一次 minor
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcCollectAll(&vm);
+  h->gcPending = true;  // 白盒：模拟 young 溢出遗留的待收标志
+  gcCollectAll(&vm);
+  EXPECT(ctx, !h->gcPending);
+  msVmFree(&vm);
+}
+```
+
+Run: `cmake --build build` → `ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure` → `gc_mark` 27、`gc_young` 20、
+`gc_basic` 14；变异检查两轮各须红、还原后绿；`cmake --build build --clean-first` → 全量 197 → 三种 env 配置；另跑
+`MS_FORCE_GC=1` 与 `MS_GC_FULL_FLOOR=4096` 各一遍全量（本返工改动了触发口径）。
+
+审查中未采纳的建议（记录以免重复提出）：`MS_FORCE_GC=1` 与 HEAP_MAX 同安全点双 full（仅诊断路径，第二次只剩 OOM 判定之用）；
+`gcDebugValidateMarks` 在 release 下无 `conc == NULL` 防护（测试专用 API，Debug 断言已覆盖）；`heapGoalTriggersPendingFull`
+里 `gcSafepoint` 后的显式 `gcMajorFinish`（no-op 的防御写法）。
+
+Commit: `🐛 fix(gc): heap goal starts at the floor, assist debt on every old allocation, barrier slow-path coverage`
 
 ---
 
@@ -3105,7 +3249,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 28 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 32 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3734,7 +3878,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 30 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 34 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---

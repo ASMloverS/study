@@ -163,15 +163,20 @@ void gcWriteBarrierUnlock(MsVM* vm);
 
 - `oldActive = oldBytes − oldFree + slabBytes`。`msVmAllocGuard`: 总字节 ≥ `MS_GC_HEAP_MAX` → 置 OOM pending；
   `phase == OFF` 且 `oldActive ≥ heapGoal` → 置 pacer pending（两者共用 `gcPendingFull`，安全点按总量判别）。
+- `heapGoal` 初值 = `MS_GC_FULL_FLOOR`（2026-11 修订，用户裁决）：首个 major 在 `oldActive` 达到下限时自然触发——不依赖 minor
+  建立基线，也不强制首个安全点跑周期；只分配大对象、从不 minor 的程序同样受 pacer 约束。安全点处置 pacer pending 时按
+  **当前值**复核 `oldActive ≥ heapGoal`（标志只是分配点记下的提示；同一安全点的强制 full 或 finalize 可能让条件不再成立）。
 - 安全点顺序: `MS_GC_STRESS` 诊断门（不变）→ `MS_FORCE_GC` 强制 full → SWEEP_DONE finalize →
   MARKING assist/终止握手 → pending 处置（超 HEAP_MAX: 同步 full + OOM 判定，不变；否则 STW#1）→
   待收/7-8 线 minor（不变）。
 - 周期 finalize: `heapGoal = max(存活字节 × MS_GC_GOAL, MS_GC_FULL_FLOOR)`——每轮均取下限（防"存活≈0 → 目标≈0 →
   每安全点一周期"抖动）。下限缺省 16MB；env `MS_GC_FULL_FLOOR` 十进制字节可覆盖，供 fixture/fuzz 在 Debug 时限内触发 major。
-- assist（23 §8，按分配量分摊）: 每次 old 侧分配（晋升/溢出/large/slab）累计欠账字节；
+- assist（23 §8，按分配量分摊）: 每次 old 侧分配（晋升/溢出/large/slab）累计欠账字节——old 侧三个入口
+  （`gcOldAlloc`/`gcLargeAlloc`/`msSlabAlloc`）在锁内记账，由构造保证无遗漏；
   安全点处欠账 > 0 时先重扫栈（O(栈)），再扫描对象直到 `扫描字节 ≥ 欠账 × 剩余标记量 / (heapGoal − oldActive)`
   （比例随标记进度动态变化；分母 `heapGoal − oldActive` 下限取 1）或达到单次上限（256 对象）。剩余标记量 =
-  `oldActive@STW#1 + 周期内 old 分配 − 已扫描字节`。GC 线程停用时 assist 排空全部（配额无上限）。
+  `oldActive@STW#1 + permBytes@STW#1 + 周期内 old 分配 − 已扫描字节`（perm 对象在 STW#1 全部入灰队列，属本周期标记量）。
+  GC 线程停用时 assist 排空全部（配额无上限）。
 
 ## 7. Sweep 与 free-list 分配器
 
