@@ -2488,10 +2488,11 @@ TEST(bornDuringSweepNotSwept) {  // SWEEPING 期诞生：old 对象白（清扫�
   EXPECT(ctx, seedChunk != NULL);
   gcMajorStart(&vm);
   gcMajorFinishMark(&vm);  // → SWEEPING
-  MsObj* born = gcOldAlloc(&vm, 64);
-  EXPECT_EQ(ctx, 0, (int)born->flags);  // 白：STW#2 快照之后分配，清扫不触及
   MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
   EXPECT(ctx, chunk != NULL && (chunk->flags & MS_OBJ_MARK) != 0);  // arena 尚未清扫 → 黑
+  // 无 old 块 → 空闲不足 → 惰性 assist 清扫（含该 arena：黑 chunk 保活并清位；白 seedChunk 回池）
+  MsObj* born = gcOldAlloc(&vm, 64);
+  EXPECT_EQ(ctx, 0, (int)born->flags);  // 白：STW#2 快照之后分配，清扫不触及
   gcMajorFinish(&vm);
   EXPECT(ctx, (born->flags & MS_OBJ_FREE) == 0);         // 未并入空闲段
   EXPECT_EQ(ctx, 0, (int)(born->flags & MS_OBJ_MARK));   // 白诞生：清扫不改其色
