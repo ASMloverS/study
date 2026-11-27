@@ -6,8 +6,10 @@
 
 #include "gc/card_table.h"
 #include "gc/gc.h"
+#include "gc/gc_mark.h"
 #include "gc/gc_old.h"
 #include "gc/gc_stats.h"
+#include "gc/gc_sweep.h"
 #include "gc/gc_young.h"
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
@@ -139,6 +141,71 @@ TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc =
   msVmFree(&vm);
 }
 
+// old 块直构 list 载荷（白盒：绕过 young 路由，确定性落在 old 链）
+static MsObjList* oldListRaw(MsVM* vm) {
+  MsObjList* list = (MsObjList*)gcOldAlloc(vm, (sizeof(MsObjList) + 15) & ~(size_t)15);
+  list->head.type = MS_OBJ_LIST;
+  list->items = NULL;
+  list->count = 0;
+  list->cap = 0;
+  list->version = 0;
+  return list;
+}
+
+TEST(freeListReuseAfterSweep) {  // 清扫：白回收（freeFn 释放 items）、黑同址保留、空闲段入 free-list 且可同址复用
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  MsObjList* dead = oldListRaw(&vm);
+  MsObjList* live = oldListRaw(&vm);
+  MsObjList* tail = oldListRaw(&vm);
+  EXPECT(ctx, msObjListPush(&vm, dead, msValueInt(1)));  // 死者持外部数组：清扫须 freeFn 释放（ASan 门禁）
+  live->head.flags = MS_OBJ_MARK;  // 白盒置色：清扫只认 MARK 位
+  tail->head.flags = MS_OBJ_MARK;
+  EXPECT_EQ(ctx, 3, (long long)h->oldCount);
+  gcConcurrentEnsure(&vm);  // 清扫以 GC 锁为前提：先建并发基础设施（本任务无周期、无线程）
+  gcSweepBegin(&vm);
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT_EQ(ctx, 2, (long long)h->oldCount);            // 白回收出账
+  EXPECT(ctx, h->oldFree >= dead->head.size);           // 死者占位成为空闲段
+  EXPECT_EQ(ctx, 0, (int)(live->head.flags & MS_OBJ_MARK));  // 黑者清位（下轮可重新置色）
+  MsObjList* again = oldListRaw(&vm);                   // 尾块有余量 → 仍走 bump（free-list 留待尾块满后复用）
+  EXPECT(ctx, again != NULL);
+  MsObj* taken = gcFreeListTake(h, dead->head.size);    // 直接取用：命中死者原址
+  EXPECT(ctx, taken == &dead->head);
+  msVmFree(&vm);  // gcHeapFree 内部 gcConcurrentFree
+}
+
+TEST(sweepReleasesDeadLarge) {  // 死 large 块：清扫摘链入待释放表；finalize 释放整块（oldBytes 回落、区间除名）
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  MsObj* kept = gcLargeAlloc(&vm, 40 * 1024);  // 置色存活的 large 前驱：后继死块摘链不得殃及其链位
+  kept->type = MS_OBJ_STRING;
+  kept->flags = MS_OBJ_MARK;
+  MsObj* big = gcLargeAlloc(&vm, 40 * 1024);
+  big->type = MS_OBJ_STRING;  // 单块类型（无 freeFn）
+  ms_u8* bigAddr = (ms_u8*)big;
+  size_t before = h->oldBytes;
+  gcSweepBegin(&vm);
+  int32_t steps = 0;
+  while (gcSweepStep(&vm)) {
+    steps++;
+  }
+  EXPECT(ctx, steps >= 1);
+  EXPECT_EQ(ctx, 1, (long long)h->releasedCount);  // 摘链但尚未释放（清扫器不改写区间注册表）
+  EXPECT(ctx, gcRangeFind(h, bigAddr) != NULL);
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, h->oldBytes < before);
+  EXPECT_EQ(ctx, 1, (long long)h->oldCount);
+  EXPECT(ctx, h->oldBlocks != NULL && h->oldBlocks == h->oldTail && h->oldBlocks->base == (ms_u8*)kept);
+  EXPECT(ctx, gcRangeFind(h, bigAddr) == NULL);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -151,6 +218,8 @@ int main(int argc, char** argv) {
       minorRingKeepsRecent,
       barrierWritesSlotAndCards,
       lockStubsIdle,
+      freeListReuseAfterSweep,
+      sweepReleasesDeadLarge,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

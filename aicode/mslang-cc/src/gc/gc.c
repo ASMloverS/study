@@ -12,6 +12,7 @@
 
 #include "common/common.h"
 #include "gc/card_table.h"
+#include "gc/gc_mark.h"
 #include "gc/gc_old.h"
 #include "gc/gc_young.h"
 #include "module/module.h"
@@ -74,8 +75,8 @@ void gcHeapInit(GcHeap* heap) {
   heap->sweepTail = heap->sweepCursor = heap->sweepPrev = heap->sweepPermCursor = NULL;
   heap->sweepArena = NULL;
   heap->sweepEnd = NULL;
-  heap->deadLarge = NULL;
-  heap->deadLargeCount = heap->deadLargeCap = 0;
+  heap->releasedBlocks = NULL;
+  heap->releasedCount = heap->releasedCap = 0;
   heap->sweepPool = 0;
   heap->cycleNo = 0;
   memset(heap->stw1Ns, 0, sizeof(heap->stw1Ns));
@@ -83,6 +84,7 @@ void gcHeapInit(GcHeap* heap) {
   heap->stw1Count = heap->stw2Count = 0;
   heap->assistCount = heap->assistNs = heap->assistBytes = 0;
   heap->sweepNs = 0;
+  heap->sweepStartNs = 0;
   heap->majorLiveBytes = 0;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
@@ -157,6 +159,9 @@ static void blocksFreeData(const GcBlock* head) {
     }
     for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < blk->bump;
          obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      if (obj->flags & MS_OBJ_FREE) {
+        continue;  // T027 空闲节点非对象（段首 size 覆盖整段）
+      }
       gcFreeData(obj);
     }
   }
@@ -177,6 +182,7 @@ void gcClearBlockMarks(const GcBlock* head) {
 }
 
 void gcHeapFree(GcHeap* heap) {
+  gcConcurrentFree(heap);  // T027：先停 GC 线程
   // young 活跃侧步进 freeFn（对象自持外部数组：items/slots 等）；半空间整体废弃免逐对象 free，
   // 非活跃侧自上次 minor 起即空（T026 分代布局）
   for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
@@ -207,6 +213,11 @@ void gcHeapFree(GcHeap* heap) {
   heap->youngCount = 0;
   blocksFreeData(heap->oldBlocks);  // old/perm 对象外部数组先释放（list items/map slots 等）
   blocksFreeData(heap->permBlocks);
+  for (int32_t i = 0; i < heap->releasedCount; i++) {  // 已摘链的待释放块（死 large / 整块空闲）：除名区间并释放
+    gcRangeRemove(heap, heap->releasedBlocks[i]->base);
+    free(heap->releasedBlocks[i]);
+  }
+  heap->releasedCount = 0;
   gcBlocksFree(heap, heap->oldBlocks);  // 块链整链释放 + 区间除名
   gcBlocksFree(heap, heap->permBlocks);
   MS_ASSERT(heap->rangeCount == 0);  // 块/arena 全数除名后注册表必空（防悬挂区间）
@@ -232,13 +243,14 @@ void gcHeapFree(GcHeap* heap) {
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
   heap->majorNs = 0;
-  // T027：major 周期状态复位（phase/conc/partialBlocks/deadLarge）
+  heap->sweepStartNs = 0;
+  // T027：major 周期状态复位（phase/conc/partialBlocks/releasedBlocks）
   platAtomicInit(&heap->phase, GC_PHASE_OFF);
   heap->conc = NULL;
   heap->partialBlocks = NULL;
-  free(heap->deadLarge);
-  heap->deadLarge = NULL;
-  heap->deadLargeCount = heap->deadLargeCap = 0;
+  free(heap->releasedBlocks);
+  heap->releasedBlocks = NULL;
+  heap->releasedCount = heap->releasedCap = 0;
 }
 
 size_t gcHeapBytes(const MsVM* vm) {

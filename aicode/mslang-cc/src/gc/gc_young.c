@@ -179,6 +179,9 @@ static void gcScanRemembered(MsVM* vm) {
     ms_u8* walkEnd = blk->bump;  // 快照：扫描中晋升副本可前移 bump（其复扫经 gray drain 补齐）
     for (MsObj* obj = (MsObj*)blk->base; (ms_u8*)obj < walkEnd;
          obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+      if (obj->flags & MS_OBJ_FREE) {
+        continue;  // T027 空闲节点非对象（type = 0xFF 越界 markFn 表；段首 size 覆盖整段）
+      }
       if (objHitsDirtyCard(blk, (const ms_u8*)obj, obj->size)) {
         heap->cardScanOwner = obj;
         gcMarkChildren(vm, obj);
@@ -331,6 +334,10 @@ void gcCollectAll(MsVM* vm) {
   heap->deadBlocks = heap->oldBlocks;
   heap->oldBlocks = NULL;
   heap->oldTail = NULL;
+  // T027 临时复位（Task 4 退役疏散）：free-list 仍指旧链（已判死、稍后整链释放）的块——须先于 (b) 的晋升复制作废，
+  // 否则 gcOldAlloc 的慢路径会把副本落进即将释放的内存
+  heap->partialBlocks = NULL;
+  heap->oldFree = 0;
   // (b) roots 全闭包：槽经 gcForwardSlot——young/常规 old 复制转发；perm 链/slab/large 锁存追踪
   heap->cardScanOwner = NULL;
   gcMarkRoots(vm);

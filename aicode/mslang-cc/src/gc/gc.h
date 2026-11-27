@@ -104,8 +104,8 @@ typedef struct GcHeap {
   struct GcBlock *sweepTail, *sweepCursor, *sweepPrev, *sweepPermCursor;  // 清扫快照与游标
   struct GcSlabArena* sweepArena;                             // slab 清扫游标（配合 sweepPool）
   ms_u8* sweepEnd;            // 尾块清扫上界（STW#2 时的 bump：之后分配的对象不被扫到）
-  struct GcBlock** deadLarge; // 待释放死 large 块表（finalize 释放——清扫器不改写区间注册表）
-  int32_t deadLargeCount, deadLargeCap;
+  struct GcBlock** releasedBlocks;  // 待释放块表（死 large / 整块空闲常规块；finalize 释放——清扫器不改写区间注册表）
+  int32_t releasedCount, releasedCap;
   int32_t sweepPool;          // slab 清扫游标（池下标）
   ms_u64 cycleNo;             // 周期号（slab arena sweptCycle 判据）
   ms_u64 stw1Ns[64];          // STW#1 耗时样本环（µs）
@@ -114,6 +114,7 @@ typedef struct GcHeap {
   int32_t stw2Count;
   ms_u64 assistCount, assistNs, assistBytes;  // mutator assist 次数 / 累计耗时 ns / 累计扫描字节
   ms_u64 sweepNs;             // 清扫累计耗时 ns
+  ms_u64 sweepStartNs;        // 本周期清扫起点（STW#2 末）
   ms_u64 majorLiveBytes;      // 最近周期finalize 时 old 存活（oldBytes − oldFree + slabBytes）
 } GcHeap;
 
