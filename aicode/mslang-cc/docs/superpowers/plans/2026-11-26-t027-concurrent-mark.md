@@ -1146,13 +1146,13 @@ void gcSweepBegin(MsVM* vm) {
 ```
 
 ```c
-// 死 large 块：记账后摘链入待释放表，返回 false；存活 → 清 MARK，返回 true（仍在链上）。
-// 真正 free 与区间除名推迟到 finalize——mutator 的 gcCardMark 无锁读区间注册表，清扫器不得改写它
+// 死 large 块：记账后摘链入待释放表（真正 free 与区间除名推迟到 finalize——mutator 的 gcCardMark 无锁读区间注册表，
+// 清扫器不得改写它）；返回 false = 已摘链
 static bool sweepLarge(GcHeap* heap, GcBlock* blk) {
   MsObj* obj = (MsObj*)blk->base;
   if (obj->flags & MS_OBJ_MARK) {
     obj->flags &= (ms_u8)~MS_OBJ_MARK;
-    return true;
+    return true;  // 幸存块仍在链上（调用方须据此推进 sweepPrev，否则其后继摘链会把它一并跳过）
   }
   gcFreeData(obj);
   heap->oldCount--;
@@ -1211,8 +1211,9 @@ static bool sweepRegular(GcHeap* heap, GcBlock* blk) {
   for (MsObj* node = blk->freeHead; node != NULL; node = node->next) {
     blk->freeBytes += node->size;
   }
-  if (!hasLive && end == blk->bump && blk != heap->oldTail) {  // 整块空闲且无 STW#2 后诞生对象：摘链入待释放表
-    if (heap->sweepPrev != NULL) {                            //（尾块保留为 bump 区；内存与区间除名归 finalize）
+  // 整块空闲且无 STW#2 后诞生对象：摘链入待释放表（尾块保留为 bump 区；内存与区间除名归 finalize）
+  if (!hasLive && end == blk->bump && blk != heap->oldTail) {
+    if (heap->sweepPrev != NULL) {
       heap->sweepPrev->next = blk->next;
     } else {
       heap->oldBlocks = blk->next;
@@ -1238,8 +1239,7 @@ bool gcSweepStep(MsVM* vm) {
     GcBlock* blk = heap->sweepCursor;
     bool last = blk == heap->sweepTail;
     heap->sweepCursor = last ? NULL : blk->next;
-    // 四种情形统一：仍在链上（存活 large / 保留的常规块）才推进 sweepPrev；已摘链（死 large / 整块释放）不动——
-    // 否则后继块摘链时 sweepPrev->next 会把存活前驱一并剪出链
+    // 仍在链上者推进 sweepPrev；已摘链入待释放表者（死 large / 整块释放）sweepPrev 不变
     bool onChain = blk->large ? sweepLarge(heap, blk) : sweepRegular(heap, blk);
     if (onChain) {
       heap->sweepPrev = blk;
@@ -1458,7 +1458,7 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
   GcHeap* heap = vm->heap;
   bool oversize = size16 > MS_OLD_BLOCK;
   if (oversize || !chainHasRoom(heap->permTail, size16)) {  // 尾块不足 → 新块（perm 链仅 bump：不回收不释放；
-                                                             //  Task 4 起清扫步仅清其标记位——届时追加须持锁）
+                                                            //  Task 4 起清扫步仅清其标记位——届时追加须持锁）
     chainAppend(&heap->permBlocks, &heap->permTail, blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, true));
   }
   MsObj* obj = blockBump(heap->permTail, size16);
@@ -1704,8 +1704,10 @@ TEST(sealedResidualNeverUnderflows) {  // 回归：被超越尾块的余量先�
 `sealedResidualNeverUnderflows`。
 
 红的最小复现口径（旧代码 = `914768ca1`）：`slackGrant` 断 `p->size == 96`（旧为 80）；`tailSealed` 断 `b->bump == b->limit`（旧不封口）；
-`underflows` 断 `gcOldActive == 144 + slabBytes`（旧回绕）。`splitTakesFront…` 旧代码同样为红（`q->size`），`regularBlockReleased…`
-新旧皆绿，属补覆盖。
+`underflows` 断 `gcOldActive == 144 + slabBytes`（旧回绕成 −392928）。`splitTakesFront…` 旧代码同样为红（`q->size`）；
+`regularBlockReleased…` 旧代码亦红（旧实现不封口，`before` 不含余量：`before − MS_OLD_BLOCK` 期望 48 实得 131072）。
+**红阶段须逐用例带超时运行**：旧实现在 `slackGrant`/`splitTakesFront…` 打印完断言后于 `msVmFree` 挂死——残隙处是全零垃圾头
+（`size = 0`），`blocksFreeData` 原地无限循环。
 
 `gcCollectAll` 步骤 (e) 的修复不单测：`forceGc` 尚未接入安全点（Task 4 接入的同一任务里删除该疏散路径），当前不可达——
 一行只为 Task 3 提交自身的健全性。
@@ -1716,6 +1718,12 @@ Run: `cmake --build build` → `ctest --test-dir build --output-on-failure` → 
 审查中未采纳的建议（记录以免重复提出）：`gcSweepFinalize` 幂等专项测试（已有断言与归零守卫，行为由其余用例间接覆盖）；
 快照尾块（STW#2 后诞生对象不扫）专项测试（Task 3 无并发、无对应交错，延至 Task 4/5 随周期测试覆盖）；清扫中途被打断的游标悬挂
 （唯一可打断者是 Task 4 退役的 `gcCollectAll`，不可达）。
+
+返工落地：`f1c3674d1`（clean-first 零警告；197/197 × 缺省 / `MS_GC_YOUNG_KB=4` / `MS_GC_STRESS=1`；`gc_mark` 14 用例逐个通过）。
+实现偏离：`GC_FREE_MIN` 注释"整段分配"→"整段授予"（随第 1 项语义，计划代码块原已如此）；4 处纯注释措辞与列位以代码为准
+回写本计划（`sweepLarge` 头与 `return true`、整块释放分支、`gcSweepStep` 推进注释、perm 续行注释列位）。
+实现者复核 `src/` 全部 10 处按 `obj->size` 步进的走查，对 `MS_OBJ_FREE` 均安全；并确认无类型代码把 `size` 当容量基准
+（整段授予后 `size > 请求` 仅影响 GC 步进与 `gcCopyOf` 的复制范围）。
 
 Commit: `🐛 fix(gc): free-list whole-segment grant and tail sealing on supersede`
 
@@ -1734,8 +1742,8 @@ Commit: `🐛 fix(gc): free-list whole-segment grant and tail sealing on superse
   `src/plat/plat_thread.h/.c`（`platThreadId`：GC 锁重入判定）
 - Test: `tests/unit/test_gc_mark.c`（+5）、`tests/unit/test_gc_young.c`（迁移）
 
-- [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；头文件追加 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、
-  `obj/obj_list.h`；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, bornDuringMarkNotSwept,
+- [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；所需头文件 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、`obj/obj_list.h`
+  Task 3 已 include，无需追加；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, bornDuringMarkNotSwept,
   automaticMajorViaSafepoint`）
 
 ```c
@@ -2459,8 +2467,11 @@ heap->sweepArena = heap->slabArena[0];`（include `obj/slab.h`）；`gcSweepStep
 perm 清位步会走查 perm 链：`gc_old.c` 的 `gcPermAlloc` 追加新块须与它互斥——把函数体纳入
 `bool lk = gcLockIfActive(vm); … gcUnlockIfActive(vm, lk);`（函数内无屏障调用，无嵌套取锁）。
 
-字段清理：`gc.h` 删 `fullEvac`、`deadBlocks` 两字段（及 `gc.c` init/free 对应行、Task 3 的临时复位两行随疏散删除）；
-`gc_old.h` 删 `bool live;`。
+字段清理：`gc.h` 删 `fullEvac`、`deadBlocks` 两字段（及 `gc.c` init/free 对应行、Task 3 的临时复位两行与步骤 (e) 的
+`MS_OBJ_FREE` 跳过均随疏散函数整体删除）；`gc_old.h` 删 `bool live;`。
+`gc_sweep.h` 的 `gcSweepFinalize` 注释改为最终措辞——本任务起 GC 锁对 mutator 可重入，持锁调用（`gcMajorSafepoint` /
+`gcMajorFinish` 的同步周期）与未持锁调用（`gcSafepoint` 的 SWEEP_DONE 分支）皆可：
+`void gcSweepFinalize(MsVM* vm);  // 释放待释放块 + 重算 heapGoal + 阶段 → OFF（内部自取 GC 锁；对 mutator 可重入）`
 
 `src/vm/vm.c` `msVmFree`（`gc: major total=` 行之后；include `gc/gc_stats.h`）：
 
@@ -2602,7 +2613,7 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
 - [ ] **Step 4.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
-Expected: `gc_mark` 14 用例 PASS；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
+Expected: `gc_mark` 19 用例 PASS（Task 3 返工后的 14 + 本任务 5）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
 
 - [ ] **Step 4.9: 全量回归 + 提交**
 
@@ -2941,7 +2952,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 19 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 24 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3570,7 +3581,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 21 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 26 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
