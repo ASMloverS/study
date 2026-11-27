@@ -1805,6 +1805,9 @@ TEST(sealOfPostSnapshotTailLinks) {  // 窗口内被超越的是快照之后的�
 Run: 同上一节（clean-first 零警告；全量 197；`gc_mark` 16 用例逐个通过；三种 env 配置）
 Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not double-link partialBlocks`
 
+落地：`a80abb2d2`（clean-first 零警告；197/197 × 3 配置；`gc_mark` 16 用例逐个通过，无挂起）。红：用例 14 打印两条失败后于
+`gcOldAlloc(64)` 挂死（15 秒超时——活锁实证）；用例 15 首条失败 `c != x`。代码与计划代码块零差异，无偏离。
+
 ---
 
 ## Task 4: 同步标记-清扫 major（疏散式 full 退役）
