@@ -278,8 +278,8 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {  // 分位实�
   struct GcBlock *sweepTail, *sweepCursor, *sweepPrev, *sweepPermCursor;  // 清扫快照与游标
   struct GcSlabArena* sweepArena;                             // slab 清扫游标（配合 sweepPool）
   ms_u8* sweepEnd;            // 尾块清扫上界（STW#2 时的 bump：之后分配的对象不被扫到）
-  struct GcBlock** deadLarge; // 待释放死 large 块表（finalize 释放——清扫器不改写区间注册表）
-  int32_t deadLargeCount, deadLargeCap;
+  struct GcBlock** releasedBlocks;  // 已摘链待释放块表（死 large / 整块空闲；finalize 释放——清扫器不改写区间注册表）
+  int32_t releasedCount, releasedCap;
   int32_t sweepPool;          // slab 清扫游标（池下标）
   ms_u64 cycleNo;             // 周期号（slab arena sweptCycle 判据）
   ms_u64 stw1Ns[64];          // STW#1 耗时样本环（µs）
@@ -311,7 +311,7 @@ static inline ms_u8 gcBornFlags(const GcHeap* heap) {
 - [ ] **Step 1.6: 实现——`src/gc/gc.c` init/free、`src/plat/plat_thread.h/.c`、CMake**
 
 `gcHeapInit`（`heap->gcPendingFull = false;` 之后）追加；`gcHeapFree` 末尾把 `phase/conc/partialBlocks/deadLarge`
-复位（`platAtomicInit(&heap->phase, GC_PHASE_OFF)`、三指针置 NULL、`free(heap->deadLarge)`、计数值清零）。
+复位（`platAtomicInit(&heap->phase, GC_PHASE_OFF)`、三指针置 NULL、`free(heap->releasedBlocks)`、计数值清零）。
 `gcMinor` 中 `MS_GC_FULL_FLOOR` 的两处引用（gc_young.c:280）改为 `heap->fullFloor`。
 
 ```c
@@ -335,8 +335,8 @@ static inline ms_u8 gcBornFlags(const GcHeap* heap) {
   heap->sweepTail = heap->sweepCursor = heap->sweepPrev = heap->sweepPermCursor = NULL;
   heap->sweepArena = NULL;
   heap->sweepEnd = NULL;
-  heap->deadLarge = NULL;
-  heap->deadLargeCount = heap->deadLargeCap = 0;
+  heap->releasedBlocks = NULL;
+  heap->releasedCount = heap->releasedCap = 0;
   heap->sweepPool = 0;
   heap->cycleNo = 0;
   memset(heap->stw1Ns, 0, sizeof(heap->stw1Ns));
@@ -873,7 +873,7 @@ Commit: `♻️ refactor(gc): barrier performs the write; deletion barrier and s
 
 审查中未采纳的建议（记录以免重复提出）：`obj_list.h` 逐函数注释精确化、`msObjListReserve` 构造期纪律注释（均非本任务函数的
 可读性打磨）；MSVC `/analyze` + C6031 规则集（UCRT/SDK 头中带 SAL `_Check_return_` 的函数很多，全库误报面未经验证，
-且已被第 ② 项取代）；"锁区间内不得调屏障"的可执行检查 → 并入 Task 5（Step 5.6b）。
+且已被第 ② 项取代）；"锁区间内不得调屏障"的可执行检查 → 已由 Task 4 的可重入 GC 锁取代（自死锁面消除）。
 
 Run: `cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`
@@ -950,7 +950,7 @@ TEST(sweepReleasesDeadLarge) {  // 死 large 块：清扫摘链入待释放表�
     steps++;
   }
   EXPECT(ctx, steps >= 1);
-  EXPECT_EQ(ctx, 1, (long long)h->deadLargeCount);  // 摘链但尚未释放（清扫器不改写区间注册表）
+  EXPECT_EQ(ctx, 1, (long long)h->releasedCount);  // 摘链但尚未释放（清扫器不改写区间注册表）
   EXPECT(ctx, gcRangeFind(h, bigAddr) != NULL);
   gcSweepFinalize(&vm);
   EXPECT(ctx, h->oldBytes < before);
@@ -1135,13 +1135,14 @@ void gcSweepBegin(MsVM* vm) {
   heap->sweepCursor = heap->oldBlocks;
   heap->sweepPrev = NULL;
   heap->partialBlocks = NULL;  // free-list 随逐块清扫重建
-  heap->deadLargeCount = 0;
+  heap->releasedCount = 0;
   heap->sweepStartNs = platTimeMonotonicNs();
 }
 ```
 
 ```c
-// 死 large 块：摘链入待释放表（真正 free 与区间除名推迟到 finalize——清扫器不改写区间注册表）
+// 死 large 块：记账后摘链入待释放表（真正 free 与区间除名推迟到 finalize——mutator 的 gcCardMark 无锁读区间注册表，
+// 清扫器不得改写它）
 static void sweepLarge(GcHeap* heap, GcBlock* blk) {
   MsObj* obj = (MsObj*)blk->base;
   if (obj->flags & MS_OBJ_MARK) {
@@ -1150,6 +1151,7 @@ static void sweepLarge(GcHeap* heap, GcBlock* blk) {
   }
   gcFreeData(obj);
   heap->oldCount--;
+  heap->oldBytes -= (size_t)(blk->bump - blk->base);
   if (heap->sweepPrev != NULL) {
     heap->sweepPrev->next = blk->next;
   } else {
@@ -1159,7 +1161,7 @@ static void sweepLarge(GcHeap* heap, GcBlock* blk) {
     heap->oldTail = heap->sweepPrev;
   }
   blk->next = NULL;
-  MS_ARRAY_PUSH(heap->deadLarge, heap->deadLargeCount, heap->deadLargeCap, blk);
+  MS_ARRAY_PUSH(heap->releasedBlocks, heap->releasedCount, heap->releasedCap, blk);
 }
 
 // 常规块清扫；返回 false = 整块空闲且非当前尾块（已摘链释放）。
@@ -1210,15 +1212,15 @@ static bool sweepRegular(GcHeap* heap, GcBlock* blk) {
   for (MsObj* node = blk->freeHead; node != NULL; node = node->next) {
     blk->freeBytes += node->size;
   }
-  if (!hasLive && end == blk->bump && blk != heap->oldTail) {  // 整块空闲：释放归还（尾块保留为 bump 区）
-    if (heap->sweepPrev != NULL) {
+  if (!hasLive && end == blk->bump && blk != heap->oldTail) {  // 整块空闲且无 STW#2 后诞生对象：摘链入待释放表
+    if (heap->sweepPrev != NULL) {                            //（尾块保留为 bump 区；内存与区间除名归 finalize）
       heap->sweepPrev->next = blk->next;
     } else {
       heap->oldBlocks = blk->next;
     }
     heap->oldBytes -= (size_t)(blk->bump - blk->base);
-    gcRangeRemove(heap, blk->base);
-    free(blk);
+    blk->next = NULL;
+    MS_ARRAY_PUSH(heap->releasedBlocks, heap->releasedCount, heap->releasedCap, blk);
     return false;
   }
   if (blk->freeBytes > 0) {
@@ -1250,13 +1252,11 @@ bool gcSweepStep(MsVM* vm) {
 void gcSweepFinalize(MsVM* vm) {
   GcHeap* heap = vm->heap;
   bool lk = gcLockIfActive(vm);
-  for (int32_t i = 0; i < heap->deadLargeCount; i++) {  // 待释放死 large 块：此刻才除名区间与释放
-    GcBlock* blk = heap->deadLarge[i];
-    gcRangeRemove(heap, blk->base);
-    heap->oldBytes -= (size_t)(blk->bump - blk->base);
-    free(blk);
+  for (int32_t i = 0; i < heap->releasedCount; i++) {  // 已摘链的块（死 large / 整块空闲）：此刻才除名区间并释放
+    gcRangeRemove(heap, heap->releasedBlocks[i]->base);
+    free(heap->releasedBlocks[i]);
   }
-  heap->deadLargeCount = 0;
+  heap->releasedCount = 0;
   heap->sweepCursor = heap->sweepPermCursor = NULL;
   heap->sweepTail = NULL;
   heap->sweepArena = NULL;
@@ -1353,45 +1353,47 @@ static MsObj* oldObjReady(GcHeap* heap, MsObj* obj, size_t size16) {
   return obj;
 }
 
+// 慢路径（调用方持 GC 锁）：已清扫块的空闲段优先于扩块；SWEEPING 中惰性 assist 清扫一块再试
 static MsObj* gcOldAllocSlow(MsVM* vm, size_t size16) {
   GcHeap* heap = vm->heap;
-  if (size16 <= MS_OLD_BLOCK) {  // 已清扫块的空闲段优先于扩块
+  if (size16 <= MS_OLD_BLOCK) {
     for (int attempt = 0; attempt < GC_SWEEP_ASSIST_MAX; attempt++) {
-      bool lk = gcLockIfActive(vm);
       MsObj* obj = gcFreeListTake(heap, size16);
       if (obj != NULL) {
         heap->oldCount++;
-        gcUnlockIfActive(vm, lk);
         return oldObjReady(heap, obj, size16);
       }
-      bool swept = gcPhaseLoad(heap) == GC_PHASE_SWEEPING && gcSweepStep(vm);  // 惰性 assist：清扫一块再试
-      gcUnlockIfActive(vm, lk);
-      if (!swept) {
+      if (gcPhaseLoad(heap) != GC_PHASE_SWEEPING || !gcSweepStep(vm)) {
         break;
       }
     }
   }
   bool oversize = size16 > MS_OLD_BLOCK;  // 超单块容量：独立成块接尾（不参与后续 bump 复用）
-  bool lk = gcLockIfActive(vm);           // 块链追加与清扫器摘链互斥
   GcBlock* blk = blockNew(heap, oversize ? size16 : MS_OLD_BLOCK, oversize, false);
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
-  gcUnlockIfActive(vm, lk);
   heap->oldBytes += size16;
   heap->oldCount++;
   return oldObjReady(heap, blockBump(blk, size16), size16);
 }
 
+// old 侧分配入口：并发基础设施存在即整体持锁（Task 4 起 mutator 的 GC 锁可重入——minor GC 晋升期已持锁）。
+// 计数（oldBytes/oldCount/objCount）只许在锁内改动：与清扫器的递减互斥，免丢失更新
 MsObj* gcOldAlloc(MsVM* vm, size_t size) {
   size_t size16 = align16(size);
   MS_ASSERT(size16 >= sizeof(MsObj));
   GcHeap* heap = vm->heap;
+  bool lk = gcLockIfActive(vm);
   GcBlock* tail = heap->oldTail;
-  if (size16 > MS_OLD_BLOCK || !chainHasRoom(tail, size16)) {
-    return gcOldAllocSlow(vm, size16);
+  MsObj* obj;
+  if (size16 <= MS_OLD_BLOCK && chainHasRoom(tail, size16)) {
+    heap->oldBytes += size16;
+    heap->oldCount++;
+    obj = oldObjReady(heap, blockBump(tail, size16), size16);  // 快路径：尾块 bump
+  } else {
+    obj = gcOldAllocSlow(vm, size16);
   }
-  heap->oldBytes += size16;
-  heap->oldCount++;
-  return oldObjReady(heap, blockBump(tail, size16), size16);  // 快路径：尾块 bump（无锁）
+  gcUnlockIfActive(vm, lk);
+  return obj;
 }
 
 MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
@@ -1401,12 +1403,12 @@ MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
   bool lk = gcLockIfActive(vm);
   GcBlock* blk = blockNew(heap, size16, true, false);  // 独立块：数据区恰容纳单对象
   chainAppend(&heap->oldBlocks, &heap->oldTail, blk);
-  gcUnlockIfActive(vm, lk);
-  MsObj* obj = oldObjReady(heap, (MsObj*)blk->base, size16);
   blk->bump = blk->limit;  // 单对象占满：枚举协议一次步进出块
   blk->objCount = 1;
   heap->oldBytes += size16;
   heap->oldCount++;
+  MsObj* obj = oldObjReady(heap, (MsObj*)blk->base, size16);
+  gcUnlockIfActive(vm, lk);
   return obj;
 }
 
@@ -1435,11 +1437,14 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
 - `src/gc/gc.c`：`#include "gc/gc_mark.h"`；`blocksFreeData` 的常规块走查循环体首行加
   `if (obj->flags & MS_OBJ_FREE) { continue; }  // T027 空闲节点非对象（段首 size 覆盖整段）`；
   `gcHeapFree` 首行加 `gcConcurrentFree(heap);  // T027：先停 GC 线程`，`gcBlocksFree(heap, heap->oldBlocks)` 之前加
-  待释放块回收（同 `gcSweepFinalize` 的循环 + `free(heap->deadLarge)`）；`gcHeapInit/gcHeapFree` 置 `sweepStartNs = 0`。
+  待释放块回收（同 `gcSweepFinalize` 的循环 + `free(heap->releasedBlocks)`）；`gcHeapInit/gcHeapFree` 置 `sweepStartNs = 0`。
 - `src/gc/gc_young.c` `gcScanRemembered`（:179-186）常规块走查循环体首行加同样的 `MS_OBJ_FREE` 跳过
   （脏卡扫描按 size 步进会落到空闲节点：其 `type = 0xFF` 越界 markFn 表）。
-- 同文件 `gcCollectAll`（疏散式，Task 4 退役）步骤 (k) 注册表重建之后临时追加
-  `heap->partialBlocks = NULL; heap->oldFree = 0;`（疏散重建的块链无 free-list）。
+- 同文件 `gcCollectAll`（疏散式，Task 4 退役）步骤 (a) 链让位处——`heap->deadBlocks = heap->oldBlocks; heap->oldBlocks = NULL;`
+  两行之后——临时追加 `heap->partialBlocks = NULL; heap->oldFree = 0;`。**位置不可后移**：链让位后幸存者经 `gcOldAlloc`
+  晋升复制，若 free-list 仍指向旧链（已判死、稍后整链释放）的块，晋升副本会落进即将释放的内存（use-after-free）。
+- 字段改名（Task 1 按 `deadLarge*` 落地）：`gc.h`/`gc.c` 的 `deadLarge/deadLargeCount/deadLargeCap` →
+  `releasedBlocks/releasedCount/releasedCap`（语义扩展：死 large 块与整块空闲的常规块都入此表，finalize 统一释放）。
 
 - [ ] **Step 3.7: CMake**（`target_sources(ms_gc PRIVATE src/gc/gc_stats.c)` 行之后）
 
@@ -1451,7 +1456,7 @@ target_sources(ms_gc PRIVATE src/gc/gc_sweep.c)  # T027：块清扫 / free-list 
 - [ ] **Step 3.8: 跑测通过**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
-Expected: `gc_mark` 8 用例 PASS；`gc_young`/`gc_basic` PASS（分配器改造后 T026 断言不变）
+Expected: `gc_mark` 9 用例 PASS（Task 1 的 5 + Task 2 的 2 + 本任务 2）；`gc_young`/`gc_basic` PASS（分配器改造后 T026 断言不变）
 
 - [ ] **Step 3.9: 全量回归 + 提交**
 
@@ -1469,7 +1474,8 @@ Commit: `✨ feat(gc): old block free-list allocator and per-block sweep`
 **Files:**
 - Modify: `src/gc/gc_mark.c/.h`（置色/扫描/STW/同步完成/校验）、`gc_sweep.c`（perm 清位、slab 清理接入）、
   `gc.c`（`gcMarkSlot`/roots/记账/guard）、`gc_young.c`（`gcCollectAll`/`gcSafepoint`/`gcCopyOf`/`gcForwardSlot`/minor 锁）、
-  `gc.h`、`gc_old.h`（`live` 删除）、`src/obj/slab.c/.h`、`gc/gc.h` 字段、`src/vm/vm.c`（统计行）、`src/obj/obj.c`
+  `gc.h`、`gc_old.h`（`live` 删除）、`src/obj/slab.c/.h`、`gc/gc.h` 字段、`src/vm/vm.c`（统计行）、`src/obj/obj.c`、
+  `src/plat/plat_thread.h/.c`（`platThreadId`：GC 锁重入判定）
 - Test: `tests/unit/test_gc_mark.c`（+5）、`tests/unit/test_gc_young.c`（迁移）
 
 - [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；头文件追加 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、
@@ -1704,7 +1710,50 @@ bool msVmAllocGuard(MsVM* vm) {
 
 追加 include：`<math.h>`、`"gc/gc_old.h"`、`"gc/gc_sweep.h"`、`"gc/gc_stats.h"`、`"obj/obj_func.h"`、`"plat/plat_time.h"`；
 追加宏 `GC_ASSIST_MAX_OBJECTS 256`（单次 assist 对象数上限）、`GC_MARK_BATCH 256`（每步对象数上限）、
-`GC_MARK_BATCH_BYTES (16u * 1024u)`（每步字节上限）。`gcConcurrentFree` 之后追加：
+`GC_MARK_BATCH_BYTES (16u * 1024u)`（每步字节上限）。
+
+**GC 锁改可重入（mutator）**——minor GC 全程持锁（Step 4.5(c)），其晋升经 `gcOldAlloc` 再次取锁；SRWLOCK / pthread
+mutex 不可重入，尾块恰好写满时晋升落入慢路径即自死锁。以 owner + 深度实现重入（GC 线程从不嵌套，走同一入口）：
+
+`src/plat/plat_thread.h` 声明、`.c` 两段实现：
+
+```c
+ms_u64 platThreadId(void);  // 调用线程标识，恒非 0（仅作相等比较：GC 锁重入判定）
+```
+```c
+ms_u64 platThreadId(void) { return (ms_u64)GetCurrentThreadId(); }     // Win32 段
+ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // POSIX 段（左移保非 0 且单射）
+```
+
+`gc_mark.h` `GcConcurrent` 追加 `PlatAtomic lockOwner;  // 持锁线程标识（0 = 无人）`、`int32_t lockDepth;  // 重入深度（仅持锁者读写）`；
+`gc_mark.c` 以此**替换** Task 3 版 `gcLock/gcUnlock`：
+
+```c
+void gcLock(MsVM* vm) {
+  GcConcurrent* c = vm->heap->conc;
+  MS_ASSERT(c != NULL);
+  ms_u64 self = platThreadId();
+  if (platAtomicLoad(&c->lockOwner, memory_order_relaxed) == self) {
+    c->lockDepth++;  // 重入：持锁的 mutator 在嵌套路径再次取锁（minor 晋升期分配、锁区间内 STW）
+    return;
+  }
+  platMutexLock(&c->lock);  // 非 owner 读到陈旧值也无害：只会多等一次互斥量
+  platAtomicStore(&c->lockOwner, (ms_i64)self, memory_order_relaxed);
+  c->lockDepth = 1;
+}
+
+void gcUnlock(MsVM* vm) {
+  GcConcurrent* c = vm->heap->conc;
+  MS_ASSERT(c != NULL && platAtomicLoad(&c->lockOwner, memory_order_relaxed) == platThreadId());
+  if (--c->lockDepth > 0) {
+    return;
+  }
+  platAtomicStore(&c->lockOwner, 0, memory_order_relaxed);
+  platMutexUnlock(&c->lock);
+}
+```
+
+`gcConcurrentFree` 之后追加：
 
 ```c
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
@@ -1905,8 +1954,14 @@ void gcMajorSafepoint(MsVM* vm) {  // MARKING 期安全点（23-gc §6 握手）
   gcLock(vm);
   if (gcPhaseLoad(heap) == GC_PHASE_MARKING) {  // 持锁复核（GC 线程可推进阶段）
     heap->collecting = true;
-    if (heap->gcThreadOff || c->markIdle) {
-      (void)gcStw2Locked(vm);  // GC 线程已排空：STW#2
+    if (heap->gcThreadOff) {
+      // GC 线程停用：无人推进清扫——本安全点同步完成整个周期（STW#2 → 清扫全部 → finalize）
+      (void)gcStw2Locked(vm);
+      while (gcSweepStep(vm)) {
+      }
+      gcSweepFinalize(vm);
+    } else if (c->markIdle) {
+      (void)gcStw2Locked(vm);  // GC 线程已排空：STW#2（清扫交 GC 线程）
     } else if (c->assistDebt > 0) {
       gcMarkRoots(vm);  // 栈重扫：新入栈对象尽早置色，减小 STW#2
       gcAssistLocked(vm, false);
@@ -1958,6 +2013,7 @@ int32_t gcDebugValidateMarks(MsVM* vm) {
   c->validating = true;
   c->visitCount = 0;
   gcMarkRoots(vm);
+  gcWalkYoung(vm);  // young→old 边由 STW#1 的 young 走查覆盖：一并校验（young 对象本身不入访问队列）
   for (int32_t i = 0; i < c->visitCount; i++) {
     gcScanObject(vm, c->visit[i]);  // validating 态：gcMarkSlot → gcVisitPush
   }
@@ -2272,7 +2328,7 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
 - [ ] **Step 4.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
-Expected: `gc_mark` 13 用例 PASS；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
+Expected: `gc_mark` 14 用例 PASS；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
 
 - [ ] **Step 4.9: 全量回归 + 提交**
 
@@ -2540,11 +2596,8 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     return NULL;  // 前瞻（guard 恒 false——返回值保留给未来分配点即时失败）
   }
   size_t chunkSize = heap->slabChunk[pool];
-  // T027：阶段非 OFF 时持 GC 锁——free-list 与清扫器回池互斥，诞生色须在锁内判定
-  bool lk = heap->conc != NULL && gcPhaseLoad(heap) != GC_PHASE_OFF;
-  if (lk) {
-    gcLock(vm);
-  }
+  // T027：并发基础设施存在即持 GC 锁（可重入）——free-list 与清扫器回池互斥，诞生色与计数须在锁内判定/改动
+  bool lk = gcLockIfActive(vm);
   MsObj* obj = heap->slabFree[pool];
   GcSlabArena* a;
   if (obj != NULL) {  // free-list 命中：同址复用（回收洞只经池，不回 bump）
@@ -2571,9 +2624,7 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   obj->size = chunkSize;
   heap->slabBytes += chunkSize;
   heap->slabCount++;
-  if (lk) {
-    gcUnlock(vm);
-  }
+  gcUnlockIfActive(vm, lk);
   gcBornOldNote(vm, chunkSize);
   return obj;
 }
@@ -2604,34 +2655,14 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
         gcWriteBarrierUnlock(vm);  // 锁区间内无分配/无用户代码；闭合 upvalue 的屏障在锁外
 ```
 
-（RESUME 仅读取 `co->stack`，无需锁。）
-
-- [ ] **Step 5.6b: 锁区间纪律可执行化**（Task 2 审查建议的采纳）——"mutator 持 GC 锁期间不得调用屏障"仅靠纪律维持，
-  违反即自死锁（SRWLOCK / pthread mutex 不可重入）；Debug 断言把它变成可执行检查
-
-`src/plat/plat_thread.h` 声明、`.c` 两段实现：
-
-```c
-ms_u64 platThreadId(void);  // 调用线程标识，恒非 0（仅作相等比较：Debug 断言判定锁持有者）
-```
-```c
-ms_u64 platThreadId(void) { return (ms_u64)GetCurrentThreadId(); }     // Win32 段
-ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // POSIX 段（左移保非 0 且单射）
-```
-
-`gc_mark.h` `GcConcurrent` 追加 `ms_u64 lockOwner;  // 持锁线程标识（0 = 无人；Debug 断言用）`；`gcLock` 末尾
-`c->lockOwner = platThreadId();`，`gcUnlock` 首行 `c->lockOwner = 0;`；`gcWriteBarrierSlow` 与 `gcWriteBarrierRemoveSlow`
-入口各加：
-
-```c
-  MS_ASSERT(c->lockOwner != platThreadId());  // 持锁期间调用屏障 = 锁区间内调屏障 = 自死锁（纪律可执行化）
-```
+（RESUME 仅读取 `co->stack`，无需锁。锁区间内的 `MS_ARRAY_PUSH`（realloc）与 `gcCardMark` 均不取锁；即使区间内
+出现屏障调用，Task 4 的可重入 GC 锁也使其不会自死锁——Task 2 审查建议的"持锁期间调屏障"Debug 断言因此不再需要。）
 
 - [ ] **Step 5.7: 跑测通过**
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 18 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 19 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3260,7 +3291,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 20 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 21 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
