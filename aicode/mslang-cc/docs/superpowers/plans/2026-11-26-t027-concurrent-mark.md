@@ -3290,11 +3290,13 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   obj->size = chunkSize;
   heap->slabBytes += chunkSize;
   heap->slabCount++;
+  gcBornOldNote(vm, chunkSize);  // 锁内记账：assistDebt / markTotalEst 与 GC 线程的 assist 读互斥（同 gcOldAlloc）
   gcUnlockIfActive(vm, lk);
-  gcBornOldNote(vm, chunkSize);
   return obj;
 }
 ```
+
+`gcBornOldNote` 的调用由 Task 4 落在 `msSlabAlloc` 内（解锁之后）；本次替换把它移到解锁之前。
 
 - [ ] **Step 5.5: 实现——slab 清扫范围快照（`gc_sweep.c`）**
 
@@ -4535,6 +4537,13 @@ jobs:
       - name: fuzz (sanitizer build)
         run: python tools/fuzz_gc.py --count 2000 --hours "${{ github.event.inputs.hours || '2' }}"
 ```
+
+本机 ctest 挂起防护（Task 4 实现者报告的环境问题）：根 `CMakeLists.txt` 只有 `enable_testing()`、没有 `include(CTest)`，
+全部测试项**没有任何默认超时**；Windows Debug 下 `MS_ASSERT` 触发时 `abort()` 经 Windows Error Reporting 挂住而不退出，
+ctest 会无限期等待。最小修法：`enable_testing()` 之前 `set(DART_TESTING_TIMEOUT 300)` 并改为 `include(CTest)`
+（使全部测试项获得默认超时）。若 `include(CTest)` 引入不可接受的副作用，改用对每个 `add_test` 统一
+`set_tests_properties(... PROPERTIES TIMEOUT 300)` 的等价方案。验证：临时在任一单测里放一条恒假的 `MS_ASSERT`，
+`ctest -R <该测试> -VV` 须在超时后被判失败而非永久挂起（跑完还原并在报告中说明）。
 
 - [ ] **Step 10.5: 跑测通过**
 
