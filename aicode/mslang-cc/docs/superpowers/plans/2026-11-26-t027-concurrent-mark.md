@@ -3368,6 +3368,218 @@ Run: `ctest --test-dir build --output-on-failure` → 197 全绿；
 `$env:MS_GC_STRESS='1'; ctest --test-dir build --output-on-failure; $env:MS_GC_STRESS=''` → 全绿
 Commit: `✨ feat(gc): concurrent mark thread, hybrid barrier activation and lazy concurrent sweep`
 
+落地：`3e74c4c8e`（spec ✅：五条自述偏离均为必要修正，含计划 `gcThreadMain` 直接调 `platCondWait` 的真缺陷——GC 线程休眠期间
+mutator 的加/解锁把 owner 记账改写为 0，醒后 `gcUnlock` 必挂断言；质量 **With fixes**：实现本身无正确性缺陷——三组交错穷举
++ 独立压力实验（三配置、≈25 万检查点）+ 两处 bug 注入（去掉封口守卫 → `gcFreeListTake` 活锁；去掉 slab 快照跳过 → 有根
+chunk 被回收，6/6 检出）均通过。唯一 Important 是测试债，即下项。
+
+- [ ] **Step 5.9: 审查后返工——核心交错的确定性用例**
+
+质量审查指出："GC 线程自行排空 → 握手 STW#2 → **并发清扫期间 mutator 分配**"没有被已提交用例确定性钉住，而它是本任务
+风险最高的交错。控制者的初版设计经审查员实验推翻（小堆上 GC 线程在 mutator 第一批分配内就扫完置 `SWEEP_DONE`，交错退化为
+"扫完才分配"；"尾块余量放不下 70KB 必走慢路径"前提不成立；数条断言对目标交错不敏感；漏了 slab 面）。下述用例改编自审查员
+经实验验证的压测（8×10 轮 + 两配置 ×4×10 轮零失败），并做一处加强：用 `threadHold` 把最危险的交错变成完全确定性的。
+
+1. **测试钩子**（`src/gc/gc_mark.c/.h`）：新增
+   ```c
+   // 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）
+   void gcSetGcThreadHold(MsVM* vm, bool hold) {
+     GcConcurrent* c = vm->heap->conc;
+     MS_ASSERT(c != NULL);
+     gcLock(vm);
+     c->threadHold = hold;
+     if (!hold) {
+       platCondSignal(&c->wake);
+     }
+     gcUnlock(vm);
+   }
+   ```
+   `GcConcurrent.threadHold` 与既有用例（`mutatorAssistQuota`、`bornDuringSweepNotSwept`）里对它的直接写入一律改经此钩子
+2. **观测计数器**：`GcHeap` 追加 `ms_u64 guardedSeals;  // 测试观测：封口"尚待清扫的快照尾块"的次数（守卫拦下入链）`，
+   `gcHeapInit` 置 0；`gcSealTailResidual` 守卫**拦下**入链的分支内 `heap->guardedSeals++`
+3. **新用例** `lazySweepWithConcurrentAllocation` + 审计辅助 `auditOldHeap`（代码见下；`main` 表追加，`gc_mark` 33 → 34）
+4. **注释**：(a) `gc_mark.h` 的 `gcDebugValidateMarks` 声明补"须在 GC 线程被按住或停用时调用——真线程下清扫步会清 MARK
+   位而误报"；(b) `gcSetGcThreadEnabled` 声明补"`false` 仅对尚未创建线程的堆生效（`gcMajorStart` 时判定）；线程已存在时
+   用 `gcSetGcThreadHold`"；(c) `src/vm/generator.c` `relinkUpvalues` 注释的"16B 撕裂读"改"多字 `MsValue` 撕裂读"
+5. **防御断言**：`gcConcurrentFree` 入口加 `MS_ASSERT(platAtomicLoad(&heap->conc->lockOwner) != (ms_i64)platThreadId());`
+   ——持 GC 锁调用 `gcHeapFree` 会与停线程的裸锁自死锁（当前无触发路径）
+6. **`majorNs` 改 ns 累加**：`gcStw2Locked` 的 `heap->majorNs += (c->lastStw1Ns + stw2Ns) / 1000u;` 去掉截断，
+   `src/vm/vm.c` 的统计行改为打印 `majorNs / 1000`；`gc.h` 字段注释与 `gc.c` 两处置零注释的单位改 ns。
+   现状每周期按 µs 截断，亚微秒周期贡献 0——`stwDurationsReported` 不得不加一个存活集绕开；根因修掉后该存活集无害，保留
+
+审查中未采纳 / 转出的建议（记录以免重复提出）：GC 线程步间无退避（吞吐与尾延迟问题，非正确性；清扫总量有界排除饿死——
+Task 9 浸泡测试观察 STW 分位后再决策，勿盲改）；线程创建失败的降级路径未测（需故障注入；语义与已测的 `gcThreadOff`
+模式同构）；绊线盲区四条（Debug 工具的合理折衷，已在注释声明）。
+
+用例代码（`tests/unit/test_gc_mark.c`；复用文件内既有的 `TestNode`/`oldNode`/`testMarkNode`/`oldListRaw`/`expectWalkCloses`）：
+
+```c
+// 堆结构审计（阶段 OFF、mutator 静止时）：块走查闭合、记账闭合、partialBlocks 有界无环无重复且节点升序不重叠、slab 记账对称
+static void auditOldHeap(TestCtx* ctx, MsVM* vm) {
+  GcHeap* h = vm->heap;
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+  EXPECT(ctx, h->releasedCount == 0 && h->sweepCursor == NULL && h->sweepPermCursor == NULL);
+  size_t objSum = 0;
+  for (GcBlock* b = h->oldBlocks; b != NULL; b = b->next) {
+    expectWalkCloses(ctx, b);
+    objSum += (size_t)b->objCount;
+  }
+  EXPECT_EQ(ctx, (long long)h->oldCount, (long long)objSum);
+  size_t partialSum = 0;
+  int32_t nPartial = 0;
+  GcBlock* seen[4096];
+  for (GcBlock* b = h->partialBlocks; b != NULL; b = b->nextPartial) {
+    if (nPartial >= 4096) {
+      EXPECT(ctx, false);  // 链表有界：成环在此显形
+      return;
+    }
+    for (int32_t i = 0; i < nPartial; i++) {
+      if (seen[i] == b) {
+        EXPECT(ctx, false);  // 重复入链 / 成环
+        return;
+      }
+    }
+    seen[nPartial++] = b;
+    size_t sum = 0;
+    const MsObj* prev = NULL;
+    int32_t hops = 0;
+    for (const MsObj* nd = b->freeHead; nd != NULL; nd = nd->next) {
+      EXPECT(ctx, (nd->flags & MS_OBJ_FREE) != 0 && nd->size >= sizeof(MsObj) && (nd->size & 15) == 0);
+      EXPECT(ctx, (const ms_u8*)nd >= b->base && (const ms_u8*)nd < b->bump);
+      EXPECT(ctx, prev == NULL || (const ms_u8*)prev < (const ms_u8*)nd);  // 升序不重叠
+      prev = nd;
+      sum += nd->size;
+      if (++hops > (int32_t)((b->limit - b->base) / 32)) {
+        EXPECT(ctx, false);  // 空闲链有界
+        break;
+      }
+    }
+    EXPECT_EQ(ctx, (long long)b->freeBytes, (long long)sum);
+    partialSum += b->freeBytes;
+  }
+  EXPECT_EQ(ctx, (long long)h->oldFree, (long long)partialSum);
+  int32_t usedSum = 0;
+  size_t bytesSum = 0;
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {
+    if (h->slabChunk[p] == 0) {
+      continue;
+    }
+    for (GcSlabArena* a = h->slabArena[p]; a != NULL; a = a->next) {
+      int32_t inUse = 0;
+      for (int32_t i = 0; i < a->chunkCount; i++) {
+        if ((a->inUse[i >> 3] & (ms_u8)(1u << (i & 7))) != 0) {
+          inUse++;
+        }
+      }
+      EXPECT_EQ(ctx, (long long)a->usedCount, (long long)inUse);
+      usedSum += inUse;
+      bytesSum += (size_t)inUse * h->slabChunk[p];
+    }
+  }
+  EXPECT_EQ(ctx, (long long)h->slabCount, (long long)usedSum);
+  EXPECT_EQ(ctx, (long long)h->slabBytes, (long long)bytesSum);
+}
+```
+
+```c
+TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程并发清扫，mutator 同时经全部 old 侧路径分配
+  char saved[64];                         //（慢路径 assist / 封口 / 新块 / large / slab 新 arena / minor 晋升）
+  const char* force = getenv("MS_FORCE_GC");  // 受控非 force：强制 full 会在安全点提前完成周期
+  snprintf(saved, sizeof(saved), "%s", force != NULL ? force : "");
+  setEnv("MS_FORCE_GC", "");
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  const int32_t kLive = 200;
+  MsObjList* graph = oldListRaw(&vm);     // 有根存活图（old 不可移动：本地指针即栈槽 root 的稳定视图）
+  MsObjList* slabLive = oldListRaw(&vm);  // 有根 slab chunk（跨周期存活）
+  msVmPush(&vm, msValueObj(&graph->head));
+  msVmPush(&vm, msValueObj(&slabLive->head));
+  for (int32_t i = 0; i < kLive; i++) {
+    TestNode* n = oldNode(&vm, (ms_u64)i + 1);
+    EXPECT(ctx, msObjListPush(&vm, graph, msValueObj(&n->head)));
+  }
+  ms_u64 sum = (ms_u64)kLive * ((ms_u64)kLive + 1) / 2;
+  for (int round = 0; round < 3; round++) {
+    gcSetGcThreadHold(&vm, true);  // 每轮重新按住：STW#1/STW#2 与首个慢路径分配期间只有 mutator 推进
+    for (int i = 0; i < 300; i++) { (void)oldNode(&vm, 0xAB00); }    // 小垃圾
+    for (int i = 0; i < 400; i++) { (void)gcOldAlloc(&vm, 60000); }  // ~200 个纯垃圾块：并发清扫撑过整个风暴
+    for (int i = 0; i < 4; i++) { (void)gcLargeAlloc(&vm, 40 * 1024); }
+    for (int i = 0; i < 60; i++) { (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue)); }
+    for (int i = 0; i < 20; i++) {  // 有根 UPVALUE chunk：出生相位各异
+      MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+      EXPECT(ctx, chunk != NULL && msObjListPush(&vm, slabLive, msValueObj(chunk)));
+    }
+    for (int i = 0; i < 20; i++) {  // 稀释：链表有界，顺带覆盖 chunk 回池与同址复用
+      MsValue out = msValueNil();
+      EXPECT(ctx, msObjListRemoveAt(&vm, slabLive, 0, &out));
+    }
+    {  // 确定性尾块预备：当前尾块精确填满，再让 90KB 白垃圾落进新块。STW#2 时快照尾块 freeHead == NULL、余量
+       // 131072 − 90000 − 4000（下方恰 50 个 80B 晋升）= 37072：放不下 70KB；块内有黑有白 → 清扫后必重建出空闲段
+      GcBlock* t = h->oldTail;
+      size_t resid = (size_t)(t->limit - t->bump) & ~(size_t)15;
+      if (resid >= 16) {
+        (void)gcOldAlloc(&vm, resid);
+      }
+      (void)gcOldAlloc(&vm, 90000);
+    }
+    gcMajorStart(&vm);
+    for (int32_t i = round % 4; i < kLive; i += 4) {  // 标记期经屏障改图（慢路径）+ 安全点 assist
+      TestNode* fresh = oldNode(&vm, (ms_u64)i + 1);
+      EXPECT(ctx, msObjListSet(&vm, graph, i, msValueObj(&fresh->head)));
+      gcSafepoint(&vm);
+    }
+    gcMajorFinishMark(&vm);  // 同步 STW#2 → SWEEPING：返回时 GC 线程（被按住）一步未扫
+    EXPECT_EQ(ctx, GC_PHASE_SWEEPING, (int)gcPhaseLoad(h));
+    for (int i = 0; i < 20; i++) {  // 快照后新建的 BOUND arena（本堆首次使用该池）：白诞生，本周期不得回收
+      MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_BOUND_METHOD, sizeof(MsObjBoundMethod));
+      EXPECT(ctx, chunk != NULL && msObjListPush(&vm, slabLive, msValueObj(chunk)));
+    }
+    (void)gcOldAlloc(&vm, 70000);  // 慢路径：free-list 无可容段 → assist 8 块 → 封口尚未被扫的快照尾块（守卫拦下入链）
+    EXPECT_EQ(ctx, (long long)(round + 1), (long long)h->guardedSeals);  // 每轮恰一次：线程被按住，交错完全确定
+    gcSetGcThreadHold(&vm, false);  // 放行并唤醒：GC 线程开始并发清扫剩余的 ~190 块
+    for (int i = 0; i < 29; i++) { (void)gcOldAlloc(&vm, 70000); }  // 慢路径风暴：未命中 → assist → 封口 → 新块
+    for (int i = 0; i < 200; i++) { (void)gcOldAlloc(&vm, 80); }   // free-list 命中 / 尾块 bump
+    for (int i = 0; i < 5; i++) { (void)gcLargeAlloc(&vm, 150000); }
+    for (int i = 0; i < 600; i++) { (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue)); }
+    for (int i = 0; i < 10; i++) { (void)oldNode(&vm, 0xCD00); }  // minor 与清扫步并发
+    gcMajorFinish(&vm);
+    auditOldHeap(ctx, &vm);
+    ms_u64 got = 0;
+    for (int32_t i = 0; i < kLive; i++) {  // 存活图：校验和、未被并入空闲段、槽位引用有效
+      if (graph->items[i].kind != MS_VAL_OBJ) {
+        EXPECT(ctx, false);
+        break;
+      }
+      TestNode* n = (TestNode*)graph->items[i].as.obj;
+      got += n->magic;
+      EXPECT(ctx, (n->head.flags & MS_OBJ_FREE) == 0 && gcSlotRefValid(&vm, &graph->items[i]));
+    }
+    EXPECT_EQ(ctx, (long long)sum, (long long)got);
+    for (int32_t i = 0; i < slabLive->count; i++) {  // 有根 slab chunk（含快照后新 arena 的 BOUND chunk）存活
+      EXPECT(ctx, msSlabChunkInUse(h, slabLive->items[i].as.obj) && gcSlotRefValid(&vm, &slabLive->items[i]));
+    }
+  }
+  msVmFree(&vm);
+  setEnv("MS_FORCE_GC", saved);
+}
+```
+
+设计要点（改编时勿走样，均为审查员实验踩过的坑）：垃圾块必须在尾块预备**之前**分配（否则预备块被超越、快照尾漂移）；
+90KB 垃圾必须在 `gcMajorStart` **之前**分配（之后分配即黑，尾块无空闲段可重建，守卫缺失时也不成环——用例失明）；
+`kLive = 200` / 步长 4（恰 50 个 80B 晋升）/ 90000 三者联动决定余量 37072，勿单独改动；BOUND 的类型与 sizeof 必须精确匹配
+（否则 `slabPoolOf` 落空走通用路径）；BOUND chunk 必须有根且位于风暴最前；多轮共用一个 VM（跨周期状态：陈旧记账、arena
+`sweptCycle` 结转、上轮搁置尾块的回收）。风暴中后段**不要**断言 phase——中途转 `SWEEP_DONE` 是合法交错。
+敏感性：审查员以 bug 注入验证过同类用例——去掉封口守卫 → 活锁/审计失败；去掉 slab 快照跳过 → 有根 BOUND chunk 被回收。
+
+Run: `cmake --build build` → `build\tests\test_gc_mark.exe`（带 120s 超时；预期 3–8 s）→ 34 用例全过，重复 10 遍无偶发；
+**变异检查**：临时去掉 `gcSealTailResidual` 的守卫（`|| 1`）→ 用例须挂死或审计失败（带超时）；还原。再临时短路 `gcSweepStep`
+的 `seq > sweepArenaEnd` 跳过 → 用例须在 BOUND chunk 断言处失败；还原并在报告中确认 diff 干净。
+`cmake --build build --clean-first` → 全量 197 × 四配置（`ctest --timeout 120`）。
+Commit: `🧪 test(gc): deterministic concurrent-sweep allocation interleaving with heap audit`
+
 ---
 
 ## Task 6: 跑器 `.env` 侧文件
@@ -3988,7 +4200,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 35 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 36 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
