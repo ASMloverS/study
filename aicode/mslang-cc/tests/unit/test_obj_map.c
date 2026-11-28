@@ -120,6 +120,43 @@ TEST(mapInsertionOrder) {  // put b,a,c → remove a → 再 put a：seq 链 b,c
   msVmFree(&vm);
 }
 
+TEST(tombstonePayloadCleared) {  // 屏障槽位契约：墓碑槽位会被原位复用（Put 经屏障写 key）——载荷须清为 nil，不留过期指针
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjMap* m = msObjMapNew(&vm);
+  EXPECT(ctx, m != NULL);
+  if (m == NULL) {
+    msVmFree(&vm);
+    return;
+  }
+  msVmPush(&vm, msValueObj(&m->head));  // root（同 mapInsertionOrder）
+  MsValue k = msValueObj(&msInternBytes(&vm, "k", 1)->head);
+  MsValue v = msValueInt(5);
+  MsMapOp op = msObjMapPut(&vm, m, &k, &v);
+  EXPECT_EQ(ctx, MS_MAP_OK, op);
+  MsValue old = msValueNil();
+  op = msObjMapRemove(&vm, m, &k, &old);
+  EXPECT_EQ(ctx, MS_MAP_OK, op);
+  EXPECT_EQ(ctx, 5, old.as.i);  // 调用方仍取到被删值
+  int32_t tombs = 0;
+  for (int32_t i = 0; i < m->cap; i++) {
+    if (m->slots[i].state == MS_MSS_TOMBSTONE) {
+      tombs++;
+      EXPECT(ctx, msIsNil(&m->slots[i].key) && msIsNil(&m->slots[i].value));
+    }
+  }
+  EXPECT_EQ(ctx, 1, tombs);
+  MsValue v2 = msValueInt(6);
+  op = msObjMapPut(&vm, m, &k, &v2);  // 复用墓碑槽：屏障读 key 的"旧值"（须为 nil）
+  EXPECT_EQ(ctx, MS_MAP_OK, op);
+  MsValue got = msValueNil();
+  op = msObjMapGet(m, &k, &got);
+  EXPECT_EQ(ctx, MS_MAP_OK, op);
+  EXPECT_EQ(ctx, 6, got.as.i);
+  EXPECT_EQ(ctx, 1, m->liveCount);
+  msVmFree(&vm);
+}
+
 TEST(mapNumericTowerKeys) {  // m[1]=1; m[1.0]=2 → 单键值 2（02 §7 hash(1)==hash(1.0) 同槽）
   MsVM vm;
   msVmInit(&vm);
@@ -910,6 +947,7 @@ TEST(gcPressureMapsSetsTuples) {  // 小堆 200 轮混合容器：墓碑/再哈�
 int main(void) {
   TestCtx ctx = {0};
   mapInsertionOrder(&ctx);
+  tombstonePayloadCleared(&ctx);
   mapNumericTowerKeys(&ctx);
   mapNumericEdgeDomains(&ctx);
   mapUnhashableKey(&ctx);

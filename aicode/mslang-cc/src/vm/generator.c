@@ -35,12 +35,16 @@ void msVmGeneratorSuspendEntry(MsVM* vm) {
   vm->stackTop = base;                    // 结果保持活跃栈顶（OP_RETURN 同款）
 }
 
-// 恢复期 upvalue 重联：closed 值回拷帧槽（挂起期间闭包写入同步）+ location 重指 + 按地址降序插回开放链
+// 恢复期 upvalue 重联：closed 值回拷帧槽（挂起期间闭包写入同步）+ location 重指 + 按地址降序插回开放链。
+// 整段持 GC 锁：closed 的写与扫描器"读 location == &closed 后读 closed"必须互斥（否则引入 16B 撕裂读）；
+// 区间内只做结构变更（无分配/无安全点）
 static void relinkUpvalues(MsVM* vm, MsObjCoroutine* co, int32_t base) {
+  gcWriteBarrierLock(vm);
   for (int32_t i = 0; i < co->linkCount; i++) {
     MsObjUpvalue* u = co->links[i].upv;
     MsValue* slot = &vm->stack[base + co->links[i].slotOff];
     *slot = u->closed;
+    u->closed = msValueNil();  // 重开即清：开放期 closed 恒为 nil——再次闭合时屏障的 Yuasa 读不得读到过期指针
     MsObjUpvalue* prev = NULL;
     MsObjUpvalue* cur = vm->openUpvalues;
     while (cur != NULL && cur->location > slot) {
@@ -56,6 +60,7 @@ static void relinkUpvalues(MsVM* vm, MsObjCoroutine* co, int32_t base) {
     }
   }
   co->linkCount = 0;  // 已全部重开（表容量保留复用）
+  gcWriteBarrierUnlock(vm);
 }
 
 bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {

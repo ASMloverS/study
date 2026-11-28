@@ -86,7 +86,7 @@ typedef struct GcHeap {
   ms_u64 minorNs[64];          // minor 耗时样本环（µs）
   int32_t minorNsCount;
   ms_u64 majorNs;              // full 单次耗时累计 µs——统计输出归 Task 7 per spec §5
-  size_t heapGoal;             // full 触发目标（上轮存活 × goalRatio）
+  size_t heapGoal;             // major 触发目标：初值 = fullFloor；每轮 finalize 按 max(存活 × goalRatio, fullFloor) 重算
   double goalRatio;            // MS_GC_GOAL（缺省 2.0）
   bool stress;                 // 诊断开关：env MS_GC_STRESS——安全点强制 minor + 失效 from-space 载荷投毒
   bool gcPending;              // young 溢出待收（分配点不回收：置位后由最近安全点 gcSafepoint 执行 minor）

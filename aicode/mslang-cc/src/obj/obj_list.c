@@ -66,14 +66,15 @@ bool msObjListPush(MsVM* vm, MsObjList* list, MsValue v) {
 }
 
 bool msObjListReserve(MsVM* vm, MsObjList* list, int32_t n) {
-  (void)vm;
   if (n <= list->cap) {
     return true;  // 容量已足（n 为 BUILD_LIST u8 计数，恒 >= 0）
   }
   int32_t cap = n < 8 ? 8 : n;
   int32_t oldCap = list->cap;
+  gcWriteBarrierLock(vm);  // 与 listGrow 一致：realloc 搬迁与置 nil 对 GC 扫描互斥
   MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
   if (items == NULL) {
+    gcWriteBarrierUnlock(vm);
     return false;
   }
   for (int32_t i = oldCap; i < cap; i++) {
@@ -81,6 +82,7 @@ bool msObjListReserve(MsVM* vm, MsObjList* list, int32_t n) {
   }
   list->items = items;
   list->cap = cap;
+  gcWriteBarrierUnlock(vm);
   return true;
 }
 
@@ -141,6 +143,7 @@ bool msObjListRemoveAt(MsVM* vm, MsObjList* list, ms_i64 i, MsValue* out) {
   gcWriteBarrierLock(vm);  // T027：memmove 挪位与 GC 扫描互斥
   memmove(&list->items[at], &list->items[at + 1], sizeof(MsValue) * (size_t)(list->count - at - 1));
   list->count--;
+  list->items[list->count] = msValueNil();  // 腾空的新尾槽置 nil：[count, cap) 恒为 nil（后续 append/尾插的屏障会读它）
   gcWriteBarrierUnlock(vm);
   gcWriteBarrierRemove(vm, out);  // 被移除值脱离扫描面（锁外置色：置色自身持锁）
   list->version++;
@@ -151,7 +154,12 @@ void msObjListClear(MsVM* vm, MsObjList* list) {
   for (int32_t i = 0; i < list->count; i++) {
     gcWriteBarrierRemove(vm, &list->items[i]);  // T027 删除屏障：全部元素脱离扫描面
   }
+  gcWriteBarrierLock(vm);  // 置 nil 与扫描互斥：扫描器若已读到旧 count，无锁并发的 16B 写会造成撕裂读
+  for (int32_t i = 0; i < list->count; i++) {
+    list->items[i] = msValueNil();  // 屏障槽位契约：清空后载荷不得留存过期指针
+  }
   list->count = 0;  // 容量保留（复用免再分配）
+  gcWriteBarrierUnlock(vm);
   list->version++;
 }
 

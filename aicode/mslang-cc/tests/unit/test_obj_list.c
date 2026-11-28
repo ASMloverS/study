@@ -124,6 +124,38 @@ TEST(reservedSlotsStartNil) {  // 预留槽位 nil 初始化：append 的删除�
   msVmFree(&vm);
 }
 
+TEST(vacatedSlotsStayNil) {  // 屏障槽位契约：[count, cap) 恒为 nil——腾空的槽位会被后续 append/尾插的屏障读到"旧值"
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjList* list = msObjListNew(&vm);
+  EXPECT(ctx, list != NULL);
+  if (list == NULL) {
+    msVmFree(&vm);
+    return;
+  }
+  MsValue out = msValueNil();
+  for (int i = 0; i < 3; i++) {
+    EXPECT(ctx, msObjListPush(&vm, list, msValueInt(100 + i)));  // [100,101,102]
+  }
+  EXPECT(ctx, msObjListRemoveAt(&vm, list, 2, &out) && out.as.i == 102);  // 删末元素：该槽立即成为"仅存引用"
+  EXPECT(ctx, msIsNil(&list->items[2]));
+  EXPECT(ctx, msObjListRemoveAt(&vm, list, 0, &out) && out.as.i == 100);  // memmove 左移后旧尾槽留有末元素的残留副本
+  EXPECT_EQ(ctx, 1, list->count);
+  EXPECT(ctx, msIsNil(&list->items[1]));
+  EXPECT(ctx, msObjListInsert(&vm, list, 1, msValueInt(7)));  // 尾插：屏障读 items[1] 的"旧值"（须为 nil）
+  EXPECT_EQ(ctx, 2, list->count);
+  EXPECT(ctx, msObjListGet(list, 1, &out) && out.as.i == 7);
+  for (int32_t i = list->count; i < list->cap; i++) {
+    EXPECT(ctx, msIsNil(&list->items[i]));
+  }
+  msObjListClear(&vm, list);
+  EXPECT_EQ(ctx, 0, list->count);
+  for (int32_t i = 0; i < list->cap; i++) {
+    EXPECT(ctx, msIsNil(&list->items[i]));  // 清空后载荷不得留存过期指针
+  }
+  msVmFree(&vm);
+}
+
 TEST(listNegativeIndexAndBounds) {  // §5.1 负索引/越界
   MsVM vm;
   msVmInit(&vm);
@@ -576,6 +608,7 @@ int main(void) {
   TestCtx ctx = {0};
   listGrowthDoubling(&ctx);
   reservedSlotsStartNil(&ctx);
+  vacatedSlotsStayNil(&ctx);
   listNegativeIndexAndBounds(&ctx);
   listInsertRemoveClearReverse(&ctx);
   listVersionBumpRules(&ctx);

@@ -284,12 +284,12 @@ MsMapOp msObjMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOl
     return op;
   }
   MsMapSlot* s = &m->slots[hit];
-  MsValue oldKey = s->key;  // T027：墓碑载荷留存但脱离扫描面——先拷贝供删除屏障置色
+  MsValue oldKey = s->key;  // T027：先拷贝供删除屏障置色（载荷随后清空）
   MsValue oldValue = s->value;
   if (outOld != NULL) {
     *outOld = oldValue;
   }
-  s->state = MS_MSS_TOMBSTONE;  // 键值载荷留存（探测跳过；mark 仅走 seq 链不误标）
+  s->state = MS_MSS_TOMBSTONE;  // 探测按 state 跳过；mark 仅走 seq 链（下方摘链）
   if (s->seqPrev >= 0) {
     m->slots[s->seqPrev].seqNext = s->seqNext;
   } else {
@@ -303,6 +303,10 @@ MsMapOp msObjMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOl
   m->liveCount--;  // usedCount 不减：墓碑仍占位（扩容依据）
   gcWriteBarrierRemove(vm, &oldKey);
   gcWriteBarrierRemove(vm, &oldValue);
+  // 屏障槽位契约：墓碑槽位会被原位复用（Put 经屏障写 key/value）——载荷清为 nil，不留过期指针。
+  // 无需持锁：墓碑已摘出 seq 链、探测按 state 跳过，不在任何扫描面上
+  s->key = msValueNil();
+  s->value = msValueNil();
   return MS_MAP_OK;
 }
 

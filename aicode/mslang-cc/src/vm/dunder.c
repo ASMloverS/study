@@ -343,6 +343,8 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
       m->liveCount--;
       gcWriteBarrierRemove(vm, &oldKey);
       gcWriteBarrierRemove(vm, &oldValue);
+      s->key = msValueNil();  // 屏障槽位契约（同 msObjMapRemove）：墓碑载荷清为 nil，原位复用时屏障不读过期指针
+      s->value = msValueNil();
       return MS_MAP_OK;
     }
     if (kind == DU_MAP_PUT) {

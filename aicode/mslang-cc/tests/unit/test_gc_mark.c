@@ -680,10 +680,10 @@ TEST(oldAllocationFeedsAssistDebt) {  // spec §6：每次 old 侧分配（晋�
   gcMajorStart(&vm);
   GcConcurrent* c = h->conc;
   EXPECT_EQ(ctx, (long long)(gcOldActive(h) + h->permBytes), (long long)c->markTotalEst);
-  size_t debt = (size_t)c->assistDebt;  // STW#1 清零
+  EXPECT_EQ(ctx, 0, (long long)c->assistDebt);  // STW#1 清零
   (void)gcOldAlloc(&vm, 48);
   (void)gcLargeAlloc(&vm, 40 * 1024);
-  EXPECT_EQ(ctx, (long long)(debt + 48 + 40 * 1024), (long long)c->assistDebt);
+  EXPECT_EQ(ctx, 48 + 40 * 1024, (long long)c->assistDebt);
   gcMajorFinishMark(&vm);
   gcMajorFinish(&vm);
   msVmFree(&vm);

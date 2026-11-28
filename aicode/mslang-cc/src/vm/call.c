@@ -132,6 +132,7 @@ void msVmCloseUpvalues(MsVM* vm, MsValue* fromSlot) {  // 闭合 location >= fro
   while (vm->openUpvalues != NULL && vm->openUpvalues->location >= fromSlot) {
     MsObjUpvalue* u = vm->openUpvalues;
     MsValue v = *u->location;
+    MS_ASSERT(u->closed.kind == MS_VAL_NIL);  // 开放期 closed 恒为 nil（创建时置、重开时清）——屏障的 Yuasa 读依赖之
     u->location = &u->closed;
     msWriteBarrier(vm, &u->head, &u->closed, v);  // T027 混合写屏障：闭合 = slab 对象槽写入
     vm->openUpvalues = u->next;
