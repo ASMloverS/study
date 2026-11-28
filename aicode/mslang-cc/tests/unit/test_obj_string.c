@@ -223,7 +223,7 @@ TEST(strIterators) {  // chars/bytes 迭代与 charLen/s[i] 自洽（DoD）
   vm.stackTop = 1;
   vm.stack[0] = msValueObj(&it->head);
   gcCollectAll(&vm);
-  // T026 语义迁移：移动式 GC——str 经 markFn 槽修正指向副本；过渡 full 的 msSlabSweep 回收
+  // T026 语义迁移：移动式 GC——str 经 markFn 槽修正指向副本；过渡 full 的 msSlabSweepArena 回收
   // 无根 bt（计数 2 = it + s 副本；slab 不动，it 裸字段已重定向）
   EXPECT_EQ(ctx, 2, gcHeapObjCount(&vm));
   MsObjString* s2 = it->str;  // slab 本体不动，裸字段已被 markFn 重定向（旧 C 指针 s 失效）

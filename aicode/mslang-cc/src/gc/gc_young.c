@@ -250,14 +250,6 @@ void gcMinor(MsVM* vm) {
   for (int32_t i = 0; i < heap->stickyCount; i++) {
     gcCardMark(heap, heap->sticky[i]);  // 幂等：重复宿主无害
   }
-  // 首轮 full 前 pacer 基线（23-gc §9）：heapGoal 尚为 SIZE_MAX（未历 full）时以本轮存活
-  //（old+slab+young）× goalRatio 与 MS_GC_FULL_FLOOR 取大初始化——防 old 垃圾在首个 full 前
-  // 无界增长；后续由 major 收尾 gcSweepFinalize 按存活重算覆盖
-  if (heap->heapGoal == SIZE_MAX) {
-    double goal = (double)(heap->oldBytes + heap->slabBytes + heap->youngBytes) * heap->goalRatio;
-    size_t live = goal >= (double)SIZE_MAX ? SIZE_MAX : (size_t)goal;  // 溢出封顶
-    heap->heapGoal = live < heap->fullFloor ? heap->fullFloor : live;
-  }
   struct timespec tsEnd;
   timespec_get(&tsEnd, TIME_UTC);
   heap->mode = GC_MARK;
@@ -285,6 +277,7 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {  // 分位实�
 void gcCollectAll(MsVM* vm) {
   gcMajorFinish(vm);
   gcMinor(vm);
+  vm->heap->gcPending = false;  // young 已空：溢出待收失义（T026 语义）
   gcMajorStart(vm);
   gcMajorFinish(vm);
 }
@@ -322,8 +315,8 @@ void gcSafepoint(MsVM* vm) {
         return;
       }
     } else if (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal) {
-      // pacer：oldActive ≥ heapGoal → 启动 major 周期（STW#1）。按当前值复核：同点先行完成的周期
-      //（MS_FORCE_GC 强制 full）已按存活重算 heapGoal，记账时的条件可能已不再成立——免得同点连跑两轮
+      // pacer：按当前值复核（标志是分配点记下的提示——同一安全点的强制 full 或 SWEEP_DONE finalize 可能已让条件
+      // 不再成立；不复核会多跑一轮）；oldActive ≥ heapGoal → 启动 major 周期（STW#1）
       gcMajorStart(vm);
       if (heap->gcThreadOff) {
         gcMajorFinish(vm);  // GC 线程停用：同点同步完成

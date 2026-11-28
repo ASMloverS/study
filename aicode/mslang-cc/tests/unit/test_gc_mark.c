@@ -30,10 +30,12 @@ TEST(fullFloorEnv) {  // MS_GC_FULL_FLOOR：十进制字节覆盖首轮 pacer �
   MsVM vm;
   msVmInit(&vm);
   EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->fullFloor);
+  EXPECT_EQ(ctx, 16 * 1024 * 1024, (long long)vm.heap->heapGoal);  // 初值 = 下限
   msVmFree(&vm);
   setEnv("MS_GC_FULL_FLOOR", "65536");
   msVmInit(&vm);
   EXPECT_EQ(ctx, 65536, (long long)vm.heap->fullFloor);
+  EXPECT_EQ(ctx, 65536, (long long)vm.heap->heapGoal);  // 初值 = 下限
   msVmFree(&vm);
   setEnv("MS_GC_FULL_FLOOR", "bogus");
   msVmInit(&vm);
@@ -596,7 +598,7 @@ TEST(automaticMajorViaSafepoint) {  // pacer：oldActive ≥ heapGoal → 安全
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
   GcHeap* h = vm.heap;
   gcSetGcThreadEnabled(h, false);
-  gcCollectAll(&vm);  // 建立基线（heapGoal 离开 SIZE_MAX）
+  gcCollectAll(&vm);  // 先行 full：清场，得到按存活重算的 heapGoal
   ms_u64 majors = h->majorCount;
   h->heapGoal = 1;  // 微阈：下一次经 guard 的分配即触发
   h->gcPendingFull = false;
@@ -616,6 +618,86 @@ TEST(automaticMajorViaSafepoint) {  // pacer：oldActive ≥ heapGoal → 安全
   EXPECT(ctx, !vm.hasError);
   msVmFree(&vm);
   setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
+}
+
+TEST(barrierSlowPathsShadeDuringMarking) {  // MARKING 窗口内的屏障慢路径：插入屏障立即置色新值、删除屏障置色被覆写/被删的旧值
+                                            //（删任一 gcShade 即红——同步模式下其余用例的屏障写都发生在阶段 OFF、走快路径）
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  gcSetGcThreadEnabled(vm.heap, false);
+  MsObjList* holder = oldListRaw(&vm);  // old 宿主：其槽位不在 STW#1 的 young 走查内，子对象留到 STW#2 才被扫到
+  msVmPush(&vm, msValueObj(&holder->head));
+  TestNode* overwritten = oldNode(&vm, 0xF);  // 仅由 holder[0] 持有的 old 白对象
+  TestNode* removed = oldNode(&vm, 0xE);      // 仅由 holder[1] 持有
+  TestNode* inserted = oldNode(&vm, 0xD);     // 仅由 C 指针持有（非 root）
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&overwritten->head)));
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&removed->head)));
+  gcMajorStart(&vm);  // STW#1：roots 置灰（holder）；三个 old 对象仍白
+  EXPECT(ctx, !(overwritten->head.flags & MS_OBJ_MARK) && !(removed->head.flags & MS_OBJ_MARK) &&
+              !(inserted->head.flags & MS_OBJ_MARK));
+  EXPECT(ctx, msObjListSet(&vm, holder, 0, msValueNil()));  // 覆写慢路径的 Yuasa：旧值置色
+  EXPECT(ctx, overwritten->head.flags & MS_OBJ_MARK);
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&inserted->head)));  // 慢路径的 Dijkstra：新值立即置色
+  EXPECT(ctx, inserted->head.flags & MS_OBJ_MARK);
+  MsValue out = msValueNil();
+  EXPECT(ctx, msObjListRemoveAt(&vm, holder, 1, &out));  // 删除屏障：被删旧值置色
+  EXPECT(ctx, out.as.obj == &removed->head && (removed->head.flags & MS_OBJ_MARK));
+  gcMajorFinishMark(&vm);
+  EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
+  gcMajorFinish(&vm);
+  EXPECT(ctx, !(overwritten->head.flags & MS_OBJ_FREE));  // 已失根但本周期存活（下轮才回收）：误收即并入空闲段
+  EXPECT(ctx, !(removed->head.flags & MS_OBJ_FREE));
+  EXPECT_EQ(ctx, 0xF, (long long)overwritten->magic);
+  EXPECT_EQ(ctx, 0xE, (long long)removed->magic);
+  EXPECT_EQ(ctx, 0xD, (long long)((TestNode*)holder->items[1].as.obj)->magic);
+  msVmFree(&vm);
+}
+
+TEST(largeOnlyGrowthTriggersPacer) {  // heapGoal 初值 = 下限：只分配大对象、从不 minor 的程序也能触发 pacer
+  setEnv("MS_GC_FULL_FLOOR", "65536");
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);  // 排除"无并发基础设施"的特判：只验证阈值口径
+  EXPECT_EQ(ctx, 65536, (long long)h->heapGoal);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  (void)msVmAllocGuard(&vm);
+  EXPECT(ctx, !h->gcPendingFull);  // 40K < 64K
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  (void)msVmAllocGuard(&vm);
+  EXPECT(ctx, h->gcPendingFull);  // 80K ≥ 64K：无需任何 minor
+  EXPECT_EQ(ctx, 0, (long long)h->minorCount);
+  msVmFree(&vm);
+  setEnv("MS_GC_FULL_FLOOR", "");
+}
+
+TEST(oldAllocationFeedsAssistDebt) {  // spec §6：每次 old 侧分配（晋升/large/slab）都计入 assist 欠账；perm 属本周期标记量
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  gcMajorStart(&vm);
+  GcConcurrent* c = h->conc;
+  EXPECT_EQ(ctx, (long long)(gcOldActive(h) + h->permBytes), (long long)c->markTotalEst);
+  size_t debt = (size_t)c->assistDebt;  // STW#1 清零
+  (void)gcOldAlloc(&vm, 48);
+  (void)gcLargeAlloc(&vm, 40 * 1024);
+  EXPECT_EQ(ctx, (long long)(debt + 48 + 40 * 1024), (long long)c->assistDebt);
+  gcMajorFinishMark(&vm);
+  gcMajorFinish(&vm);
+  msVmFree(&vm);
+}
+
+TEST(forcedFullClearsMinorPending) {  // gcCollectAll 内含 minor：过期的 gcPending 不得让下一安全点多跑一次 minor
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcCollectAll(&vm);
+  h->gcPending = true;  // 白盒：模拟 young 溢出遗留的待收标志
+  gcCollectAll(&vm);
+  EXPECT(ctx, !h->gcPending);
+  msVmFree(&vm);
 }
 
 int main(int argc, char** argv) {
@@ -646,6 +728,10 @@ int main(int argc, char** argv) {
       promotedCopyKeepsGrantedSize,
       bornDuringMarkNotSwept,
       automaticMajorViaSafepoint,
+      barrierSlowPathsShadeDuringMarking,
+      largeOnlyGrowthTriggersPacer,
+      oldAllocationFeedsAssistDebt,
+      forcedFullClearsMinorPending,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

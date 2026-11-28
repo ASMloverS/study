@@ -19,7 +19,7 @@ typedef struct GcConcurrent {
   MsObj** gray;       // 标记 worklist（与 minor 的 heap->gray 分离）
   int32_t grayCount, grayCap;
   ms_u64 markScannedBytes;  // 本周期已扫描字节（assist 配额依据）
-  ms_u64 markTotalEst;      // 本周期标记量估计（STW#1 时 oldActive + 周期内 old 分配）
+  ms_u64 markTotalEst;      // 本周期标记量估计（STW#1 时 oldActive + permBytes + 周期内 old 分配）
   ms_u64 assistDebt;        // 未偿还 assist 欠账字节
   ms_u64 lastStw1Ns;        // 最近 STW#1 耗时（majorNs 累计用）
   int32_t stw2Aborts;       // STW#2 连续放弃次数
@@ -37,10 +37,7 @@ void gcUnlockIfActive(MsVM* vm, bool locked);
 void gcConcurrentEnsure(MsVM* vm);    // 惰性分配 conc + 锁/条件变量
 void gcConcurrentFree(GcHeap* heap);  // 停线程（Task 5）并释放；幂等
 
-void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);  // 屏障慢路径（持锁置色后写入）
-void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
-void gcWriteBarrierLock(MsVM* vm);   // 并发基础设施存在即持 GC 锁（spec §4，阶段无关）
-void gcWriteBarrierUnlock(MsVM* vm);
+// 屏障 API（msWriteBarrier/gcWriteBarrierRemove 及慢路径、结构性变更锁）的声明与契约见 gc/gc.h
 void gcShade(GcHeap* heap, MsValue v);      // 持锁调用：置色入灰队列（非 OBJ / young / 已置色 → 空操作）
 void gcBornOldNote(MsVM* vm, size_t bytes);  // old 侧分配记账（MARKING 期：assist 欠账 + 标记量估计）
 void gcMajorStart(MsVM* vm);        // STW#1（安全点；OFF → MARKING）

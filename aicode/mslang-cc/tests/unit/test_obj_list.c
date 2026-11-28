@@ -98,6 +98,32 @@ TEST(listGrowthDoubling) {  // §5.1 倍增：append 1000，cap 序列 8→16→
   msVmFree(&vm);
 }
 
+TEST(reservedSlotsStartNil) {  // 预留槽位 nil 初始化：append 的删除屏障（Yuasa）会读新槽位的"旧值"——不得是未初始化内存
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjList* list = msObjListNew(&vm);
+  MsObjList* reserved = msObjListNew(&vm);
+  EXPECT(ctx, list != NULL && reserved != NULL);
+  if (list == NULL || reserved == NULL) {
+    msVmFree(&vm);
+    return;
+  }
+  for (int i = 0; i < 8; i++) {  // 填满首次扩容的容量（listGrow：cap 0 → 8）
+    EXPECT(ctx, msObjListPush(&vm, list, msValueInt(i)));
+  }
+  EXPECT(ctx, msObjListPush(&vm, list, msValueInt(8)));  // 再扩容（cap 8 → 16）：新槽位 [9, 16) 全为预留
+  EXPECT_EQ(ctx, 16, list->cap);
+  for (int32_t i = list->count; i < list->cap; i++) {
+    EXPECT(ctx, msIsNil(&list->items[i]));  // 未初始化内存（Debug CRT 填 0xCD）在此显形
+  }
+  EXPECT(ctx, msObjListReserve(&vm, reserved, 3));  // Reserve：cap = max(8, n)，[0, 8) 全为预留
+  EXPECT_EQ(ctx, 8, reserved->cap);
+  for (int32_t i = 0; i < reserved->cap; i++) {
+    EXPECT(ctx, msIsNil(&reserved->items[i]));
+  }
+  msVmFree(&vm);
+}
+
 TEST(listNegativeIndexAndBounds) {  // §5.1 负索引/越界
   MsVM vm;
   msVmInit(&vm);
@@ -549,6 +575,7 @@ TEST(runListHigherOrderUnderNestedGc) {
 int main(void) {
   TestCtx ctx = {0};
   listGrowthDoubling(&ctx);
+  reservedSlotsStartNil(&ctx);
   listNegativeIndexAndBounds(&ctx);
   listInsertRemoveClearReverse(&ctx);
   listVersionBumpRules(&ctx);

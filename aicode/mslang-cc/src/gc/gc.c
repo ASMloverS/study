@@ -135,7 +135,7 @@ void gcHeapInit(GcHeap* heap) {
   memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
   heap->minorNsCount = 0;
   heap->majorNs = 0;  // full 耗时累计零基（Task 7 统计输出）
-  heap->heapGoal = SIZE_MAX;  // 首轮 full 前无存活基线
+  heap->heapGoal = heap->fullFloor;  // pacer 初值即下限：首个 major 前同样受约束（含只分配大对象、从不 minor 的程序）
   heap->goalRatio = 2.0;      // MS_GC_GOAL 缺省（23-gc §9）
   const char* goalEnv = getenv("MS_GC_GOAL");
   if (goalEnv != NULL) {
@@ -363,13 +363,13 @@ void gcPinUnregister(MsVM* vm, MsObj** pin) {
 
 bool msVmAllocGuard(MsVM* vm) {
   // T027 触发口径：总量（空闲段不计）≥ HEAP_MAX → 安全点同步 full + OOM 判定；
-  // 阶段 OFF 且 oldActive ≥ heapGoal → 安全点启动 major 周期（STW#1）。分配点只记账不回收
+  // 阶段 OFF 且 oldActive ≥ heapGoal → 安全点启动 major 周期（STW#1）。分配点只记账不回收。
+  // heapGoal 初值即下限（gcHeapInit），conc == NULL 时照此判定（gcPhaseLoad 读堆字段，无需求助特判）
   GcHeap* heap = vm->heap;
   size_t total = heap->youngBytes + (heap->oldBytes - heap->oldFree) + heap->permBytes + heap->slabBytes;
   if (total >= heap->threshold) {
     heap->gcPendingFull = true;
-  } else if (heap->conc == NULL ||
-             (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal)) {
+  } else if (gcPhaseLoad(heap) == GC_PHASE_OFF && gcOldActive(heap) >= heap->heapGoal) {
     heap->gcPendingFull = true;
   }
   return false;

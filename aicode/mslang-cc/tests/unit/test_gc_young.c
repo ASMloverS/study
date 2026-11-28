@@ -490,7 +490,7 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
-  gcCollectAll(&vm);  // 先行 full：heapGoal 离开 SIZE_MAX
+  gcCollectAll(&vm);  // 先行 full：清场，得到按存活重算的 heapGoal
   ms_u64 majors = h->majorCount;
   EXPECT(ctx, majors >= 1);
   h->heapGoal = 1024;  // 手工微阈：slab 在用字节越过即触发

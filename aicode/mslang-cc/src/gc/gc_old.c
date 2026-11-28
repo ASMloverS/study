@@ -98,6 +98,7 @@ MsObj* gcOldAlloc(MsVM* vm, size_t size) {
   } else {
     obj = gcOldAllocSlow(vm, size16);
   }
+  gcBornOldNote(vm, obj->size);  // old 侧分配记账（spec §6）——所有 old 侧入口由构造覆盖
   gcUnlockIfActive(vm, lk);
   return obj;
 }
@@ -115,6 +116,7 @@ MsObj* gcLargeAlloc(MsVM* vm, size_t size) {
   heap->oldBytes += size16;
   heap->oldCount++;
   MsObj* obj = oldObjReady(heap, (MsObj*)blk->base, size16);
+  gcBornOldNote(vm, obj->size);  // old 侧分配记账（spec §6）——所有 old 侧入口由构造覆盖
   gcUnlockIfActive(vm, lk);
   return obj;
 }

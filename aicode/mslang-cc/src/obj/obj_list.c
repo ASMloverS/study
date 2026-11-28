@@ -37,13 +37,17 @@ MsObjList* msObjListNewPerm(MsVM* vm) {
   return list;
 }
 
-// 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前
+// 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前。
+// 新槽位 nil 初始化：append 的混合屏障会读新槽位的"旧值"（Yuasa 删除置色），而 realloc 的新区是未初始化内存
 static bool listGrow(MsVM* vm, MsObjList* list) {
   int32_t cap = list->cap == 0 ? 8 : list->cap * 2;
   gcWriteBarrierLock(vm);
   MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
   bool grown = items != NULL;
   if (grown) {
+    for (int32_t i = list->cap; i < cap; i++) {
+      items[i] = msValueNil();  // [旧 cap, 新 cap)：屏障读到的"旧值"须是合法 MsValue
+    }
     list->items = items;
     list->cap = cap;
   }
@@ -67,9 +71,13 @@ bool msObjListReserve(MsVM* vm, MsObjList* list, int32_t n) {
     return true;  // 容量已足（n 为 BUILD_LIST u8 计数，恒 >= 0）
   }
   int32_t cap = n < 8 ? 8 : n;
+  int32_t oldCap = list->cap;
   MsValue* items = realloc(list->items, sizeof(MsValue) * (size_t)cap);
   if (items == NULL) {
     return false;
+  }
+  for (int32_t i = oldCap; i < cap; i++) {
+    items[i] = msValueNil();  // 预留区 nil 初始化（同 listGrow）：此后的 append 会读其"旧值"
   }
   list->items = items;
   list->cap = cap;

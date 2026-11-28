@@ -228,9 +228,10 @@ void gcCollectAll(MsVM* vm);
 // 置 OOM 错误槽；否则启动 major 周期（STW#1）。恒返回 false：guard 非 OOM 置槽点
 //（返回值保留给未来分配点即时失败）；未超限时不干预分配（与既有无关错误槽解耦，legacy 语义）
 bool msVmAllocGuard(MsVM* vm);
-// 安全点（T026 触发裁决）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。
-// 分配点自身永不回收：young 满即溢出 old 并置 gcPending，由本函数在最近回边完成 minor；
-// gcPendingFull 则 full 后仍超 HEAP_MAX 即置 OOM 错误槽
+// 安全点（T027 触发裁决，spec §6）：仅 VM 回边（反向 JMP / FOR_ITER 入口）调用——此处无跨操作码裸指针存活。
+// 顺序：MS_GC_STRESS 诊断门（仅 minor）→ MS_FORCE_GC 强制 full → SWEEP_DONE finalize → MARKING 握手（STW#2）/ assist
+// → gcPendingFull 处置（总量 ≥ HEAP_MAX：同步 full + OOM 判定；否则复核 oldActive ≥ heapGoal 通过才 STW#1）
+// → gcPending（young 溢出待收）或 young ≥ 7/8：minor。分配点自身永不回收
 void gcSafepoint(MsVM* vm);
 
 void gcHeapInit(GcHeap* heap);  // 阈值解析 MS_GC_HEAP_MAX（十进制字节），缺省 4G（23-gc §9）；MS_GC_YOUNG_KB/MS_GC_GOAL 见 gc.c

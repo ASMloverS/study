@@ -8,8 +8,8 @@
 
 #include "common/common.h"
 #include "gc/gc_old.h"
-#include "gc/gc_sweep.h"
 #include "gc/gc_stats.h"
+#include "gc/gc_sweep.h"
 #include "obj/obj_func.h"
 #include "plat/plat_time.h"
 
@@ -271,7 +271,7 @@ void gcMajorStart(MsVM* vm) {  // STW#1（23-gc §4 阶段 1）
   c->markIdle = false;
   c->stw2Aborts = 0;
   c->markScannedBytes = 0;
-  c->markTotalEst = gcOldActive(heap);
+  c->markTotalEst = gcOldActive(heap) + heap->permBytes;  // perm 对象在 STW#1 全部入灰队列，属本周期标记量（spec §6）
   c->assistDebt = 0;
   platAtomicStore(&heap->phase, GC_PHASE_MARKING, memory_order_relaxed);  // 先置位：gcMarkSlot 进入置色态
   gcMarkRoots(vm);      // 固定 roots（栈/globals/upvalue 对象/IC/异常/模块表/intern）

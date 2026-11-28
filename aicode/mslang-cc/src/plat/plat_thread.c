@@ -155,6 +155,6 @@ void platCondSignal(PlatCond* c) { pthread_cond_signal(&c->cond); }
 
 void platCondBroadcast(PlatCond* c) { pthread_cond_broadcast(&c->cond); }
 
-ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // 左移保非 0 且单射
+ms_u64 platThreadId(void) { return ((ms_u64)pthread_self() << 1) | 1u; }  // 左移保非 0；近似单射（主流平台成立）
 
 #endif
