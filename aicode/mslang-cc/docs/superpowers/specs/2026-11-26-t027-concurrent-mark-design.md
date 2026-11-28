@@ -122,6 +122,12 @@ void gcWriteBarrierUnlock(MsVM* vm);
 非 young → 标宿主卡）。`shade(v)`: 非 OBJ 或 young → 空操作；已置 MARK → 空操作；否则置 MARK 入灰队列。
 `gcWriteBarrierRemove`: 标记激活期持锁 `shade(*slot)`。阶段为 OFF 时两者退化为 T026 行为。
 
+**屏障槽位契约**（2026-11 修订，Task 4 审计确立）: 传入屏障的槽位在调用时刻须持有 nil 或**当前有效**的对象引用——
+慢路径的 `shade(*slot)` 会解引用旧值。界内/链上的槽由扫描保活、不可能过期；须置 nil 的是三类"屏障会读、扫描器永不看"的
+暗槽: 容器扩容的新槽位与删除/清空后腾空的槽位（list 的 `[count, cap)` 恒为 nil）、map 墓碑的载荷（该槽位会被原位复用）、
+重开的 upvalue 的 `closed` 字段（开放期恒为 nil）。暗槽若留存过期指针，并发标记下被读到的后果: 所指对象已成空闲节点 →
+入灰后越界读 mark 函数表；已释放块 → use-after-free。Task 5 起以免解引的 Debug 绊线（`gcSlotRefValid`）在屏障入口校验。
+
 挂点清单（T026 桩点逐点复核 + 移除路径）:
 
 | 路径 | 动作 |

@@ -2916,6 +2916,56 @@ Run: `cmake --build build` → `ctest --test-dir build -R "gc_mark|gc_young|gc_b
 
 Commit: `🐛 fix(gc): heap goal starts at the floor, assist debt on every old allocation, barrier slow-path coverage`
 
+落地：`e75a223a1`（spec ✅ / 质量 **Ready to merge: Yes**；197/197 × 5 配置；`gc_mark` 27）。变异检查经审查员独立复现。
+自报偏离 `obj_list.c` 扩容后新槽位置 nil + 回归用例 `reservedSlotsStartNil`：独立探针实验证实旧代码在整套件里
+**恰一次**读到未初始化槽位（就在屏障用例自身），168 个脚本 fixture × 3 配置的生产路径零命中——判"越界但可接受，不应回退"。
+
+- [ ] **Step 4.11: 第二轮返工——屏障槽位契约**（质量审查主项：全部 21 处屏障调用点的"过期槽位"审计）
+
+**契约**：混合写屏障慢路径执行 `gcShade(heap, *slot)`（Yuasa），会**解引用**槽位里的旧值。因此传入屏障的槽位在调用时刻
+须持有 nil 或当前有效的对象引用。审计结论：暴露面不在界内/链上的槽（它们被扫描保活，不可能过期），而恰在三类
+**"屏障会读、扫描器永不看"的暗槽**——若其留存过期指针，并发标记下 Yuasa 读到它：所指对象若是普通 old 对象，已成空闲节点
+（`type = 0xFF`），入灰后 `gcMarkChildren` 越界读 mark 函数表；若是死 large 对象，块已 `free()`，是真正的 use-after-free。
+所有非屏障的 GC 读点均经核实不触碰暗槽——过期槽位的**唯一解引用入口就是屏障慢路径**。Task 4 同步模式下不可达
+（MARKING 窗口内无字节码/容器操作），Task 5 接入 GC 线程后全部成为生产路径，故现在收口。四项修复 + 三项杂项：
+
+1. **L1** `src/obj/obj_list.c` `msObjListRemoveAt`：既有锁区间内（`gcWriteBarrierUnlock` 之前）
+   `list->items[list->count] = msValueNil();`——memmove + `count--` 之后恰好置空成为新尾槽的那个槽。由此立起不变式
+   **"list 的 `[count, cap)` 恒为 nil"**（`listGrow`/`msObjListReserve` 已立，此处补齐后 `Insert` 尾插与 `shapeWriteSlot`
+   的 nil 垫长一并覆盖）
+2. **L2** 同文件 `msObjListClear`：删除屏障循环之后，在 `gcWriteBarrierLock/Unlock` 内把 `[0, count)` 置 nil 再 `count = 0`
+   （nil 为全零表示，同 `msObjMapClear` 的做法；**必须持锁**——nil 化与"扫描器已读到旧 count"竞态会产生 16B 撕裂读）
+3. **M1** `src/obj/obj_map.c` `msObjMapRemove`（`gcWriteBarrierRemove(vm, &oldValue);` 之后）与 `src/vm/dunder.c` 的 map 删除
+   路径（同型的两次 `gcWriteBarrierRemove` 之后）：`s->key = msValueNil(); s->value = msValueNil();`。屏障读的是局部拷贝，
+   墓碑不在任何扫描面/探测面上（`mapProbe` 等全部按 `state` 门控跳过），清空无需持锁
+4. **U1** `src/vm/generator.c` `relinkUpvalues`：整个循环纳入 `gcWriteBarrierLock/Unlock`（`closed` 的写与扫描器
+   "读 `location == &closed` 后读 `closed`"必须互斥，否则引入新的撕裂读）；`*slot = u->closed;` 之后
+   `u->closed = msValueNil();`。另在 `src/vm/call.c` 的 upvalue 关闭路径（`u->location = &u->closed;` 之前）加
+   `MS_ASSERT(u->closed.kind == MS_VAL_NIL);  // 开放期 closed 恒为 nil（创建时置、重开时清）——屏障的 Yuasa 读依赖之`
+5. `msObjListReserve` 的 `realloc` + 置 nil 纳入 `gcWriteBarrierLock/Unlock`（与同型的 `listGrow` 一致；今日只因调用方
+   都作用于新建 young list 而安全）
+6. 杂项：(a) `src/obj/obj.h` 的 `MS_OBJ_PERMANENT` 尾注释（现 206 列，硬限 150）整段移到 `#define` 上方并按 ≤ 150 列折行，
+   文字不变；(b) `gc.h` 的 `heapGoal` 字段注释改为
+   `// major 触发目标：初值 = fullFloor；每轮 finalize 按 max(存活 × goalRatio, fullFloor) 重算`；(c) `oldAllocationFeedsAssistDebt`
+   里恒为 0 的 `debt` 变量改为先 `EXPECT_EQ(ctx, 0, (long long)c->assistDebt)`、分配后直接断 `48 + 40 * 1024`
+
+回归测试（红 → 绿）：
+- `tests/unit/test_obj_list.c` 新增 `vacatedSlotsStayNil`：push ×3 → `RemoveAt(2)` 后 `items[2]` 为 nil（删末元素时该槽立即
+  成为"仅存引用"）→ `RemoveAt(0)` 后 `count == 1`、`items[1]` 为 nil → `Insert(1, …)` 尾插后 `count == 2` → `Clear` 后
+  `[0, cap)` 全为 nil
+- `tests/unit/test_obj_map.c` 新增 `tombstonePayloadCleared`：put 后 remove，扫描 `slots` 找到恰一个 `MS_MSS_TOMBSTONE`，
+  其 `key`/`value` 均为 nil
+- U1 不另写用例：`test_generator` 既有的挂起→恢复→再挂起用例都会走到新断言。红的证据 = 临时还原 `relinkUpvalues` 的
+  修正（Debug 构建）→ `test_generator.exe` 在该断言处中止；恢复后全绿
+- 两个容器用例的构造方式（VM/list/map 的建立、`MsValue` 构造）遵循各自测试文件的既有写法
+
+绊线（免解引校验 `*slot` 的有效性）与生成器的并发用例**延至 Task 5 Step 5.0**：它是检测器而非修复，Task 4 同步模式下
+除自身单测外无处可跑；Task 5 的并发压测才是它发挥作用、也是检验误报的地方。
+
+Run: `cmake --build build` → `ctest --test-dir build --output-on-failure` → 197（`obj_list` 33、`obj_map` +1）；
+`cmake --build build --clean-first` → 全量 × 三配置 + `MS_FORCE_GC=1`
+Commit: `🐛 fix(gc): barrier slot contract - vacated list slots, map tombstone payload and reopened upvalue cleared to nil`
+
 ---
 
 ## Task 5: GC 线程、混合屏障激活、assist 与并发清扫
@@ -2924,9 +2974,37 @@ Commit: `🐛 fix(gc): heap goal starts at the floor, assist debt on every old a
 协程 YIELD 锁。此后默认 VM 的 major 周期并发执行。
 
 **Files:**
-- Modify: `src/gc/gc_mark.c/.h`、`gc_sweep.c`、`gc.h`（`sweepArenaEnd`/`slabSeq`）、`src/obj/slab.c`（arena `seq`/`sweptCycle`、
-  诞生色）、`src/vm/vm.c`（OP_YIELD）
-- Test: `tests/unit/test_gc_mark.c`（+5）
+- Modify: `src/gc/gc_mark.c/.h`、`gc_sweep.c`、`gc.h`（`sweepArenaEnd`/`slabSeq`）、`src/obj/slab.c/.h`（arena `seq`/`sweptCycle`、
+  诞生色、绊线 `msSlabChunkInUse`）、`src/vm/vm.c`（OP_YIELD）
+- Test: `tests/unit/test_gc_mark.c`（+6：Step 5.0 的 1 + Step 5.1 的 5）
+
+- [ ] **Step 5.0: 屏障槽位绊线**（Task 4 审计遗留；先于 GC 线程接入落地——并发压测期的诊断武器）
+
+Task 4 审计确立的**屏障槽位契约**（spec §4）：传入屏障的槽位在调用时刻须持有 nil 或当前有效的对象引用；过期指针的唯一
+解引用入口就是屏障慢路径的 Yuasa 读。契约靠纪律维持，需要一个**免解引**的 Debug 绊线把违例钉在出事点——判断过期指针
+是否有效不能先解引用，绊线自身不得触发 UAF。
+
+`src/gc/gc_mark.c` 新增（声明入 `gc_mark.h`；非 static，便于 Debug 单测直接调用）：
+
+```c
+// 屏障槽位契约的免解引校验（Debug 绊线；返回 false = 槽位持有过期/悬垂引用）。判定只用堆的结构性知识，
+// 确认落在存活的常规块内之后才读 flags：young 活跃侧 [youngFrom, youngBump) → 有效，非活跃半空间 → 过期；
+// 区间注册表查不到 → 过期（finalize 已除名并释放的块在此显形，无需解引用）；块在待释放表内 → 过期；
+// slab arena（注册表项 block == NULL）→ 该 chunk 须在用；常规块内存恒映射 → 读 flags，含 MS_OBJ_FREE → 过期。
+// 盲区：指向块内 bump 之上的零基区的垃圾指针
+bool gcSlotRefValid(MsVM* vm, const MsValue* v);
+```
+
+调用点：`gcWriteBarrierSlow` 与 `gcWriteBarrierRemoveSlow` 入口各加 `MS_ASSERT(gcSlotRefValid(vm, slot));`
+（`MS_ASSERT` 在 NDEBUG 下为空，Release 零开销；只校验 `*slot`——`newVal` 是 mutator 当前持有的值）。slab 在用判定需要
+`src/obj/slab.c/.h` 暴露 `bool msSlabChunkInUse(const GcHeap* heap, const MsObj* obj);`（遍历 `slabArena[pool]` 链，
+命中 arena 后查 `chunkInUse` 位图；arena 已在区间注册表内——`slab.c` 的 `arenaNew`）。
+
+测试（`test_gc_mark.c` 新增 `slotRefValidity`，`main` 表追加）：nil / 活 old（置色） / perm → true；清扫后未 finalize 时：
+空闲节点 → false、待释放的 large 块 → false；finalize 后同一 large 指针 → false（区间已除名）；young 对象分配后 → true，
+`gcMinor` 后（无根）→ false；在用的 slab chunk → true。
+**全量回归零误报**：绊线生效后 clean-first 全量 × 三配置 + `MS_FORCE_GC=1` 须 197——任何断言命中都是一条真实的契约违例，
+报告并修复（不得放宽绊线）。本任务后续并发用例若触发断言，同样按违例处理。
 
 - [ ] **Step 5.1: 写失败测试**（用例表追加 `concurrentCycleKeepsGraph, deletionBarrierKeepsOldValue,
   mutatorAssistQuota, stwDurationsReported, bornDuringSweepNotSwept`；头文件追加 `#include "obj/obj_func.h"`、`#include "obj/slab.h"`）
@@ -3250,7 +3328,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
-Expected: `gc_mark` 32 用例全部 PASS，重复 10 遍无偶发失败
+Expected: `gc_mark` 33 用例全部 PASS，重复 10 遍无偶发失败
 
 - [ ] **Step 5.8: 三配置回归 + 提交**
 
@@ -3879,7 +3957,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 34 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 35 用例 PASS；全量 `199` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
