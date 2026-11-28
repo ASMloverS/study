@@ -2789,7 +2789,8 @@ Commit: `✨ feat(gc): synchronous mark-sweep major replacing evacuating full GC
    `gcBornOldNote(vm, obj->size);  // old 侧分配记账（spec §6）——所有 old 侧入口由构造覆盖`（在锁内）。slab 侧保持
 3. **`markTotalEst` 计入 `permBytes`**：`gcMajorStart` 的 `c->markTotalEst = gcOldActive(heap);` →
    `gcOldActive(heap) + heap->permBytes`——全部 perm 对象在 STW#1 入灰队列、属本周期标记量；不含它们会让"剩余标记量"提前归零，
-   配额为 0 却清空欠账（见 Step 4.4 代码块）。spec §6 公式同步澄清
+   配额为 0 却清空欠账（见 Step 4.4 代码块）。spec §6 公式同步澄清；`gc_mark.h` 的 `markTotalEst` 字段注释改为
+   `本周期标记量估计（STW#1 时 oldActive + permBytes + 周期内 old 分配）`
 4. **`gcCollectAll` 清 `gcPending`**（质量审查 I2：T026 语义回归）：`gcMinor(vm);` 之后加
    `vm->heap->gcPending = false;  // young 已空：溢出待收失义（T026 语义）`。否则过期的待收标志让同一/下一安全点多跑一次 minor，
    幸存者白长一岁（`MS_FORCE_GC=1` 下每个安全点长两岁）
