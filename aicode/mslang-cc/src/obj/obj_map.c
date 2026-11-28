@@ -304,7 +304,8 @@ MsMapOp msObjMapRemove(MsVM* vm, MsObjMap* m, const MsValue* key, MsValue* outOl
   gcWriteBarrierRemove(vm, &oldKey);
   gcWriteBarrierRemove(vm, &oldValue);
   // 屏障槽位契约：墓碑槽位会被原位复用（Put 经屏障写 key/value）——载荷清为 nil，不留过期指针。
-  // 无需持锁：墓碑已摘出 seq 链、探测按 state 跳过，不在任何扫描面上
+  // 免锁依据：载荷置 nil 在程序序上后于紧邻的删除屏障——载荷为 OBJ 时屏障取锁，必阻塞到并发扫描该对象结束；
+  // 载荷非 OBJ 时 kind（4B）按位原子，撕裂组合拼不出 MS_VAL_OBJ。前提：单对象扫描在一次持锁内完成。勿删/挪屏障
   s->key = msValueNil();
   s->value = msValueNil();
   return MS_MAP_OK;

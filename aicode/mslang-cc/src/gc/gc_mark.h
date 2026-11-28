@@ -15,6 +15,7 @@ typedef struct GcConcurrent {
   PlatThread* thread; // GC 标记线程（惰性创建；NULL = 未创建）
   bool threadTried;   // 已尝试创建线程（失败 → heap->gcThreadOff 降级，不再重试）
   bool exit;          // 退出请求（gcHeapFree）
+  bool threadHold;    // 测试手段：置位则 GC 线程仅休眠（mutator 独自分摊/驱动清扫）
   bool markIdle;      // GC 线程已排空灰队列：终止握手请求（mutator 下一安全点执行 STW#2）
   MsObj** gray;       // 标记 worklist（与 minor 的 heap->gray 分离）
   int32_t grayCount, grayCap;
@@ -46,5 +47,11 @@ void gcMajorFinishMark(MsVM* vm);   // STW#2 不放弃版：MARKING → SWEEPING
 void gcMajorFinish(MsVM* vm);       // 同步完成：标记 → 清扫 → finalize（→ OFF）；无周期 no-op
 void gcSetGcThreadEnabled(GcHeap* heap, bool enabled);  // false：mutator 自行标记（单测确定性 / 降级）
 int32_t gcDebugValidateMarks(MsVM* vm);  // 标记完成后校验：返回"可达但未置色"的非 young 对象数
+// 屏障槽位契约的免解引校验（Debug 绊线；返回 false = 槽位持有过期/悬垂引用）。判定只用堆的结构性知识，
+// 确认落在存活的常规块内之后才读 flags：young 活跃侧 [youngFrom, youngBump) → 有效，非活跃半空间 → 过期；
+// 区间注册表查不到 → 过期（finalize 已除名并释放的块在此显形，无需解引用）；块在待释放表内 → 过期；
+// slab arena（注册表项 block == NULL）→ 该 chunk 须在用；常规块内存恒映射 → 读 flags，含 MS_OBJ_FREE → 过期。
+// 盲区：指向块内 bump 之上的零基区的垃圾指针
+bool gcSlotRefValid(MsVM* vm, const MsValue* v);
 
 #endif  // INCLUDE_MS_GC_GC_MARK_H_

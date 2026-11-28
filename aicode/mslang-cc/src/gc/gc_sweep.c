@@ -28,6 +28,9 @@ void gcSweepBegin(MsVM* vm) {
   heap->sweepPermCursor = heap->permBlocks;  // old 链扫毕后依次：perm 清位 → slab arena 回池
   heap->sweepPool = 0;
   heap->sweepArena = heap->slabArena[0];
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // slab 清扫范围快照：之后新建的 arena 不属本周期（其 chunk 诞白）
+    heap->sweepArenaEnd[p] = heap->slabArenaTail[p] != NULL ? heap->slabArenaTail[p]->seq : 0;
+  }
   heap->partialBlocks = NULL;  // free-list 随逐块清扫重建
   heap->releasedCount = 0;
   heap->sweepStartNs = platTimeMonotonicNs();
@@ -139,8 +142,10 @@ bool gcSweepStep(MsVM* vm) {
     }
     return true;
   }
+  // 跳过无 chunk 尺寸/已走完的池；遇快照后新建的 arena（seq > sweepArenaEnd）即本池扫毕
   while (heap->sweepPool < MS_SLAB_COUNT &&
-         (heap->slabChunk[heap->sweepPool] == 0 || heap->sweepArena == NULL)) {  // 跳过无 chunk 尺寸/已走完的池
+         (heap->slabChunk[heap->sweepPool] == 0 || heap->sweepArena == NULL ||
+          heap->sweepArena->seq > heap->sweepArenaEnd[heap->sweepPool])) {
     heap->sweepPool++;
     heap->sweepArena = heap->sweepPool < MS_SLAB_COUNT ? heap->slabArena[heap->sweepPool] : NULL;
   }

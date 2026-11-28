@@ -7,7 +7,9 @@
 #include "obj/obj.h"
 
 // 池化分配：free-list 命中同址复用（置 in-use 位），否则尾 arena bump（满 64KB 链新 arena）；
-// 非池类/异尺寸回落通用 msObjAlloc。arena 为 old 性质：不挂 heap->objects，永不复制
+// 非池类/异尺寸回落通用 msObjAlloc。arena 为 old 性质：不挂 heap->objects，永不复制。
+// T027：并发基础设施存在即整体持 GC 锁（free-list 与清扫回池互斥；计数锁内改动）；
+// 诞生色按 spec §5（MARKING 黑 / SWEEPING 期未清扫 arena 黑、其余白）
 MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size);
 // 死对象入池：清 in-use 位 + 对称记账递减 + 压 free-list（slabOff 仅跳过入池，chunk 滞留 arena 待 heapFree）；
 // 返回 false ⇔ 非 arena 所有（异路径 malloc 池形对象）——仅此时调用方可真 free（禁止 free arena 内块）
@@ -16,5 +18,8 @@ bool msSlabRecycle(GcHeap* heap, MsObj* obj);
 void gcSlabInit(GcHeap* heap);
 // major 清扫的 arena 面：在用未置色且非永久的 chunk 回收入池（gcSweepStep 每步一个 arena，调用方持 GC 锁）
 void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a);
+// chunk 在用判定（屏障槽位绊线 gcSlotRefValid 用；只读诊断路径）：obj 居某池 arena 链内且 in-use 位置位；
+// 不在任何 arena 链内 → false
+bool msSlabChunkInUse(const GcHeap* heap, const MsObj* obj);
 
 #endif  // INCLUDE_MS_OBJ_SLAB_H_

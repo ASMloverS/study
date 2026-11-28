@@ -343,7 +343,10 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
       m->liveCount--;
       gcWriteBarrierRemove(vm, &oldKey);
       gcWriteBarrierRemove(vm, &oldValue);
-      s->key = msValueNil();  // 屏障槽位契约（同 msObjMapRemove）：墓碑载荷清为 nil，原位复用时屏障不读过期指针
+      // 屏障槽位契约（同 msObjMapRemove）：墓碑载荷清为 nil，原位复用时屏障不读过期指针。
+      // 免锁依据：载荷置 nil 在程序序上后于紧邻的删除屏障——载荷为 OBJ 时屏障取锁，必阻塞到并发扫描该对象结束；
+      // 载荷非 OBJ 时 kind（4B）按位原子，撕裂组合拼不出 MS_VAL_OBJ。前提：单对象扫描在一次持锁内完成。勿删/挪屏障
+      s->key = msValueNil();
       s->value = msValueNil();
       return MS_MAP_OK;
     }

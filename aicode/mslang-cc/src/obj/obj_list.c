@@ -154,7 +154,7 @@ void msObjListClear(MsVM* vm, MsObjList* list) {
   for (int32_t i = 0; i < list->count; i++) {
     gcWriteBarrierRemove(vm, &list->items[i]);  // T027 删除屏障：全部元素脱离扫描面
   }
-  gcWriteBarrierLock(vm);  // 置 nil 与扫描互斥：扫描器若已读到旧 count，无锁并发的 16B 写会造成撕裂读
+  gcWriteBarrierLock(vm);  // 置 nil 与扫描互斥：扫描器若已读到旧 count，无锁并发的多字 MsValue 写会造成撕裂读
   for (int32_t i = 0; i < list->count; i++) {
     list->items[i] = msValueNil();  // 屏障槽位契约：清空后载荷不得留存过期指针
   }

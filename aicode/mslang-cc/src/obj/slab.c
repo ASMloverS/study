@@ -66,6 +66,7 @@ static GcSlabArena* arenaNew(GcHeap* heap, MsSlabPool pool) {
   a->inUse = calloc(1, (size_t)((chunkCount + 7) / 8));
   MS_ASSERT(a->inUse != NULL);
   a->chunkCount = chunkCount;
+  a->seq = ++heap->slabSeq;  // T027：创建序号（清扫范围快照之后新建的 arena 不属本周期）
   if (heap->slabArenaTail[pool] == NULL) {
     heap->slabArena[pool] = a;
   } else {
@@ -78,7 +79,7 @@ static GcSlabArena* arenaNew(GcHeap* heap, MsSlabPool pool) {
 }
 
 // 反查 chunk 所属 arena 与下标（free-list 弹出/回收置位用；池内 arena 少，线性足够）
-static GcSlabArena* arenaOf(GcHeap* heap, MsSlabPool pool, const MsObj* obj, int32_t* idx) {
+static GcSlabArena* arenaOf(const GcHeap* heap, MsSlabPool pool, const MsObj* obj, int32_t* idx) {
   size_t chunkSize = heap->slabChunk[pool];
   for (GcSlabArena* a = heap->slabArena[pool]; a != NULL; a = a->next) {
     ms_u8* data = arenaData(a);
@@ -88,6 +89,17 @@ static GcSlabArena* arenaOf(GcHeap* heap, MsSlabPool pool, const MsObj* obj, int
     }
   }
   return NULL;
+}
+
+bool msSlabChunkInUse(const GcHeap* heap, const MsObj* obj) {
+  for (int p = 0; p < MS_SLAB_COUNT; p++) {  // 区间注册表项不带池下标：逐池试（未注册池类无 chunk 尺寸，跳过防除零）
+    int32_t idx = 0;  // arenaOf 命中时必写（初始化仅为消 C4701：编译器跨函数不可见）
+    GcSlabArena* a = heap->slabChunk[p] != 0 ? arenaOf(heap, (MsSlabPool)p, obj, &idx) : NULL;
+    if (a != NULL) {
+      return chunkInUse(a, idx);
+    }
+  }
+  return false;
 }
 
 // 死 chunk 收口：清 in-use 位 + 对称记账递减；入池时首字复用作 free-list 链节点（调用方已判死）
@@ -115,6 +127,20 @@ void gcSlabInit(GcHeap* heap) {
   }
 }
 
+// slab 诞生色（spec §5）：MARKING → 黑；SWEEPING 且所在 arena 属本周期清扫范围（seq ≤ 快照）且尚未清扫 → 黑
+//（由该 arena 的清扫步清位）；其余（已清扫 / 快照后新建）→ 白——不被本周期扫到
+static ms_u8 slabBornFlags(const GcHeap* heap, MsSlabPool pool, const GcSlabArena* a) {
+  if (heap->conc == NULL) {
+    return 0;
+  }
+  if (gcIsMarking(heap)) {
+    return MS_OBJ_MARK;
+  }
+  bool inSweep = gcPhaseLoad(heap) == GC_PHASE_SWEEPING && a->sweptCycle != heap->cycleNo &&
+                 a->seq <= heap->sweepArenaEnd[pool];
+  return inSweep ? MS_OBJ_MARK : 0;
+}
+
 MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
   MsSlabPool pool;
   if (!slabPoolOf(type, size, &pool)) {
@@ -125,17 +151,20 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     return NULL;  // 前瞻（里程碑 C 后 OOM 在安全点置槽；guard 恒 false——返回值保留给未来分配点即时失败）
   }
   size_t chunkSize = heap->slabChunk[pool];
+  // T027：并发基础设施存在即持 GC 锁（可重入）——free-list 与清扫器回池互斥，诞生色与计数须在锁内判定/改动
+  bool lk = gcLockIfActive(vm);
   MsObj* obj = heap->slabFree[pool];
+  GcSlabArena* a;
   if (obj != NULL) {  // free-list 命中：同址复用（回收洞只经池，不回 bump）
     memcpy(&heap->slabFree[pool], obj, sizeof(heap->slabFree[pool]));  // 块首字 = next（memcpy 免别名 UB）
     int32_t idx;
-    GcSlabArena* a = arenaOf(heap, pool, obj, &idx);
+    a = arenaOf(heap, pool, obj, &idx);
     MS_ASSERT(a != NULL);
     chunkInUseSet(a, idx, true);
     a->usedCount++;
     heap->slabHit[pool]++;
   } else {  // 池空：尾 arena bump 新 chunk（满 → 新 arena 链尾）
-    GcSlabArena* a = heap->slabArenaTail[pool];
+    a = heap->slabArenaTail[pool];
     if (a == NULL || a->bumpIdx >= a->chunkCount) {
       a = arenaNew(heap, pool);
     }
@@ -146,12 +175,13 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     heap->slabMalloc[pool]++;  // 新 chunk（沿用"池空新块"逐对象计数口径）
   }
   obj->type = (ms_u8)type;
-  obj->flags = gcBornFlags(heap);  // T027 分配色（spec §5）：MARKING 期诞生即黑
+  obj->flags = slabBornFlags(heap, pool, a);  // T027 分配色（spec §5）
   obj->size = chunkSize;  // 定长（枚举按 slabChunk 步进，size 仅供记账对称）
   // T026：arena 为 old 性质，永不复制；四计数汇总口径（slabBytes/slabCount 即总量组成）
   heap->slabBytes += chunkSize;
   heap->slabCount++;
-  gcBornOldNote(vm, chunkSize);
+  gcBornOldNote(vm, chunkSize);  // 锁内记账：assistDebt / markTotalEst 与 GC 线程的 assist 读互斥（同 gcOldAlloc）
+  gcUnlockIfActive(vm, lk);
   return obj;
 }
 
@@ -189,4 +219,5 @@ void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a) {
       chunkRetire(heap, (MsSlabPool)pool, a, i, obj);
     }
   }
+  a->sweptCycle = heap->cycleNo;  // T027：本周期已清扫——其后出生于此 arena 的 chunk 为白（slabBornFlags）
 }

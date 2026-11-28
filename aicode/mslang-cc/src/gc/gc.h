@@ -36,6 +36,8 @@ typedef struct GcSlabArena {
   int32_t chunkCount;  // arena 容量（定长 chunk）
   int32_t usedCount;   // 在用 chunk 数（bump + 未回收）
   int32_t bumpIdx;     // bump 游标：以下为已发 chunk；回收洞仅经 free-list 复用，不再 bump
+  ms_u64 seq;          // 创建序号（本周期清扫范围快照的判据）
+  ms_u64 sweptCycle;   // 最近清扫所属周期号（slab 诞生色判据）
   ms_u8 cards[16];     // card 脏位图（T026，23-gc §5）：64KB/512B = 128 卡 = 16B；Task 6 minor 扫描消费
   // 数据区紧随：chunks[chunkCount]，每块 slabChunk[pool] 字节
 } GcSlabArena;
@@ -108,6 +110,8 @@ typedef struct GcHeap {
   int32_t releasedCount, releasedCap;
   int32_t sweepPool;          // slab 清扫游标（池下标）
   ms_u64 cycleNo;             // 周期号（slab arena sweptCycle 判据）
+  ms_u64 slabSeq;             // slab arena 序号发号器（arenaNew）
+  ms_u64 sweepArenaEnd[MS_SLAB_COUNT];  // 各池本周期清扫范围快照：seq ≤ 此值的 arena 被清扫
   ms_u64 stw1Ns[64];          // STW#1 耗时样本环（µs）
   int32_t stw1Count;
   ms_u64 stw2Ns[64];          // STW#2 耗时样本环（µs）
@@ -155,8 +159,8 @@ static inline void gcCardMarkIfCross(GcHeap* h, MsObj* host, MsValue newVal) {
   }
 }
 
-// 混合写屏障慢路径（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，消除 MsValue
-//（16 字节 tag+union）撕裂读
+// 混合写屏障慢路径（实装见 gc/gc_mark.c）：屏障执行写入——写入与 GC 线程扫描互斥，消除多字 MsValue
+//（kind 4B 按位原子 + union 载荷；读方先查 kind 后解引用）的撕裂读
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal);
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot);
 // 结构性变更（realloc/memmove/清零等）与 GC 扫描互斥：并发基础设施存在（heap->conc != NULL）即持 GC 锁。

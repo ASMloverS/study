@@ -1,5 +1,5 @@
 // 并发标记 major（T027）：GC 锁（对 mutator 可重入）与并发基础设施；三色置色/扫描/STW#1/STW#2/assist/
-// 同步完成与校验。GC 线程（gcThreadMain）归 Task 5——本任务周期一律由 mutator 同步完成
+// 同步完成与校验；GC 标记线程主循环（每步持锁、步间让出）。
 // 互斥模型（spec §3）：GC 线程每步持锁，单对象扫描中途不释放；mutator 的屏障写、结构性变更、minor、STW 持锁
 #include "gc/gc_mark.h"
 
@@ -7,10 +7,12 @@
 #include <stdlib.h>
 
 #include "common/common.h"
+#include "gc/card_table.h"
 #include "gc/gc_old.h"
 #include "gc/gc_stats.h"
 #include "gc/gc_sweep.h"
 #include "obj/obj_func.h"
+#include "obj/slab.h"
 #include "plat/plat_time.h"
 
 #define GC_ASSIST_MAX_OBJECTS 256         // 单次 assist 对象数上限
@@ -91,6 +93,39 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
   heap->conc = NULL;
 }
 
+// 屏障槽位契约的免解引校验（Debug 绊线；返回 false = 槽位持有过期/悬垂引用）。判定只用堆的结构性知识，
+// 确认落在存活的常规块内之后才读 flags：young 活跃侧 [youngFrom, youngBump) → 有效，非活跃半空间 → 过期；
+// 区间注册表查不到 → 过期（finalize 已除名并释放的块在此显形，无需解引用）；块在待释放表内 → 过期；
+// slab arena（注册表项 block == NULL）→ 该 chunk 须在用；常规块内存恒映射 → 读 flags，含 MS_OBJ_FREE → 过期。
+// 盲区：指向块内 bump 之上的零基区的垃圾指针
+bool gcSlotRefValid(MsVM* vm, const MsValue* v) {
+  if (v->kind != MS_VAL_OBJ) {
+    return true;
+  }
+  GcHeap* heap = vm->heap;
+  MsObj* obj = v->as.obj;
+  ms_u8* addr = (ms_u8*)obj;
+  if (addr >= heap->youngFrom && addr < heap->youngBump) {
+    return true;
+  }
+  if (gcYoungSide(heap, obj)) {
+    return false;  // 非活跃半空间 / 活跃侧 bump 之上：上轮 minor 的残骸或未分配区
+  }
+  GcRange* r = gcRangeFind(heap, addr);
+  if (r == NULL) {
+    return false;
+  }
+  if (r->block == NULL) {
+    return msSlabChunkInUse(heap, obj);
+  }
+  for (int32_t i = 0; i < heap->releasedCount; i++) {
+    if (heap->releasedBlocks[i] == r->block) {
+      return false;  // 已摘链的待释放块：内存尚未 free，但对象已死
+    }
+  }
+  return (obj->flags & MS_OBJ_FREE) == 0;
+}
+
 // 删除屏障（spec §4）：槽即将脱离扫描面（count--/墓碑/clear）时对其旧值调用——MARKING 期 shade(旧值) 防失联。
 // 协议：先把旧值拷入局部（或在结构变更前对仍在位的槽调用）→ 结构变更 → 对旧值置色（置色在锁区间外进行：
 // 区间内只做结构变更）。置色晚于断链是安全的：清扫须待 mutator 停在回边安全点，而调用点处于 C 直线段中
@@ -98,9 +133,10 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
   GcHeap* heap = vm->heap;
   gcLock(vm);
+  MS_ASSERT(gcSlotRefValid(vm, slot));  // 屏障槽位契约绊线（持锁：与清扫步互斥）；只校验 *slot——newVal 是 mutator 当前持有的值
   gcShade(heap, *slot);   // Yuasa 删除：被覆写的旧值不失联
   gcShade(heap, newVal);  // Dijkstra 插入：新值对黑宿主可见
-  *slot = newVal;         // 写入与 GC 线程的整对象扫描互斥（消除 16 字节 MsValue 撕裂读）
+  *slot = newVal;         // 写入与 GC 线程的整对象扫描互斥（消除多字 MsValue 的撕裂读）
   gcUnlock(vm);
   gcCardMarkIfCross(heap, host, newVal);  // T026 标卡（区间表仅 mutator 改写：锁外安全）
 }
@@ -108,6 +144,7 @@ void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
 void gcWriteBarrierRemoveSlow(MsVM* vm, MsValue* slot) {
   GcHeap* heap = vm->heap;
   gcLock(vm);
+  MS_ASSERT(gcSlotRefValid(vm, slot));  // 屏障槽位契约绊线（同上）
   gcShade(heap, *slot);
   gcUnlock(vm);
 }
@@ -168,7 +205,9 @@ static void gcScanObject(MsVM* vm, MsObj* obj) {
   gcMarkChildren(vm, obj);  // MARK 模式：gcMarkSlot → gcShade（young 目标跳过）
 }
 
-// 出栈扫描至多 maxObjects 个对象（字节预算 GC_MARK_BATCH_BYTES：单对象超限独占一步）；false = 队列已空
+// 出栈扫描至多 maxObjects 个对象（字节预算 GC_MARK_BATCH_BYTES：单对象超限独占一步）；false = 队列已空。
+// 一次 markFn 调用（单对象完整走查）在一次持锁内完成、中途不释放——
+// map 的 seq 链摘除与墓碑载荷清空的无锁改动（obj_map.c）依赖此前提
 static bool gcMarkStepLocked(MsVM* vm, int32_t maxObjects) {
   GcConcurrent* c = vm->heap->conc;
   if (c->grayCount == 0) {
@@ -206,8 +245,63 @@ static void gcWalkYoung(MsVM* vm) {
   }
 }
 
+// GC 线程条件变量休眠（持锁调用，返回时重新持锁）：SRW 锁随等待原子释放，期间 mutator 的加/解锁会把
+// lockOwner/lockDepth 改写成"无人持锁"——醒来须恢复本线程的持锁记号，否则其后 gcUnlock 的 owner 断言必挂
+static void gcThreadWait(MsVM* vm) {
+  GcConcurrent* c = vm->heap->conc;
+  platCondWait(&c->wake, &c->lock);  // 释放锁休眠；虚假唤醒由调用方重判
+  platAtomicStore(&c->lockOwner, (ms_i64)platThreadId(), memory_order_relaxed);
+  c->lockDepth = 1;
+}
+
+// GC 标记线程主循环（23-gc §10：1 mutator + 1 GC 线程）：每步持锁（一批对象 / 一块或一个 arena），
+// 步间解锁让出；无工作时条件变量休眠。MARKING 排空 → 置 markIdle（终止握手）；SWEEPING 清完 → SWEEP_DONE
+static void gcThreadMain(void* arg) {
+  MsVM* vm = (MsVM*)arg;
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  gcLock(vm);
+  for (;;) {
+    if (c->exit) {
+      break;
+    }
+    bool worked = false;
+    GcPhase phase = gcPhaseLoad(heap);
+    if (!c->threadHold && phase == GC_PHASE_MARKING) {
+      worked = gcMarkStepLocked(vm, GC_MARK_BATCH);
+      if (!worked) {
+        c->markIdle = true;
+      }
+    } else if (!c->threadHold && phase == GC_PHASE_SWEEPING) {
+      worked = gcSweepStep(vm);
+      if (!worked) {
+        platAtomicStore(&heap->phase, GC_PHASE_SWEEP_DONE, memory_order_relaxed);  // 待 mutator 安全点 finalize
+      }
+    }
+    if (!worked) {
+      gcThreadWait(vm);  // 释放锁休眠；唤醒后重判（含虚假唤醒）
+      continue;
+    }
+    gcUnlock(vm);  // 步间让出：mutator 的屏障写与分配慢路径得以插入
+    platThreadYield();
+    gcLock(vm);
+  }
+  gcUnlock(vm);
+}
+
+// 惰性创建（STW#1 持锁期间调用：新线程阻塞在取锁上，待 STW#1 结束方见 MARKING）；
+// 创建失败 → 降级为 mutator 自行标记（安全点同点同步完成），不再重试
 static void gcThreadStart(MsVM* vm) {
-  vm->heap->gcThreadOff = true;  // Task 4：GC 线程尚未接入——周期一律由 mutator 同步完成（Task 5 替换）
+  GcHeap* heap = vm->heap;
+  GcConcurrent* c = heap->conc;
+  if (c->threadTried || heap->gcThreadOff) {
+    return;
+  }
+  c->threadTried = true;
+  if (!platThreadCreate(&c->thread, gcThreadMain, vm)) {
+    c->thread = NULL;
+    heap->gcThreadOff = true;  // 降级：mutator 自行标记（安全点同点同步完成）
+  }
 }
 
 // assist（持锁，mutator；23 §8）：all = 排空（STW#2）；否则配额 = 欠账 × 剩余标记量 / (heapGoal − oldActive)，

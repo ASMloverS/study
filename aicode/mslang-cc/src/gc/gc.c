@@ -80,6 +80,8 @@ void gcHeapInit(GcHeap* heap) {
   heap->releasedCount = heap->releasedCap = 0;
   heap->sweepPool = 0;
   heap->cycleNo = 0;
+  heap->slabSeq = 0;  // T027：slab arena 序号发号器与本周期清扫范围快照零基
+  memset(heap->sweepArenaEnd, 0, sizeof(heap->sweepArenaEnd));
   memset(heap->stw1Ns, 0, sizeof(heap->stw1Ns));
   memset(heap->stw2Ns, 0, sizeof(heap->stw2Ns));
   heap->stw1Count = heap->stw2Count = 0;

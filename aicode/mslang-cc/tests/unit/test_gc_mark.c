@@ -11,8 +11,10 @@
 #include "gc/gc_stats.h"
 #include "gc/gc_sweep.h"
 #include "gc/gc_young.h"
+#include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
+#include "obj/slab.h"
 #include "test_harness.h"
 
 static void setEnv(const char* k, const char* v) {
@@ -700,6 +702,214 @@ TEST(forcedFullClearsMinorPending) {  // gcCollectAll 内含 minor：过期的 g
   msVmFree(&vm);
 }
 
+// ---- 屏障槽位绊线（Task 5 Step 5.0）----
+
+TEST(slotRefValidity) {  // 屏障槽位契约的免解引校验：nil / 活 old / perm / young / 在用 slab chunk 有效；空闲节点 / 待释放块 / 已释放块 / 死 young / 回池 chunk 过期
+  MsVM vm;
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  MsValue nil = msValueNil();
+  EXPECT(ctx, gcSlotRefValid(&vm, &nil));
+  MsObjList* live = oldListRaw(&vm);
+  live->head.flags = MS_OBJ_MARK;  // 置色的活 old 对象
+  MsValue lv = msValueObj(&live->head);
+  EXPECT(ctx, gcSlotRefValid(&vm, &lv));
+  MsValue pv = msValueObj(gcPermAlloc(&vm, MS_OBJ_STRING, 48));  // perm 块对象（永不清扫）
+  EXPECT(ctx, gcSlotRefValid(&vm, &pv));
+  MsObjList* dead = oldListRaw(&vm);         // 白：清扫后成空闲节点
+  MsObj* big = gcLargeAlloc(&vm, 40 * 1024);  // 白 large：清扫后摘链入待释放表
+  big->type = MS_OBJ_STRING;
+  MsValue dv = msValueObj(&dead->head);
+  MsValue bv = msValueObj(big);
+  gcSweepBegin(&vm);  // 清扫但未 finalize
+  while (gcSweepStep(&vm)) {
+  }
+  EXPECT(ctx, !gcSlotRefValid(&vm, &dv));  // 空闲节点
+  EXPECT(ctx, !gcSlotRefValid(&vm, &bv));  // 待释放的 large 块
+  gcSweepFinalize(&vm);                    // 释放待释放块 + 区间除名
+  EXPECT(ctx, !gcSlotRefValid(&vm, &bv));  // 区间已除名：免解引用即判过期（此刻解引用即 UAF）
+  MsObjString* s = msObjStringNew(&vm, "y", 1);  // young 对象分配后
+  EXPECT(ctx, s != NULL && gcIsYoung(h, &s->head));
+  MsValue yv = msValueObj(&s->head);
+  EXPECT(ctx, gcSlotRefValid(&vm, &yv));
+  gcMinor(&vm);                           // 无根：死 young
+  EXPECT(ctx, !gcSlotRefValid(&vm, &yv));  // 非活跃半空间 → 过期
+  MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, chunk != NULL);
+  MsValue cv = msValueObj(chunk);
+  EXPECT(ctx, gcSlotRefValid(&vm, &cv));  // 在用的 slab chunk
+  gcSweepBegin(&vm);                      // 白 chunk：arena 清扫步回池
+  while (gcSweepStep(&vm)) {
+  }
+  gcSweepFinalize(&vm);
+  EXPECT(ctx, !gcSlotRefValid(&vm, &cv));  // 已回池：不再在用
+  msVmFree(&vm);
+}
+
+// ---- GC 线程 / assist 配额 / 并发清扫（Task 5）----
+
+TEST(deletionBarrierKeepsOldValue) {  // Yuasa 删除：灰宿主旧值被覆写后仍存活——即使仅被黑色诞生对象直填引用
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);  // 确定性：STW#1 后无人扫描，holder 保持灰、a 保持白
+  TestNode* a = oldNode(&vm, 0xDE1);
+  MsObjList* holder = oldListRaw(&vm);
+  EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&a->head)));
+  msVmPush(&vm, msValueObj(&holder->head));  // 栈 root 仅持 holder
+  gcMajorStart(&vm);
+  EXPECT(ctx, (holder->head.flags & MS_OBJ_MARK) != 0);  // 灰：置色未扫描
+  EXPECT_EQ(ctx, 0, (int)(a->head.flags & MS_OBJ_MARK));  // a 仍白
+  MsObjList* bornList = oldListRaw(&vm);  // MARKING 期诞生：黑（本周期不扫描）
+  EXPECT(ctx, (bornList->head.flags & MS_OBJ_MARK) != 0);
+  bornList->items = malloc(sizeof(MsValue));  // 构造直填（不经屏障——模拟 BUILD_*/拷贝路径）
+  bornList->items[0] = msValueObj(&a->head);
+  bornList->count = 1;
+  bornList->cap = 1;
+  msVmPush(&vm, msValueObj(&bornList->head));  // 栈同时持黑色诞生对象
+  EXPECT(ctx, msObjListSet(&vm, holder, 0, msValueNil()));  // 覆写灰宿主槽：删除屏障 shade(a)
+  gcMajorFinishMark(&vm);
+  EXPECT(ctx, (a->head.flags & MS_OBJ_MARK) != 0);  // 无删除屏障则仅黑色对象引用 → 白 → 误收
+  EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
+  gcMajorFinish(&vm);
+  EXPECT_EQ(ctx, 0xDE1, (long long)a->magic);  // 存活且完好（误收即并入空闲段）
+  EXPECT(ctx, (a->head.flags & MS_OBJ_FREE) == 0);
+  msVmFree(&vm);
+}
+
+TEST(mutatorAssistQuota) {  // assist 配额：GC 线程被按住时，分配欠账驱动 mutator 在安全点有界分摊标记
+  char saved[64];  // 先拷再改：受控非 stress（诊断门在安全点只做 minor，不走 assist）；跑后还原套件注入
+  const char* stress = getenv("MS_GC_STRESS");
+  snprintf(saved, sizeof(saved), "%s", stress != NULL ? stress : "");
+  setEnv("MS_GC_STRESS", "");
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  GcConcurrent* c = h->conc;
+  c->threadHold = true;  // 测试手段：GC 线程创建后仅休眠（mutator 独自分摊）
+  const int32_t kNodes = 600;  // > 单次 assist 上限 256：一次 assist 不可能排空
+  MsObjList* graph = msObjListNew(&vm);
+  EXPECT(ctx, graph != NULL);
+  msVmPush(&vm, msValueObj(&graph->head));
+  for (int32_t i = 0; i < kNodes; i++) {
+    TestNode* n = oldNode(&vm, (ms_u64)i + 1);
+    graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;  // minor 可移动 young graph：经 root 槽重取
+    EXPECT(ctx, msObjListPush(&vm, graph, msValueObj(&n->head)));
+  }
+  gcMajorStart(&vm);  // STW#1：graph 置灰入队；GC 线程被按住
+  ms_u64 assists = h->assistCount;
+  (void)oldNode(&vm, 0x5EED);  // 分配风暴（晋升产生 assist 欠账）
+  gcSafepoint(&vm);  // 欠账 > 0 且线程未排空 → 配额 assist
+  EXPECT_EQ(ctx, (long long)(assists + 1), (long long)h->assistCount);  // 恰一次 assist
+  EXPECT(ctx, h->assistBytes > 0);            // mutator 分摊了标记
+  EXPECT(ctx, c->grayCount > 0);              // 配额有界：未排空
+  EXPECT_EQ(ctx, GC_PHASE_MARKING, (int)gcPhaseLoad(h));
+  c->threadHold = false;
+  gcMajorFinish(&vm);
+  EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+  msVmFree(&vm);
+  setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
+}
+
+TEST(concurrentCycleKeepsGraph) {  // 真线程：标记期间 mutator 经屏障改图（删旧插新）；周期后逐槽校验和正确
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  const int32_t kNodes = 400;
+  MsObjList* graph = msObjListNew(&vm);
+  EXPECT(ctx, graph != NULL);
+  msVmPush(&vm, msValueObj(&graph->head));  // 栈 root 槽
+  for (int32_t i = 0; i < kNodes; i++) {
+    TestNode* n = oldNode(&vm, (ms_u64)i + 1);  // 槽 i 恒持 magic = i+1 的节点：校验和恒定
+    graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
+    EXPECT(ctx, msObjListPush(&vm, graph, msValueObj(&n->head)));
+  }
+  ms_u64 sum = ((ms_u64)kNodes * ((ms_u64)kNodes + 1)) / 2;
+  for (int round = 0; round < 6; round++) {  // 多轮：交错覆盖"GC 线程先行 / mutator 先行"
+    graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
+    gcMajorStart(&vm);  // STW#1
+    for (int32_t i = round % 2; i < kNodes; i += 2) {  // 标记期改图：原位换新节点（删旧 + 插新）
+      TestNode* fresh = oldNode(&vm, (ms_u64)i + 1);
+      graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
+      EXPECT(ctx, msObjListSet(&vm, graph, i, msValueObj(&fresh->head)));
+      gcSafepoint(&vm);  // 回边安全点：assist / 终止握手
+    }
+    gcMajorFinish(&vm);  // 同步收尾（GC 线程可能已自行完成）
+    EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
+    graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
+    ms_u64 got = 0;
+    for (int32_t i = 0; i < kNodes; i++) {  // 逐槽校验：误收即 ASan UAF 或魔数损坏
+      got += ((TestNode*)graph->items[i].as.obj)->magic;
+    }
+    EXPECT_EQ(ctx, (long long)sum, (long long)got);
+  }
+  EXPECT(ctx, h->majorCount >= 6);
+  msVmFree(&vm);
+}
+
+TEST(stwDurationsReported) {  // STW 两段时长统计：样本数 = 周期数；分位单调；P99 宽裕上限（防退化闸）并打印实测
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
+  GcHeap* h = vm.heap;
+  gcSetGcThreadEnabled(h, false);
+  // 有根存活集：STW#2 须排空之，时长方可测——空堆周期亚微秒，按 µs 截断后 majorNs 恒 0（断言成时序抽奖）
+  MsObjList* live = msObjListNew(&vm);
+  EXPECT(ctx, live != NULL);
+  msVmPush(&vm, msValueObj(&live->head));
+  for (int32_t i = 0; i < 600; i++) {
+    TestNode* n = oldNode(&vm, (ms_u64)i + 1);
+    live = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;  // minor 可移动 young list：经 root 槽重取
+    EXPECT(ctx, msObjListPush(&vm, live, msValueObj(&n->head)));
+  }
+  for (int round = 0; round < 8; round++) {
+    (void)oldNode(&vm, (ms_u64)round + 1);
+    gcCollectAll(&vm);
+  }
+  EXPECT_EQ(ctx, 8, (long long)h->stw1Count);
+  EXPECT_EQ(ctx, 8, (long long)h->stw2Count);
+  EXPECT(ctx, gcStwPercentile(h, 1, 0.5) <= gcStwPercentile(h, 1, 0.99));
+  EXPECT(ctx, gcStwPercentile(h, 2, 0.5) <= gcStwPercentile(h, 2, 0.99));
+  unsigned long long p99a = gcStwPercentile(h, 1, 0.99);
+  unsigned long long p99b = gcStwPercentile(h, 2, 0.99);
+  fprintf(stderr, "gc: stw1 p50=%lluus p99=%lluus stw2 p50=%lluus p99=%lluus\n",
+          (unsigned long long)gcStwPercentile(h, 1, 0.5), p99a, (unsigned long long)gcStwPercentile(h, 2, 0.5), p99b);
+  // 目标口径 P99 < 500µs（29 §4，Release 基准）：Debug 断言取 100ms 宽裕上限防退化，实测值供佐证
+  EXPECT(ctx, p99a < 100000 && p99b < 100000);
+  EXPECT(ctx, h->majorNs > 0);  // major STW 总量累计（gc: major total）
+  msVmFree(&vm);
+}
+
+TEST(bornDuringSweepNotSwept) {  // SWEEPING 期诞生：old 对象白（清扫上界快照之后）；slab chunk 所在 arena 未清扫则黑，
+  MsVM vm;                       // 二者均不被本周期回收；arena 清扫步为黑 chunk 清位
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  GcConcurrent* c = h->conc;
+  c->threadHold = true;  // GC 线程仅休眠：清扫步由 gcMajorFinish 显式驱动
+  MsObj* seedChunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));  // 预置 arena（属本周期清扫范围）
+  EXPECT(ctx, seedChunk != NULL);
+  gcMajorStart(&vm);
+  gcMajorFinishMark(&vm);  // → SWEEPING
+  MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, chunk != NULL && (chunk->flags & MS_OBJ_MARK) != 0);  // arena 尚未清扫 → 黑
+  // 无 old 块 → 空闲不足 → 惰性 assist 清扫（含该 arena：黑 chunk 保活并清位；白 seedChunk 回池）
+  MsObj* born = gcOldAlloc(&vm, 64);
+  EXPECT_EQ(ctx, 0, (int)born->flags);  // 白：STW#2 快照之后分配，清扫不触及
+  gcMajorFinish(&vm);
+  EXPECT(ctx, (born->flags & MS_OBJ_FREE) == 0);         // 未并入空闲段
+  EXPECT_EQ(ctx, 0, (int)(born->flags & MS_OBJ_MARK));   // 白诞生：清扫不改其色
+  EXPECT_EQ(ctx, 0, (int)(chunk->flags & MS_OBJ_MARK));  // 黑 chunk：arena 清扫步清位（下轮可重新置色）
+  EXPECT_EQ(ctx, 1, (long long)h->slabCount);            // 在用 chunk 未回池
+  c->threadHold = false;
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -732,6 +942,12 @@ int main(int argc, char** argv) {
       largeOnlyGrowthTriggersPacer,
       oldAllocationFeedsAssistDebt,
       forcedFullClearsMinorPending,
+      slotRefValidity,
+      concurrentCycleKeepsGraph,
+      deletionBarrierKeepsOldValue,
+      mutatorAssistQuota,
+      stwDurationsReported,
+      bornDuringSweepNotSwept,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

@@ -2897,6 +2897,7 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsObjCoroutine* co = (MsObjCoroutine*)coroSlot->as.obj;
         int32_t count = vm->stackTop - cur->base;
+        gcWriteBarrierLock(vm);  // T027：已发布协程的快照批量写与 GC 整对象扫描互斥（spec §3）
         if (count > co->stackCap) {  // 快照区扩容（重联设计下无 upvalue 指入：realloc 安全）
           MsValue* grown = realloc(co->stack, sizeof(MsValue) * (size_t)count);
           MS_ASSERT(grown != NULL);
@@ -2931,6 +2932,7 @@ void msVmRunFrames(MsVM* vm) {
           gcCardMark(vm->heap, &co->head);
         }
         cur->defers = NULL;        // 帧即弹——指针防双悬
+        gcWriteBarrierUnlock(vm);  // 锁区间内无分配/无用户代码；闭合 upvalue 的屏障在锁外
         msVmCloseUpvalues(vm, &vm->stack[cur->base]);
         vm->frameCount--;
         *coroSlot = v;  // 值覆盖协程槽（协程经调用方变量/迭代槽保活；覆盖至退出间无分配点）
