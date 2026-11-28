@@ -36,7 +36,7 @@ void msVmGeneratorSuspendEntry(MsVM* vm) {
 }
 
 // 恢复期 upvalue 重联：closed 值回拷帧槽（挂起期间闭包写入同步）+ location 重指 + 按地址降序插回开放链。
-// 整段持 GC 锁：closed 的写与扫描器"读 location == &closed 后读 closed"必须互斥（否则引入 16B 撕裂读）；
+// 整段持 GC 锁：closed 的写与扫描器"读 location == &closed 后读 closed"必须互斥（否则引入多字 MsValue 撕裂读）；
 // 区间内只做结构变更（无分配/无安全点）
 static void relinkUpvalues(MsVM* vm, MsObjCoroutine* co, int32_t base) {
   gcWriteBarrierLock(vm);

@@ -87,7 +87,7 @@ typedef struct GcHeap {
   ms_u64 minorCount, majorCount, promotedBytes;
   ms_u64 minorNs[64];          // minor 耗时样本环（µs）
   int32_t minorNsCount;
-  ms_u64 majorNs;              // full 单次耗时累计 µs——统计输出归 Task 7 per spec §5
+  ms_u64 majorNs;              // full 单次耗时累计 ns（STW#1 + STW#2；打印时 /1000 化 µs）——统计输出归 Task 7 per spec §5
   size_t heapGoal;             // major 触发目标：初值 = fullFloor；每轮 finalize 按 max(存活 × goalRatio, fullFloor) 重算
   double goalRatio;            // MS_GC_GOAL（缺省 2.0）
   bool stress;                 // 诊断开关：env MS_GC_STRESS——安全点强制 minor + 失效 from-space 载荷投毒
@@ -120,6 +120,7 @@ typedef struct GcHeap {
   ms_u64 sweepNs;             // 清扫累计耗时 ns
   ms_u64 sweepStartNs;        // 本周期清扫起点（STW#2 末）
   ms_u64 majorLiveBytes;      // 最近周期finalize 时 old 存活（oldBytes − oldFree + slabBytes）
+  ms_u64 guardedSeals;        // 测试观测：封口"尚待清扫的快照尾块"的次数（守卫拦下入链）
 } GcHeap;
 
 // T027 major 周期阶段（spec §2）：OFF → STW#1 → MARKING → STW#2 → SWEEPING → SWEEP_DONE → OFF

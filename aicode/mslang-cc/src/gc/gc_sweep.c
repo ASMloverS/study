@@ -258,6 +258,8 @@ void gcSealTailResidual(GcHeap* heap) {
     if (heap->sweepCursor == NULL || tail != heap->sweepTail) {
       tail->nextPartial = heap->partialBlocks;
       heap->partialBlocks = tail;
+    } else {
+      heap->guardedSeals++;  // 测试观测：守卫拦下入链（尚待清扫的快照尾块）
     }
   }
   tail->freeBytes += node->size;

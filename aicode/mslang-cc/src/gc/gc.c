@@ -89,6 +89,7 @@ void gcHeapInit(GcHeap* heap) {
   heap->sweepNs = 0;
   heap->sweepStartNs = 0;
   heap->majorLiveBytes = 0;
+  heap->guardedSeals = 0;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
@@ -136,7 +137,7 @@ void gcHeapInit(GcHeap* heap) {
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   memset(heap->minorNs, 0, sizeof(heap->minorNs));  // 统计零基
   heap->minorNsCount = 0;
-  heap->majorNs = 0;  // full 耗时累计零基（Task 7 统计输出）
+  heap->majorNs = 0;  // full 耗时累计（ns）零基（Task 7 统计输出）
   heap->heapGoal = heap->fullFloor;  // pacer 初值即下限：首个 major 前同样受约束（含只分配大对象、从不 minor 的程序）
   heap->goalRatio = 2.0;      // MS_GC_GOAL 缺省（23-gc §9）
   const char* goalEnv = getenv("MS_GC_GOAL");
@@ -227,7 +228,7 @@ void gcHeapFree(GcHeap* heap) {
   heap->toCount = 0;
   heap->minorCount = heap->majorCount = heap->promotedBytes = 0;
   heap->minorNsCount = 0;
-  heap->majorNs = 0;
+  heap->majorNs = 0;  // major 耗时累计（ns）清零
   heap->sweepStartNs = 0;
   // T027：major 周期状态复位（phase/conc/partialBlocks/releasedBlocks）
   platAtomicInit(&heap->phase, GC_PHASE_OFF);

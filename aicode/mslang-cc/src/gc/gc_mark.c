@@ -76,6 +76,8 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
   if (c == NULL) {
     return;
   }
+  // 持 GC 锁调用 gcHeapFree 会与下方停线程的裸锁自死锁（当前无触发路径）
+  MS_ASSERT(platAtomicLoad(&c->lockOwner, memory_order_relaxed) != (ms_i64)platThreadId());
   if (c->thread != NULL) {
     platMutexLock(&c->lock);
     c->exit = true;
@@ -346,7 +348,7 @@ static bool gcStw2Locked(MsVM* vm) {
   heap->majorCount++;  // 标记终止即计一次 major
   ms_u64 stw2Ns = (ms_u64)(platTimeMonotonicNs() - t0);
   gcStatSample(heap->stw2Ns, &heap->stw2Count, stw2Ns);
-  heap->majorNs += (c->lastStw1Ns + stw2Ns) / 1000u;  // major STW 总量（29 §4 口径）
+  heap->majorNs += c->lastStw1Ns + stw2Ns;  // major STW 总量（ns 累加；29 §4 口径）
   platAtomicStore(&heap->phase, GC_PHASE_SWEEPING, memory_order_relaxed);
   gcSweepBegin(vm);
   platCondSignal(&c->wake);
@@ -432,6 +434,18 @@ void gcMajorFinish(MsVM* vm) {  // 同步完成：标记 → 清扫全部 → fi
 
 void gcSetGcThreadEnabled(GcHeap* heap, bool enabled) {
   heap->gcThreadOff = !enabled;
+}
+
+// 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）
+void gcSetGcThreadHold(MsVM* vm, bool hold) {
+  GcConcurrent* c = vm->heap->conc;
+  MS_ASSERT(c != NULL);
+  gcLock(vm);
+  c->threadHold = hold;
+  if (!hold) {
+    platCondSignal(&c->wake);
+  }
+  gcUnlock(vm);
 }
 
 // 测试模式校验（spec §5）：标记完成后自 roots 遍历，返回"可达但未置色"的非 young 对象数（0 = 三色不变式成立）。
