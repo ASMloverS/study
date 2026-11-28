@@ -2966,6 +2966,20 @@ Run: `cmake --build build` → `ctest --test-dir build --output-on-failure` → 
 `cmake --build build --clean-first` → 全量 × 三配置 + `MS_FORCE_GC=1`
 Commit: `🐛 fix(gc): barrier slot contract - vacated list slots, map tombstone payload and reopened upvalue cleared to nil`
 
+落地：`356cbd07e`（零偏离；clean-first 零警告；197/197 × 缺省 / `MS_GC_YOUNG_KB=4` / `MS_GC_STRESS=1` / `MS_FORCE_GC=1`；
+`obj_list` 33、`obj_map` 34、`generator` 28、`gc_mark` 27）。红：`vacatedSlotsStayNil` 6 处、`tombstonePayloadCleared` 1 处、
+U1 断言中止——均经 spec 复审独立复现。复审裁定：L1/L2/U1/Reserve 该持锁的都持了且区间内只含结构变更；M1 免锁成立
+（四分支枚举：扫描器横跨摘链 → 载荷本周期有效；扫描器后取锁 → mutex handoff 必见摘链；载荷非 OBJ → `kind` 4B 按位原子，
+撕裂组合不可解引用；载荷为 OBJ → 删除屏障阻塞使读取先于置 nil）；`[count, cap) ≡ nil` 全仓闭合，"屏障会读的暗槽"清零。
+实现者的疑虑 (a)(b) 均成立，但 (a) 前提①的表述需修正：竞态窗口内 stale 到访可达，封死窗口的是删除屏障的阻塞与
+`kind` 的原子性，不是"不在扫描面上"。
+
+**Task 4 关闭**（`aab1dea47` + 返工一 `e75a223a1` + 返工二 `356cbd07e`；三轮 spec ✅、质量最终 **Yes**）。转入 Task 5 Step 5.0 的
+承接项：(1) 三处"16 字节 MsValue"注释与实测不符（`sizeof(MsValue) == 40`，SLICE 成员撑大 union；`kind` 4B 按位原子）；
+(2) M1 两位点的免锁注释只写了论证的第一层，须补全；(3) M1 隐式依赖"单对象扫描在一次持锁内完成"——须在扫描驱动处钉住；
+(4) 质量审查的 Important（既有代码）：OP_YIELD 快照写入面（栈 `realloc`+`memcpy`、`co->links`/`co->parked` 的 push）未持锁——
+即 Step 5.6，已跟踪。
+
 ---
 
 ## Task 5: GC 线程、混合屏障激活、assist 与并发清扫
@@ -3005,6 +3019,17 @@ bool gcSlotRefValid(MsVM* vm, const MsValue* v);
 `gcMinor` 后（无根）→ false；在用的 slab chunk → true。
 **全量回归零误报**：绊线生效后 clean-first 全量 × 三配置 + `MS_FORCE_GC=1` 须 197——任何断言命中都是一条真实的契约违例，
 报告并修复（不得放宽绊线）。本任务后续并发用例若触发断言，同样按违例处理。
+
+Task 4 关闭时转入的三项卫生（随 Step 5.0 的提交落地）：
+- (1) 三处注释"16 字节 MsValue"与实测不符——`sizeof(MsValue) == 40`（union 被 25B 的 `MS_VAL_SLICE` 成员撑到 32B）。改为不依赖
+  具体字节数的表述（如"多字 `MsValue`：`kind` 4B 按位原子，读方先查 `kind` 后解引用"）。位置：`src/gc/gc.h`
+  （`msWriteBarrier` 快路径注释）、`src/gc/gc_mark.c`（`gcWriteBarrierSlow` 的写入注释）、`src/obj/obj_list.c`
+  （`msObjListClear` 的锁注释）
+- (2) M1 两位点（`src/obj/obj_map.c` `msObjMapRemove`、`src/vm/dunder.c` DU_MAP_REMOVE 的载荷清空处）注释补全为完整论证：
+  `// 免锁依据：载荷置 nil 在程序序上后于紧邻的删除屏障——载荷为 OBJ 时屏障取锁，必阻塞到并发扫描该对象结束；
+  //  载荷非 OBJ 时 kind（4B）按位原子，撕裂组合拼不出 MS_VAL_OBJ。前提：单对象扫描在一次持锁内完成。勿删/挪屏障`
+- (3) 在扫描驱动 `gcMarkStepLocked` 的注释里钉住前提：`// 一次 markFn 调用（单对象完整走查）在一次持锁内完成、中途不释放——
+  //  map 的 seq 链摘除与墓碑载荷清空的无锁改动（obj_map.c）依赖此前提`
 
 - [ ] **Step 5.1: 写失败测试**（用例表追加 `concurrentCycleKeepsGraph, deletionBarrierKeepsOldValue,
   mutatorAssistQuota, stwDurationsReported, bornDuringSweepNotSwept`；头文件追加 `#include "obj/obj_func.h"`、`#include "obj/slab.h"`）
@@ -3322,6 +3347,10 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 ```c
         gcWriteBarrierUnlock(vm);  // 锁区间内无分配/无用户代码；闭合 upvalue 的屏障在锁外
 ```
+
+（锁定区间因此覆盖 `co->stack` 的 `realloc`+`memcpy`、`co->links` 与 `co->parked` 的 `MS_ARRAY_PUSH`——Task 4 质量审查确认
+这两个 push 与栈快照同样无锁，而协程 markFn 扫描 `co->stack[0, stackTop)` 与 `co->links[0, linkCount)`：扫描器持旧
+`stack` 指针期间 realloc 释放旧数组即 UAF，与 memcpy 并发即撕裂读。与恢复侧 `relinkUpvalues` 持锁对称。）
 
 （RESUME 仅读取 `co->stack`，无需锁。锁区间内的 `MS_ARRAY_PUSH`（realloc）与 `gcCardMark` 均不取锁；即使区间内
 出现屏障调用，Task 4 的可重入 GC 锁也使其不会自死锁——Task 2 审查建议的"持锁期间调屏障"Debug 断言因此不再需要。）
@@ -4538,12 +4567,11 @@ jobs:
         run: python tools/fuzz_gc.py --count 2000 --hours "${{ github.event.inputs.hours || '2' }}"
 ```
 
-本机 ctest 挂起防护（Task 4 实现者报告的环境问题）：根 `CMakeLists.txt` 只有 `enable_testing()`、没有 `include(CTest)`，
-全部测试项**没有任何默认超时**；Windows Debug 下 `MS_ASSERT` 触发时 `abort()` 经 Windows Error Reporting 挂住而不退出，
-ctest 会无限期等待。最小修法：`enable_testing()` 之前 `set(DART_TESTING_TIMEOUT 300)` 并改为 `include(CTest)`
-（使全部测试项获得默认超时）。若 `include(CTest)` 引入不可接受的副作用，改用对每个 `add_test` 统一
-`set_tests_properties(... PROPERTIES TIMEOUT 300)` 的等价方案。验证：临时在任一单测里放一条恒假的 `MS_ASSERT`，
-`ctest -R <该测试> -VV` 须在超时后被判失败而非永久挂起（跑完还原并在报告中说明）。
+本机 ctest 挂起防护（Task 4 实现者报告的环境问题）：单测项经 `cmake/Tests.cmake` 的 `ms_add_test` 注册、**没有 TIMEOUT**
+（fixture/conformance 项均有 60s）；Windows Debug 下 `MS_ASSERT` 触发时 `abort()` 经 Windows Error Reporting 挂住而不退出，
+ctest 会无限期等待。最小修法：`ms_add_test` 的 `set_tests_properties` 加 `TIMEOUT 60`（一行，与既有逐行风格一致）。
+验证：临时在任一单测里放一条恒假的 `MS_ASSERT`，`ctest -R <该测试> -VV` 须在超时后被判失败而非永久挂起
+（跑完还原并在报告中说明）。
 
 - [ ] **Step 10.5: 跑测通过**
 
