@@ -3753,6 +3753,13 @@ Expected: C 自测 PASS（含新用例）；`fixture_gc_env_sidecar` PASS；Pyth
 Run: `ctest --test-dir build --output-on-failure` → `198` 全绿
 Commit: `🧪 test(runner): per-case .env sidecar for GC fixture environment`
 
+落地：`004cfbfbe`（spec ✅——代码与计划逐字节一致、两跑器解析语义逐例对齐、反向健全性独立复现；质量 **Yes**；198/198，
+Python 19 测试 OK）+ 卫生 `2f721ef79`（`splitEnvLines` 跳过键长 ≥ 32 的行——`EnvSlot.name` 截断会让 `envRestore` 指向错误的
+变量，而 `.env` 首次让环境变量名成为用户输入源；C 自测补边界用例 `splitEnvLinesBoundaries`；文件头记录"父进程已导出同名
+变量时注入类 fixture 会假通过"的已知限制）。实现偏离三条均为计划缺陷的必要修正：C 的值末尾修剪（与 Python 的 `strip()`
+对齐——计划原文自相矛盾）、`.mscache` 提前返回分支的 `free(envText)`、`.env` 在 `.gcstats` 之后生效。已知残留分歧（与既有
+`.args` 的分歧同构，接受）：ASCII vs Unicode 空白；16 键上限；Python 侧无 32 字符键名上限。**Task 6 关闭。**
+
 ---
 
 ## Task 7: WeakRef
