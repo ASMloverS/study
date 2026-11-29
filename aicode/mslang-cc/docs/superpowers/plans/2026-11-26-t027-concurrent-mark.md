@@ -3580,6 +3580,19 @@ Run: `cmake --build build` → `build\tests\test_gc_mark.exe`（带 120s 超时�
 `cmake --build build --clean-first` → 全量 197 × 四配置（`ctest --timeout 120`）。
 Commit: `🧪 test(gc): deterministic concurrent-sweep allocation interleaving with heap audit`
 
+落地：`0f880cf6d`（返工；spec ✅——`auditOldHeap` 与用例代码与任务书字节级一致，四条偏离全部采纳。其中用例首个请求
+`70000 → MS_OLD_BLOCK`：任务书前提"被按住期间 free-list 无可容段"被实测证伪——链首块（存活图所在块）每次清扫都是第一步，
+其第一个 assist 步就把小垃圾 + 60000 垃圾 + 旧封口余量合并成 114976 的空闲段，70KB 请求第二次尝试即命中、走不到封口；
+整块容量请求在构造上永无可容段（整块空闲的块被摘链释放而不入链），确定性反而升级为可证明的不变量。质量 **Yes**：路径同型、
+无覆盖损失（丢失的唯一变体由风暴段在真线程并发下补回）、两处变异的失败签名不相交；新用例 110 遍 × 三配置零失败，
+330 次计数断言零偏差）+ 卫生 `2cddca48b`（钩子 NULL 安全 + `lockStubsIdle` 覆盖；统计字段单位钉死——样本环存 µs、
+累计量存 ns；`guardedSeals` 累计语义）。
+
+**Task 5 关闭**（`3e74c4c8e` + `0f880cf6d` + `2cddca48b`；三轮 spec ✅、质量最终 **Yes**）。`gc_mark` 34 用例；197 × 四配置。
+遗留（不在 Task 5 范围，待独立诊断的结论另记）：MinSizeRel（NDEBUG）下 `gc_basic` 的 `permanentSurvives` 偶发 SEGFAULT
+（约 1–2%；Debug 0/300 不可复现；`356cbd07e` 亦 1/200——只回溯到 Task 4 完成，T027 基线 `ebee06715` 是否同样崩溃
+须经基线对照判定，它决定该缺陷是既存还是本分支引入）。
+
 ---
 
 ## Task 6: 跑器 `.env` 侧文件
