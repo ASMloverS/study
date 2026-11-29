@@ -5,7 +5,10 @@
 
 #include "gc/gc.h"
 
-typedef int32_t MsGcHandle;  // 稳定槽索引；对已解除/越界句柄取值得 nil
+// 稳定槽索引（非指针）。越界 handle 取值得 nil；已解除且槽未复用时为 nil——槽复用后旧 handle 读到新值
+//（索引型无世代号，不检测陈旧）。C 局部契约：handle 是 C 局部引用跨 GC 点保活目标的手段
+//（裸 MsObj*/MsValue 局部不是 root：目标可被回收或移动）
+typedef int32_t MsGcHandle;
 
 MsGcHandle gcHandleRoot(MsVM* vm, MsValue v);          // 注册为 root（OOM 为设计上致命：MS_ARRAY_PUSH 断言）
 MsValue gcHandleValue(MsVM* vm, MsGcHandle handle);    // 槽现值（对象移动后即新址）

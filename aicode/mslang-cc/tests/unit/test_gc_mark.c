@@ -1090,6 +1090,13 @@ TEST(handleUnrootReleases) {  // 解除后无其他引用 → 回收；空位复
   msVmInit(&vm);
   gcSetGcThreadEnabled(vm.heap, false);
   GcHeap* h = vm.heap;
+  MsValue neg = gcHandleValue(&vm, -1);  // 越界（负）：nil
+  EXPECT(ctx, msIsNil(&neg));
+  MsValue pos = gcHandleValue(&vm, 1 << 30);  // 越界（正向）：nil
+  EXPECT(ctx, msIsNil(&pos));
+  gcHandleUnroot(&vm, -1);  // 越界解除：no-op——计数不变；下方 spare/hd 仍取索引 0，亦证空位栈未被污染
+  gcHandleUnroot(&vm, 1 << 30);
+  EXPECT_EQ(ctx, 0, (long long)gcHandleCount(h));
   MsObjList* obj = msObjListNew(&vm);
   EXPECT(ctx, obj != NULL);
   msVmPush(&vm, msValueObj(&obj->head));
