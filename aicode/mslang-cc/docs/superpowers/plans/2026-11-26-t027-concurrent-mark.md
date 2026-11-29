@@ -4340,6 +4340,17 @@ Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_ma
 Expected: `gc_mark` 36 用例 PASS；全量 `200` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
+落地：`d1f6bf448`（spec ✅ / 质量 **Yes**；200/200，`gc_mark` 36 用例）+ 卫生 `7ce573ceb`（`MsGcHandle` 注释精确化：已解除且槽未复用时
+为 nil、槽复用后旧 handle 读到新值、C 局部契约；越界守卫补三行断言）。实现偏离四条均为计划缺陷的必要修正：测试对函数返回值
+取址（C2102）、`gcMarkRoots` 内无 `heap` 局部、两处既有注释因接线成为假陈述，以及**任务书的两个用例对 root 扫描空转**——
+实现者主动做变异核验（注释掉 handle 扫描后两用例仍全绿：槽里的 from-space 残骸指针在 stress 关闭时照样读得出类型与
+`count`；被清扫成空闲节点的对象 `kind == MS_VAL_OBJ && !gcIsYoung` 依然成立），以 `gcSlotRefValid`（先于任何解引用）与
+`got.as.obj != addr` 补强，变异下在三行新增断言处转红（经审查员独立复现）。质量审查的穷举结论：注册不置色、解除不设删除
+屏障（用户显式宣判死亡——精确回收，与栈弹出语义一致）、无需 GC 锁（`gcMarkRoots` 只由 mutator 调用，GC 线程不读 roots）——
+"骑既有不变式而非新造机制"。Release 下重复解除无兜底：属 T033 scope 栈的契约（弹栈即解除、至多一次）。
+顺带发现的既有问题（未处理）：测试二进制对不存在的用例号也打印 `all tests passed` / exit 0（30 个测试程序各自的 `main`
+只跑匹配序号）——套件级问题，宜另开小任务。**Task 8 关闭。**
+
 ---
 
 ## Task 9: fixture `gc/major_cycle.ms`（并发 major 端到端）
