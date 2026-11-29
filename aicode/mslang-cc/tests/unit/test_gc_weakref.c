@@ -7,6 +7,7 @@
 
 #include "gc/gc.h"
 #include "gc/gc_mark.h"
+#include "gc/gc_old.h"
 #include "gc/gc_young.h"
 #include "gc/weakref.h"
 #include "obj/obj_list.h"
@@ -117,6 +118,76 @@ TEST(weakrefArgErrors) {  // WeakRef(非对象) → TypeError；type(w) 为 "wea
   free(r.out);
 }
 
+TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建的弱引用在 STW#2 清理；浮动垃圾留到下一周期；
+  MsVM vm;                      // get() 的返回值落栈即保活目标（复活）；SWEEPING 期建弱引用无悬垂
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  gcSetGcThreadHold(&vm, true);  // STW#1 起只有 mutator 推进（确定性）；放行后 GC 线程并发标记
+  MsObjList* live = msObjListNew(&vm);  // 栈 [0]：old，强引用保持
+  MsObjList* dead = msObjListNew(&vm);  // 栈 [1]：old，稍后断强引用
+  MsObjList* res = msObjListNew(&vm);   // 栈 [2]：old，断强引用后经 get() 复活
+  EXPECT(ctx, live != NULL && dead != NULL && res != NULL);
+  msVmPush(&vm, msValueObj(&live->head));
+  msVmPush(&vm, msValueObj(&dead->head));
+  msVmPush(&vm, msValueObj(&res->head));
+  gcMinor(&vm);
+  gcMinor(&vm);  // 三者晋升 old：major 的判定对象（young 目标被 weakClear 显式排除，测不到强引用语义）
+  live = (MsObjList*)vm.stack[0].as.obj;
+  dead = (MsObjList*)vm.stack[1].as.obj;
+  res = (MsObjList*)vm.stack[2].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, &live->head) && !gcIsYoung(h, &dead->head) && !gcIsYoung(h, &res->head));
+  vm.stack[1] = msValueNil();
+  vm.stack[2] = msValueNil();
+  // 断强引用须先于 STW#1：STW#1 已置色的对象本周期即浮动垃圾，造不出"STW#2 时的白色 old target"。此后到 msObjWeakNew 之间
+  //  dead/res 仅由 C 局部持有——该窗口无回收点（STW#1 不清扫；STW#2 先清弱表后清扫），故安全
+  gcMajorStart(&vm);
+  MsObjWeak* wLive = msObjWeakNew(&vm, &live->head);  // MARKING 期诞生：黑
+  MsObjWeak* wDead = msObjWeakNew(&vm, &dead->head);
+  MsObjWeak* wRes = msObjWeakNew(&vm, &res->head);
+  EXPECT(ctx, wLive != NULL && wDead != NULL && wRes != NULL);
+  EXPECT(ctx, (wLive->head.flags & MS_OBJ_MARK) != 0);
+  msVmPush(&vm, msValueObj(&wLive->head));  // 弱引用节点入栈为 root：下一周期 weakClear 仍会处理它们
+  msVmPush(&vm, msValueObj(&wDead->head));  // 栈 [4]
+  msVmPush(&vm, msValueObj(&wRes->head));   // 栈 [5]
+  msVmPush(&vm, msObjWeakGet(wRes));  // 经 get() 复活：栈 [6] 是此刻唯一的强引用（STW#2 栈重扫置色，不清）
+  MsObjList* flt = msObjListNew(&vm);  // 浮动候选：MARKING 期晋升 → 黑 → 建弱引用 → 断强引用
+  msVmPush(&vm, msValueObj(&flt->head));  // 栈 [7]
+  gcMinor(&vm);
+  gcMinor(&vm);
+  flt = (MsObjList*)vm.stack[7].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, &flt->head) && (flt->head.flags & MS_OBJ_MARK) != 0);  // 晋升副本诞生即黑
+  MsObjWeak* wFlt = msObjWeakNew(&vm, &flt->head);
+  msVmPush(&vm, msValueObj(&wFlt->head));  // 栈 [8]
+  vm.stack[7] = msValueNil();
+  MsObjList* yLive = msObjListNew(&vm);  // 存活的 young 目标：minor 跟随新址；major 不触碰
+  msVmPush(&vm, msValueObj(&yLive->head));  // 栈 [9]
+  MsObjWeak* wYoung = msObjWeakNew(&vm, &yLive->head);
+  msVmPush(&vm, msValueObj(&wYoung->head));  // 栈 [10]
+  gcMinor(&vm);  // yLive 复制（age1 仍 young）
+  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj && wYoung->target != &yLive->head);
+  gcSetGcThreadHold(&vm, false);  // 放行：GC 线程并发标记
+  for (int i = 0; i < 200; i++) { (void)gcOldAlloc(&vm, 80); }  // 分配风暴制造并发标记窗口
+  gcMajorFinishMark(&vm);  // 同步 STW#2 → weakClear
+  EXPECT(ctx, wLive->target == &live->head);                                   // 强引用保持：不清
+  EXPECT(ctx, wDead->target == NULL);                                          // 白 target：清
+  EXPECT(ctx, wRes->target != NULL && wRes->target == vm.stack[6].as.obj);     // 复活：栈重扫置色，不清
+  EXPECT(ctx, wFlt->target != NULL);                                           // 浮动垃圾：诞生即黑，本周期不清
+  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj);                           // young 目标：major 不触碰
+  MsObjWeak* wSweep = msObjWeakNew(&vm, &live->head);  // SWEEPING 期建弱引用（分配窗口）
+  gcMajorFinish(&vm);
+  EXPECT(ctx, msObjWeakGet(wSweep).as.obj == &live->head);
+  EXPECT(ctx, gcSlotRefValid(&vm, &vm.stack[6]) && !(vm.stack[6].as.obj->flags & MS_OBJ_FREE));  // 复活对象未被回收
+  gcSetGcThreadHold(&vm, true);
+  gcMajorStart(&vm);
+  gcMajorFinishMark(&vm);  // 下一周期：浮动垃圾此刻才被判定不可达
+  EXPECT(ctx, wFlt->target == NULL);
+  EXPECT(ctx, wRes->target != NULL && wDead->target == NULL);  // 复活者仍活；已清者不复活
+  gcMajorFinish(&vm);
+  gcSetGcThreadHold(&vm, false);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -127,6 +198,7 @@ int main(int argc, char** argv) {
       weakrefYoungTargetFollowsMinor,
       weakrefScript,
       weakrefArgErrors,
+      weakrefConcurrentMajor,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
