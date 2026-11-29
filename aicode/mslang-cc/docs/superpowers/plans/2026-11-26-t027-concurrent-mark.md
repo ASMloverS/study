@@ -5034,31 +5034,43 @@ Commit: `🧪 test(gc): seeded random-script GC fuzzer with multi-config oracle 
 
 **Files:** Modify `docs/tasks/T027-concurrent-mark.md`、`docs/tasks/README.md`
 
-- [ ] **Step 11.1: ASan 构建（worktree 内唯一 `build/` 切换 clang + sanitizers；AGENTS.md 单一构建目录纪律）**
+- [ ] **Step 11.1: 第二编译器门禁——本机 clang（GNU 前端 + MSVC ABI，不开 sanitizer）**
 
-Run:
+**ASan 延后（用户裁决，2026-11-30）**：仓库的 sanitizer 构建（`MS_SANITIZERS`）只支持 GCC/Clang 的非 MSVC 目标，`asan` 预设的条件是
+`hostSystemName != Windows`；`clang.exe` 以 MSVC ABI 为目标时 CMake 判其为 `MSVC`，`-DMS_SANITIZERS=ON` 直接
+`FATAL_ERROR`。本机无 WSL / Docker，VS 未装 ASan 运行库；LLVM 自带的 Windows ASan 运行库不支持 Debug CRT，自造构建配置
+偏离预设且可行性无把握。**不推送任务分支**。因此 DoD 中"ASan+UBSan × 201 全绿"与"fuzz ≥1000 ASan 无崩溃"在交付时**未经验证**：
+前者由合并触发的 CI `asan` 作业（ubuntu）给出，后者由合并后的首次夜跑给出——须在任务文档如实标注（见 Step 11.5）。
+本机仍能拿到的那部分证据：第二个编译器前端下 `/W4 /WX` 等价的 `-Werror` 全新构建（`-Wall -Wextra -Werror -Wshadow`——
+MSVC 不会报的 unused / sign-compare / shadow 类告警在此显形）+ 全量 ctest。
+
+Run（仍只用 `build/` 一个构建目录；须在 VS 开发者环境下配置——`INCLUDE`/`LIB` 已就绪的 shell）：
 ```
 Remove-Item -Recurse -Force build
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DMS_SANITIZERS=ON -DCMAKE_C_COMPILER=C:/Tools/LLVM/bin/clang.exe
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=C:/Tools/LLVM/bin/clang.exe
 cmake --build build
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure --timeout 120
 ```
-Expected: `100% tests passed, 0 tests failed out of 201`（clang GNU 前端 + MSVC ABI；须在 VS 开发者环境下配置——
-`INCLUDE`/`LIB` 已就绪的 shell）。`-Werror` 下任何新告警（unused / sign-compare / shadow）均为失败：就地修复
+Expected: 配置成功（`MS_SANITIZERS` 保持缺省 OFF）；`100% tests passed, 0 tests failed out of 201`。`-Werror` 下任何新告警
+（unused / sign-compare / shadow 等）均为失败：就地修复（只改 T027 触碰过的代码；基线既有的告警若被 `-Werror` 拦住整个构建，
+如实报告并给出清单，由控制者裁定——不要为了让 clang 构建通过而放宽编译选项）。若配置阶段就失败（clang 找不到 MSVC 头/库、
+`/experimental:c11atomics` 的等价旗标缺失等）：记录失败原文，以 `NEEDS_CONTEXT` 上报，不要自行改 `CMakeLists.txt`。
 
-- [ ] **Step 11.2: fuzz ≥1000 脚本（ASan 构建）**
+- [ ] **Step 11.2: fuzz ≥1000 脚本（Debug MSVC 构建）**
 
-Run: `python tools/fuzz_gc.py --count 1000 --jobs 16 --ms build\ms.exe --out C:\Users\asmlo\AppData\Local\Temp\opencode\ms_fuzz_t027`
-Expected: `1000 scripts x 5 configs, 0 failed`（roadmap 期 7 出口；任何失败按 Step 10.5 处置）
-另跑 `$env:MS_GC_STRESS='1'; ctest --test-dir build --output-on-failure; $env:MS_GC_STRESS=''`（ASan × 压测组合）
+先恢复 MSVC 构建（Step 11.3 的前三行），再：
+Run: `python tools/fuzz_gc.py --count 1000 --jobs 8 --timeout 300 --out C:\Users\asmlo\AppData\Local\Temp\opencode\ms_fuzz_t027`
+Expected: `1000 scripts x 5 configs, 0 failed`（roadmap 期 7 出口；非 ASan 构建——见 Step 11.1 的说明）。量级参考（Task 10 实测，
+Debug，8 路）：300 脚本约 12 分钟，`forcegc` 占 91%，单线程慢尾可达 51 s；1000 脚本预计约 40 分钟。任何失败按 Step 10.5 的处置线：
+模板缺陷修模板；`stdout/exit differs` / 崩溃 / sanitizer 文本 → GC 缺陷，留档最小化后上报，不改 `src/`。超时项逐个单线程复核
+（诊断开关 `MS_FORCE_GC=1` 的慢尾不是缺陷；单线程复核仍超时才算失败）。
 
 - [ ] **Step 11.3: 恢复 MSVC 构建并三配置复核**
 
 Run:
 ```
-Remove-Item -Recurse -Force build
-cmake --preset debug
-cmake --build build
+cmake --preset debug --fresh
+cmake --build build --clean-first
 ctest --test-dir build --output-on-failure
 $env:MS_GC_YOUNG_KB='4'; ctest --test-dir build --output-on-failure; $env:MS_GC_YOUNG_KB=''
 $env:MS_GC_STRESS='1'; ctest --test-dir build --output-on-failure; $env:MS_GC_STRESS=''
@@ -5097,9 +5109,13 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   3. STW 两段时长统计 → `stwDurationsReported` + `gc: major=... stw1 ... stw2 ...` 行（记录 major_cycle 实测 p50/p99）
   4. WeakRef → `test_gc_weakref` 5 用例 + `gc/weakref.ms`
   5. handle root → `handleRootSurvivesFull`/`handleUnrootReleases`
-  6. fuzz ≥1000 ASan 无崩溃 → Step 11.2 摘要行
+  6. fuzz ≥1000 无崩溃 → Step 11.2 摘要行（**Debug MSVC 构建；ASan 版交付时未验证**——本机不支持 sanitizer 构建，
+     用户裁决延后：由合并后的首次夜跑给出）
   7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/gc-nightly.yml`
-  §4 末尾追加"验证口径"行（三配置 / ASan+UBSan 各 201 全绿；fuzz 实测数字）。
+  §4 末尾追加"验证口径"行，**如实写明哪些验证没做**：三配置各 201 全绿；本机 clang（GNU 前端 + MSVC ABI，无 sanitizer）全新构建
+  201 全绿；MinSizeRel 下 `gc_basic` 用例 10 锤打 0/2000；fuzz 1000 脚本 × 5 配置的实测数字（Debug MSVC）；
+  **"ASan+UBSan 全量与 ASan fuzz 在交付时未验证"**（本机不支持 sanitizer 构建，用户裁决延后——分别由合并触发的 CI `asan`
+  作业与合并后的首次夜跑给出）。不得把未做的验证写成已通过。
 - `docs/tasks/README.md`：总表 T027 行状态 `⬜` → `✅`。
 - **语言文档同步**（T027 改变了既有文档描述的设计或语义，须与实现对齐）：`docs/language/10-builtins.md` 的 `WeakRef.get()`
   契约；`22-object-model.md` 的弱表描述（仍写旧设计"全局弱表 `对象→weak 节点链`"——实现为 WEAKREF 池走查，无反向索引）；
