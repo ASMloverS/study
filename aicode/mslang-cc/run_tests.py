@@ -120,13 +120,14 @@ def parse_code(text: str, default: int) -> int:
 def parse_gc_major_threshold(side_text: str) -> int | None:
     """T027 Step 6.8：.gcstats 首行 "major>=N"（N 十进制正整数，允许行尾空白）→ N；其它形态 → None（仅注入）。
 
-    对齐 test_runner.c parseGcStatsThreshold：只看首行；行尾空白只认空格/Tab/CR，首部空白不算该形态。
+    对齐 test_runner.c parseGcStatsThreshold：只看首行；行尾空白只认空格/Tab/CR，首部空白不算该形态；
+    N 超出 64 位即饱和（同 C 的 ULLONG_MAX）——≥20 位阈值下两跑器失败信息一致。
     """
     first = side_text.split("\n", 1)[0]
     digits = first[len("major>="):].rstrip(" \t\r") if first.startswith("major>=") else ""
     if not (digits.isascii() and digits.isdigit()):  # 只认 ASCII 数字（str.isdigit 收阿拉伯-印度数字等）
         return None
-    value = int(digits)
+    value = min(int(digits), 2**64 - 1)  # 溢出饱和：镜像 C 的 ULLONG_MAX
     return value if value > 0 else None  # "major>=0" 非正整数
 
 

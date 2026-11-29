@@ -329,6 +329,8 @@ class TestGcStatsThreshold(unittest.TestCase):
         self.assertEqual(rt.parse_gc_major_threshold("major>=2\n"), 2)
         self.assertEqual(rt.parse_gc_major_threshold("major>=12 \t\r\n"), 12)  # 行尾空白：空格/Tab/CR
         self.assertEqual(rt.parse_gc_major_threshold("major>=3"), 3)  # 无尾换行
+        # 溢出饱和（对齐 test_runner.c 的 ULLONG_MAX）：20 位数字 → 2**64 - 1，两跑器失败信息一致
+        self.assertEqual(rt.parse_gc_major_threshold("major>=99999999999999999999"), 18446744073709551615)
         # 其它形态 → None（现行为：仅注入）：空 / 空白 / 非正整数 / 无数字 / 尾随垃圾 / 首部空白 / 大小写 / 非首行
         rejects = ("", " \t\n", "major>=0\n", "major>=\n", "major>=2x\n", " major>=2", "Major>=2\n",
                    "\nmajor>=2", "major>= 2\n", "major>=2 x\n", "major>=\u0662\n")  # 末项：非 ASCII 数字不算
