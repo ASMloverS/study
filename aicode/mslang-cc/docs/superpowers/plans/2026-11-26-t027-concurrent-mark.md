@@ -4122,6 +4122,10 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
   dead = (MsObjList*)vm.stack[1].as.obj;
   res = (MsObjList*)vm.stack[2].as.obj;
   EXPECT(ctx, !gcIsYoung(h, &live->head) && !gcIsYoung(h, &dead->head) && !gcIsYoung(h, &res->head));
+  // 断强引用须先于 STW#1：STW#1 已置色的对象本周期即浮动垃圾，造不出"STW#2 时的白色 old target"。此后到 msObjWeakNew 之间
+  // dead/res 仅由 C 局部持有——该窗口无回收点（STW#1 不清扫；STW#2 先清弱表后清扫），故安全
+  vm.stack[1] = msValueNil();
+  vm.stack[2] = msValueNil();
   gcMajorStart(&vm);
   MsObjWeak* wLive = msObjWeakNew(&vm, &live->head);  // MARKING 期诞生：黑
   MsObjWeak* wDead = msObjWeakNew(&vm, &dead->head);
@@ -4131,9 +4135,7 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
   msVmPush(&vm, msValueObj(&wLive->head));  // 弱引用节点入栈为 root：下一周期 weakClear 仍会处理它们
   msVmPush(&vm, msValueObj(&wDead->head));  // 栈 [4]
   msVmPush(&vm, msValueObj(&wRes->head));   // 栈 [5]
-  vm.stack[1] = msValueNil();  // 断强引用：dead 仅被弱引用
-  vm.stack[2] = msValueNil();  // res 同上……
-  msVmPush(&vm, msObjWeakGet(wRes));  // ……随即经 get() 复活：栈 [6] 是普通强引用
+  msVmPush(&vm, msObjWeakGet(wRes));  // 经 get() 复活：栈 [6] 是此刻唯一的强引用（STW#2 栈重扫置色，不清）
   MsObjList* flt = msObjListNew(&vm);  // 浮动候选：MARKING 期晋升 → 黑 → 建弱引用 → 断强引用
   msVmPush(&vm, msValueObj(&flt->head));  // 栈 [7]
   gcMinor(&vm);
@@ -4175,9 +4177,17 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
    头文件追加 `#include "gc/gc_old.h"`（`gcOldAlloc`）。栈布局注释即契约：弱引用节点必须入栈为 root——否则第二周期它们
    已是白节点，`weakClear` 会跳过（第一周期靠"诞生即黑"仍被处理，恰是审查员疑虑 3 的情形，不能依赖）。
 
-   **变异检查**：临时摘掉 `gcStw2Locked` 的 `gcWeakClearDead`
+   **断强引用必须先于 STW#1**（控制者初稿的第三处错，实现者首跑红后以探针定位、未改断言即上报）：STW#1 已置色的对象
+   在本周期即浮动垃圾——初稿把断强引用放在 MARKING 期，`dead` 与 `res` 都被 STW#1 根扫描置色，`wDead->target == NULL`
+   在第一周期不可能成立，而"复活"也是 STW#1 兜的底。前移后第一周期的四条断言才各有实义：`wLive` 不清（强引用）、
+   `wDead` 清（白 target）、`wRes` 不清（复活）、`wFlt` 不清（浮动）。
+
+   **变异检查**（四项，实测红点：①③④ 各命中预期行，② 仅命中 `wYoung` 行）：临时摘掉 `gcStw2Locked` 的 `gcWeakClearDead`
    调用 → `wDead->target == NULL` 处须红；临时摘掉 `weakClear` 的 `!gcIsYoung(...)` 条件 → `wYoung->target == …` 处须红
-   （young 目标未置色，会被误清）；临时摘掉 `gcMinor` 的 `gcWeakFixupMinor` 调用 → 跟随断言处须红。逐项还原并在报告中确认。
+   （young 目标未置色，会被误清）；临时摘掉 `gcMinor` 的 `gcWeakFixupMinor` 调用 → 跟随断言处须红；④ 把复活那行
+   `msVmPush(&vm, msObjWeakGet(wRes))` 换成压一个无关的存活对象（**不可字面注掉**：后续栈槽会错位、读到栈顶之外——测试自身
+   的未定义行为；实现者据实调整了执行方式）→ `wRes->target != NULL && …` 处须红（证明复活断言不是靠 STW#1 兜底）。
+   逐项还原并在报告中确认。
 2. `src/gc/weakref.c` `gcWeakClearDead` 注释补两点：STW#2 停顿随在用 weakref 数线性增长（与 perm 全量走查同型；
    `stw2Ns` 环可观测）；位置**不可**移入 SWEEPING 摊销（会与 `get()` 复活竞态：返回未置色的将死对象 → 无处置色 → 被扫）。
 
@@ -4186,6 +4196,14 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
 
 Run: `cmake --build build` → `build\tests\test_gc_weakref.exe`（带超时）6 用例；`cmake --build build --clean-first` → 全量 200。
 Commit: `🧪 test(gc): real-thread weakref clearing across marking, floating garbage and resurrection`
+
+落地：`5a77e8eac`（`gc_weakref` 6 用例；真线程用例连跑 50 次全过；四项变异检查全部命中预期行；clean-first 零警告；200/200）。
+实现者首跑即红（控制者初稿的第三处错，见上）、以探针定位、未改断言即上报——处理得当。**Task 7 关闭**（`07a3c7137` +
+`5a77e8eac`）。语言文档同步归 Task 11。
+
+控制者流程备注：本用例初稿连错三处（目标未晋升、弱引用节点未入栈、断强引用晚于 STW#1），共同点是按意图语义设计测试而
+漏掉 GC 阶段的时序细节。Task 5 的用例一次通过，是因为先经质量审查员批判了设计再派发。**此后凡由控制者署名设计的新用例，
+先过审查员的设计批判，再派实现者。**
 
 ---
 
