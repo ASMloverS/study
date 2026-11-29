@@ -17,6 +17,7 @@
 #include "gc/gc_old.h"
 #include "gc/gc_stats.h"
 #include "gc/gc_sweep.h"
+#include "gc/weakref.h"
 #include "obj/obj_func.h"
 #include "obj/obj_string.h"
 
@@ -230,6 +231,7 @@ void gcMinor(MsVM* vm) {
     gcFreeData(obj);  // 死 young 释放外部数组（半空间整体废弃，无逐对象 free）
   }
   gcDrainGray(vm);  // PERMANENT 副本出队（重复引用经 FORWARDED 早退，不死循环）
+  gcWeakFixupMinor(vm);  // T027：young target 跟随转发址 / 死亡置空（半空间交换前；from-space 头仍可读）
   // (e) pin 修正（pins 非 root：对象存活性须另行保证）
   for (int32_t i = 0; i < heap->pinCount; i++) {
     MsObj* pinned = *heap->pins[i];

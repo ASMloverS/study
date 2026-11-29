@@ -76,6 +76,9 @@ static int methodRefLookup(const MsValue* recv, const char* name, int32_t len, M
   if (msIsIterator(recv)) {
     return msIterMethodLookup(name, len, out) ? 0 : -1;
   }
+  if (recv->kind == MS_VAL_OBJ && recv->as.obj->type == MS_OBJ_WEAKREF) {  // T027：WeakRef.get()
+    return msWeakrefMethodLookup(name, len, out) ? 0 : -1;
+  }
   if (recv->kind == MS_VAL_I64 || msIsBigint(recv)) {
     return msNumMethodLookup(name, len, out) ? 0 : -1;
   }
@@ -152,7 +155,8 @@ void msVmFree(MsVM* vm) {
             (unsigned long long)vm->stats.cacheMiss);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
       // malloc= 标签沿用：口径=池空新块（T026 起为 arena bump 新 chunk），打印名不变保金样兼容
-      static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter"};
+      static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter",
+                                                      "weakref"};
       for (int p = 0; p < MS_SLAB_COUNT; p++) {
         fprintf(stderr, "slab: %s hit=%llu malloc=%llu recycle=%llu\n", kSlabNames[p],
                 (unsigned long long)vm->heap->slabHit[p], (unsigned long long)vm->heap->slabMalloc[p],

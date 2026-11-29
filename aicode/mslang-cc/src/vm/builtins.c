@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gc/weakref.h"
 #include "obj/obj_bigint.h"
 #include "obj/obj_class.h"
 #include "obj/obj_func.h"
@@ -1146,11 +1147,23 @@ static MsValue nativeRace(MsVM* vm, int32_t argc, const MsValue* args) {
   return msValueNil();
 }
 
+// WeakRef(obj)（10 §1；T027）：弱引用节点（不持强引用）；obj 须为对象，否则 TypeError。
+// args 在 OP_CALL 栈 root：分配窗口目标存活
 static MsValue nativeWeakref(MsVM* vm, int32_t argc, const MsValue* args) {
-  (void)argc;
-  (void)args;
-  bErr(vm, "RuntimeError: WeakRef lands in T027 (gc weakrefs)");
-  return msValueNil();
+  if (argc != 1) {
+    bErr(vm, "ArgumentError: WeakRef expects 1 argument");
+    return msValueNil();
+  }
+  if (args[0].kind != MS_VAL_OBJ) {
+    bErr(vm, "TypeError: WeakRef expects an object, got '%s'", msValueTypeName(&args[0]));
+    return msValueNil();
+  }
+  MsObjWeak* w = msObjWeakNew(vm, args[0].as.obj);
+  if (w == NULL) {
+    bErr(vm, "RuntimeError: out of memory");
+    return msValueNil();
+  }
+  return msValueObj(&w->head);
 }
 
 // —— 注册表（10 §1 表序） ——

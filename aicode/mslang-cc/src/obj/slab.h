@@ -21,5 +21,10 @@ void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a);
 // chunk 在用判定（屏障槽位绊线 gcSlotRefValid 用；只读诊断路径）：obj 居某池 arena 链内且 in-use 位置位；
 // 不在任何 arena 链内 → false
 bool msSlabChunkInUse(const GcHeap* heap, const MsObj* obj);
+// 池内在用 chunk 的遍历回调（obj = chunk 首址；T027 弱表走查用）
+typedef void (*MsSlabChunkFn)(MsObj* obj, void* ctx);
+// 按 arena 链序遍历 pool 的全部在用 chunk 并逐个回调（T027：弱表 = WEAKREF 池在用 chunk 全集）。
+// 与清扫互斥：调用方持 GC 锁（或无并发基础设施——无 GC 线程）；回调内不得分配/改动 arena 链
+void msSlabForEachInUse(GcHeap* heap, MsSlabPool pool, MsSlabChunkFn fn, void* ctx);
 
 #endif  // INCLUDE_MS_OBJ_SLAB_H_

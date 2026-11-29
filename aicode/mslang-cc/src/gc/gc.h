@@ -21,6 +21,7 @@ typedef enum {
   MS_SLAB_ITER,       // sizeof(MsObjIter)
   MS_SLAB_STR_ITER,   // sizeof(MsObjStrIter)
   MS_SLAB_LIST_ITER,  // sizeof(MsObjListIter)
+  MS_SLAB_WEAKREF,    // sizeof(MsObjWeak)
   MS_SLAB_COUNT,
 } MsSlabPool;
 

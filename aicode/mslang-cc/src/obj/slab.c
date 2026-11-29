@@ -8,6 +8,7 @@
 #include "common/common.h"
 #include "gc/card_table.h"
 #include "gc/gc_mark.h"
+#include "gc/weakref.h"
 #include "obj/obj_func.h"
 #include "obj/obj_iter.h"
 #include "obj/obj_list.h"
@@ -24,6 +25,7 @@ static const struct {
     {MS_OBJ_ITERATOR, sizeof(MsObjIter), MS_SLAB_ITER},
     {MS_OBJ_ITERATOR, sizeof(MsObjStrIter), MS_SLAB_STR_ITER},
     {MS_OBJ_ITERATOR, sizeof(MsObjListIter), MS_SLAB_LIST_ITER},
+    {MS_OBJ_WEAKREF, sizeof(MsObjWeak), MS_SLAB_WEAKREF},
 };
 // x64 下 StrIter/ListIter 同尺寸（48B）合流至首匹配池：LIST_ITER 计数恒零属预期（按尺寸池化自适应）
 
@@ -220,4 +222,16 @@ void msSlabSweepArena(GcHeap* heap, int pool, GcSlabArena* a) {
     }
   }
   a->sweptCycle = heap->cycleNo;  // T027：本周期已清扫——其后出生于此 arena 的 chunk 为白（slabBornFlags）
+}
+
+void msSlabForEachInUse(GcHeap* heap, MsSlabPool pool, MsSlabChunkFn fn, void* ctx) {
+  size_t chunkSize = heap->slabChunk[pool];
+  for (GcSlabArena* a = heap->slabArena[pool]; a != NULL; a = a->next) {
+    ms_u8* data = arenaData(a);
+    for (int32_t idx = 0; idx < a->bumpIdx; idx++) {  // bumpIdx 以下为已发 chunk（含回收洞）
+      if (chunkInUse(a, idx)) {
+        fn((MsObj*)(data + (size_t)idx * chunkSize), ctx);
+      }
+    }
+  }
 }

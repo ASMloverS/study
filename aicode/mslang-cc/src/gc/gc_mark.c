@@ -11,6 +11,7 @@
 #include "gc/gc_old.h"
 #include "gc/gc_stats.h"
 #include "gc/gc_sweep.h"
+#include "gc/weakref.h"
 #include "obj/obj_func.h"
 #include "obj/slab.h"
 #include "plat/plat_time.h"
@@ -344,6 +345,7 @@ static bool gcStw2Locked(MsVM* vm) {
     return false;
   }
   gcAssistLocked(vm, true);  // 排空残余灰（计入 assist 统计）
+  gcWeakClearDead(vm);       // T027：排空后全部可达者已置色——先于 sweep 释放：get() 不会取得悬垂指针
   c->markIdle = true;
   heap->majorCount++;  // 标记终止即计一次 major
   ms_u64 stw2Ns = (ms_u64)(platTimeMonotonicNs() - t0);

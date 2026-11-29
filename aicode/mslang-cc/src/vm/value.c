@@ -566,6 +566,8 @@ const char* msValueTypeName(const MsValue* v) {
           return "function";
         case MS_OBJ_MODULE:  // T024
           return "module";
+        case MS_OBJ_WEAKREF:  // T027
+          return "weakref";
         default:
           return "object";
       }
@@ -644,6 +646,8 @@ void msValueToStr(const MsValue* v, char* buf, size_t cap) {
         snprintf(buf, cap, "<iterator>");
       } else if (v->as.obj->type == MS_OBJ_COROUTINE) {  // T019：生成器
         snprintf(buf, cap, "<generator>");
+      } else if (v->as.obj->type == MS_OBJ_WEAKREF) {  // T027：弱引用节点（不透出目标形态）
+        snprintf(buf, cap, "<weakref>");
       } else if (v->as.obj->type == MS_OBJ_FUNCTION || v->as.obj->type == MS_OBJ_CLOSURE) {  // T018：函数对象
         const Chunk* chunk = msCallableChunk(v);
         snprintf(buf, cap, "<func %.*s>", (int)chunk->nameLen, chunk->name);
