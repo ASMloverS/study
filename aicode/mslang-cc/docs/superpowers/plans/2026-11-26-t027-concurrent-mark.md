@@ -3821,6 +3821,15 @@ Run: C 自测 + `python -m unittest tests.unit.test_run_tests` + `ctest -R "runn
 + `cmake --build build --clean-first` 后全量 201。
 Commit: `🧪 test(runner): major-cycle threshold in .gcstats sidecar; seal major_cycle fixture from diagnostic switches`
 
+落地：`e7121d724` + 卫生 `184eea5e1`（spec ✅——审查员以 34 个场景驱动两跑器全流程，33 个判定与失败信息逐字一致，仅余
+两处不可达的理论性差异；质量 **Yes**——Python 侧变异（删掉 `run_case` 的阈值检查）被端到端用例捕获；反向核对三项经两轮
+审查独立复现：`major>=9` → `got 3`、去掉 `.env` → `got 0`、全局 `MS_FORCE_GC=1` 下密封在场 0.16 s PASS / 去掉密封 30 s
+超时）。集成层的红证据即原本的静默降级：跑器已带阈值能力而 `.gcstats` 仍为空时，移走 `.env` 两跑器仍 PASS。
+设计取舍经审查认可：阈值放 `.gcstats` 首行而非新侧文件；`major>=N` 恰好够用（`>=` 容忍无关重构的轮数漂移）；不同时守护
+`assist`/`live`（无消费者）。已知架构局限（未处理，与 `.mscache` 命中断言的暴露面同构）：C 跑器 `runCase` 的接线
+（parse 调用与断言块）在 `MS_TEST_RUNNER_NO_MAIN` 段内，不被自测编译包含——删掉断言块 201 个测试依旧全绿；纯函数逻辑被
+自测锁死、Python 侧调用点被端到端用例锁死，C 的接线靠人工反向核对。
+
 ---
 
 ## Task 7: WeakRef
