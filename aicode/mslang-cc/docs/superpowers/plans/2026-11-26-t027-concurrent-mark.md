@@ -3008,6 +3008,14 @@ Task 5 返工的 spec 复审员在 MinSizeRel（NDEBUG）下跑全量时遇到 `
    `test_gc_basic` 整体 ≥300 次，零崩溃且退出码全 0；完成后恢复 `cmake --preset debug` 并 `--clean-first` 重建、全量回归
 Commit: `🐛 fix(tests): register iterator markFn in every gc test using TestNode payloads`
 
+落地：`8b303d76d`（仅测试侧 +8 行）。审计 30 个文件 964 个 `TEST`：以 `MS_OBJ_ITERATOR` 分配 `TestNode` 载荷的 28 例在提交后全部
+满足 `msVmInit → gcSetMarkFn → 首次分配`；控制者的两个候选一证一伪——`statsLinesShape` 证实（200 个全死节点，仅纪律违规）、
+`slotRefValidity` **不分配 `TestNode`**（证伪）。实测既存违规共 8 例（`permanentSurvives` 为唯一实际暴露面：PERMANENT 死走
+复制后留在 young，被 `gcWalkYoung` 过 `iterMark`；其余为全死节点或用例内无 GC 的纪律违规）。MinSizeRel 锤打：`gc_basic 10`
+修复前 **27/1000** 崩溃（在改动前以 HEAD 代码构建复现——证明锤打可检出）→ 修复后 **0/2000**；`gc_basic` 整体 0/1000；
+其余被改用例各 0/500；MinSizeRel 全量 ×4 均 201。恢复 Debug 后全新重建，三配置各 201。`build\` 已回到 Ninja Debug
+（切回后清除了 MSVC 生成器留下的 152 项残留，保持单一 `ms.exe`）。库侧未动。
+
 ---
 
 ## Task 5: GC 线程、混合屏障激活、assist 与并发清扫
