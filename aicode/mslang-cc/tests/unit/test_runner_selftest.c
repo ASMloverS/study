@@ -160,6 +160,38 @@ TEST(splitEnvLinesParses) {  // T027 .env 侧文件：KEY=VALUE 逐行切分；#
   EXPECT(ctx, strcmp(names[0], "MS_GC_Z") == 0 && strcmp(values[0], "2") == 0);
 }
 
+TEST(splitEnvLinesBoundaries) {  // T027 复审：.env 切分边界——空键/纯空白键忽略、无尾换行、键数封顶、超长键跳过
+  const char* names[RUNNER_MAX_ENV + 1];
+  const char* values[RUNNER_MAX_ENV + 1];
+  char text[] = "=v\n \t= w\nMS_A=1\nMS_B=2";  // 行首 '=' 与纯空白键忽略；末行无换行照常解析
+  int count = splitEnvLines(text, names, values, RUNNER_MAX_ENV);
+  EXPECT_EQ(ctx, 2, (long long)count);
+  EXPECT(ctx, strcmp(names[0], "MS_A") == 0 && strcmp(values[0], "1") == 0);
+  EXPECT(ctx, strcmp(names[1], "MS_B") == 0 && strcmp(values[1], "2") == 0);
+  // 键数封顶：第 RUNNER_MAX_ENV + 1 个键不写入（哨兵保持 NULL）
+  char many[] = "K0=0\nK1=1\nK2=2\nK3=3\nK4=4\nK5=5\nK6=6\nK7=7\nK8=8\nK9=9\n"
+                "K10=10\nK11=11\nK12=12\nK13=13\nK14=14\nK15=15\nK16=16\n";
+  names[RUNNER_MAX_ENV] = NULL;
+  values[RUNNER_MAX_ENV] = NULL;
+  count = splitEnvLines(many, names, values, RUNNER_MAX_ENV);
+  EXPECT_EQ(ctx, RUNNER_MAX_ENV, (long long)count);
+  EXPECT(ctx, strcmp(names[RUNNER_MAX_ENV - 1], "K15") == 0);
+  EXPECT(ctx, names[RUNNER_MAX_ENV] == NULL && values[RUNNER_MAX_ENV] == NULL);
+  // 超长键跳过（EnvSlot.name 截断存名会让 envRestore 还原到截断名）；容量 - 1 恰为上限内
+  char oversized[64] = {0};
+  memset(oversized, 'K', RUNNER_ENV_NAME_MAX);
+  memcpy(oversized + RUNNER_ENV_NAME_MAX, "=7\nMS_A=1", 10);
+  count = splitEnvLines(oversized, names, values, RUNNER_MAX_ENV);
+  EXPECT_EQ(ctx, 1, (long long)count);
+  EXPECT(ctx, strcmp(names[0], "MS_A") == 0 && strcmp(values[0], "1") == 0);
+  memset(oversized, 'K', RUNNER_ENV_NAME_MAX - 1);
+  memcpy(oversized + RUNNER_ENV_NAME_MAX - 1, "=7\n", 4);
+  count = splitEnvLines(oversized, names, values, RUNNER_MAX_ENV);
+  EXPECT_EQ(ctx, 1, (long long)count);
+  EXPECT_EQ(ctx, RUNNER_ENV_NAME_MAX - 1, (long long)strlen(names[0]));
+  EXPECT(ctx, strcmp(values[0], "7") == 0);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   normalizeLfStripsCr(&ctx);
@@ -172,6 +204,7 @@ int main(void) {
   splitArgsSplitsWhitespace(&ctx);
   splitArgsEmptyYieldsNone(&ctx);
   splitEnvLinesParses(&ctx);
+  splitEnvLinesBoundaries(&ctx);
   if (ctx.failures == 0) {
     printf("all tests passed\n");
     return 0;

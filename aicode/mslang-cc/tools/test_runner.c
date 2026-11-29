@@ -8,6 +8,8 @@
 // T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 该用例单跑注入 MS_VM_STATS=1（GC 统计
 // stderr 供 .err 针串断言，如 "gc: minor="），跑后还原原值（.mscache 用例自身接管 MS_VM_STATS，不并用）
 // T027：<case>.env 侧文件（每行 KEY=VALUE）→ 该用例单跑逐键注入环境，跑后逆序还原（.mscache 用例不并用）
+// 已知限制：父进程若已导出同名变量（如 MS_VM_STATS），.env/.gcstats 的"注入生效"类 fixture 会假通过
+// ——跑器只注入不检测原值（自 T026 .gcstats 起继承；run_tests.py 同患）
 // 自测（tests/unit/test_runner_selftest.c）以 MS_TEST_RUNNER_NO_MAIN 屏蔽驱动段后包含本文件
 #if !defined(_MSC_VER)
 #define _POSIX_C_SOURCE 200809L  // setenv/unsetenv/mkdtemp（严格 c11 下需显式暴露）
@@ -179,6 +181,7 @@ static int splitArgs(char* text, const char* argvOut[], int maxArgs) {
 }
 
 #define RUNNER_MAX_ENV 16
+#define RUNNER_ENV_NAME_MAX 32  // EnvSlot.name 容量（含 NUL）；.env 键长达到此值即跳过
 
 // 就地切分 .env 侧文件（T027；每行 KEY=VALUE，# 起始注释与空行跳过，无 '=' 行忽略）；指针指向 text 内部
 static int splitEnvLines(char* text, const char* namesOut[], const char* valuesOut[], int maxVars) {
@@ -206,9 +209,12 @@ static int splitEnvLines(char* text, const char* namesOut[], const char* valuesO
         keyEnd--;
       }
       *keyEnd = '\0';
-      namesOut[count] = line;
-      valuesOut[count] = eq + 1;
-      count++;
+      // 超长键跳过：EnvSlot.name 截断存名，envRestore 会按截断名还原——完整名留驻、同前缀的无关变量被误改
+      if ((size_t)(keyEnd - line) < RUNNER_ENV_NAME_MAX) {
+        namesOut[count] = line;
+        valuesOut[count] = eq + 1;
+        count++;
+      }
     }
     line = next;
   }
@@ -272,7 +278,7 @@ static char* dupCStr(const char* s) {
 
 // 环境槽保存/还原（prior NULL = 原不存在）
 typedef struct EnvSlot {
-  char name[32];
+  char name[RUNNER_ENV_NAME_MAX];
   char* prior;
 } EnvSlot;
 
