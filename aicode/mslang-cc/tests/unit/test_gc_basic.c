@@ -40,6 +40,7 @@ static void testMarkNode(MsVM* vm, MsObj* obj) {
 TEST(allocAndStats) {
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   EXPECT_EQ(ctx, 0, gcHeapObjCount(&vm));
   EXPECT_EQ(ctx, 0, gcHeapBytes(&vm));
   TestNode* a = allocNode(&vm, 1);
@@ -57,6 +58,7 @@ TEST(allocAndStats) {
 TEST(heapFreeReleasesAll) {  // vmFree 全释放（泄漏由 ASan 门禁验证）
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   for (int i = 0; i < 100; i++) {
     EXPECT(ctx, allocNode(&vm, (ms_u64)i) != NULL);
   }
@@ -67,10 +69,12 @@ TEST(heapFreeReleasesAll) {  // vmFree 全释放（泄漏由 ASan 门禁验证�
 TEST(vmFreeZeroesState) {  // msVmFree 后零态（不暗置新堆）；重新 init 可复用（泄漏由 ASan 门禁验证）
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   (void)allocNode(&vm, 1);
   msVmFree(&vm);
   EXPECT(ctx, vm.heap == NULL && vm.stack == NULL && vm.frames == NULL && vm.globals == NULL);
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   EXPECT(ctx, allocNode(&vm, 2) != NULL);
   EXPECT_EQ(ctx, 1, gcHeapObjCount(&vm));
   msVmFree(&vm);
@@ -91,6 +95,7 @@ TEST(valueDirectStorageNoHeap) {  // 值直存：nil/bool/i64/f64 无堆分配�
 TEST(collectDeadObjects) {  // 分配回收：死对象全收、字节回落（DoD）
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   for (int i = 0; i < 50; i++) {
     (void)allocNode(&vm, (ms_u64)i);  // 无任何引用 → 全死
   }
@@ -209,6 +214,7 @@ TEST(freeFnReleasesListData) {  // T013：sweep/heapFree 经 freeFn 释放 list 
 TEST(permanentSurvives) {  // permanent：无 root 引用也不回收（T026：dead-walk 自保复制 + pin 修正表重定向）
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   MsObj* perm = &allocNode(&vm, 0x1234)->head;
   perm->flags |= MS_OBJ_PERMANENT;  // intern/常量池雏形（intern 表归 T013）
   gcPinRegister(&vm, &perm);  // 不可达永久对象经 pin 槽持引用（pins 非 root：存活性由 PERMANENT 语义保）
@@ -227,6 +233,7 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
 #endif
   MsVM vm;
   msVmInit(&vm);  // gcHeapInit 读 env
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   size_t maxSeen = 0;
   for (int i = 0; i < 10000; i++) {
     (void)allocNode(&vm, (ms_u64)i);  // 死对象

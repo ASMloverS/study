@@ -690,6 +690,7 @@ TEST(statsLinesShape) {  // Task 7：GC 统计形态——minor 计数/晋升字
   // MS_VM_STATS 门控的 stderr 报表由 Task 8 fixture young_churn 的 .err 针串端到端覆盖
   MsVM vm;
   msVmInit(&vm);
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
   GcHeap* h = vm.heap;
   for (int round = 0; round < 4; round++) {  // 分轮搅动：50×48B < 4KB 最小 nursery（4KB 压测套件配置安全）
     for (int i = 0; i < 50; i++) {
