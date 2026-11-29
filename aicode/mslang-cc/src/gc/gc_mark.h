@@ -15,7 +15,7 @@ typedef struct GcConcurrent {
   PlatThread* thread; // GC 标记线程（惰性创建；NULL = 未创建）
   bool threadTried;   // 已尝试创建线程（失败 → heap->gcThreadOff 降级，不再重试）
   bool exit;          // 退出请求（gcHeapFree）
-  bool threadHold;    // 测试手段：置位则 GC 线程仅休眠（mutator 独自分摊/驱动清扫）；仅经 gcSetGcThreadHold 持锁写
+  bool threadHold;    // 测试钩子：置位则 GC 线程仅休眠（mutator 独自分摊/驱动清扫）；仅经 gcSetGcThreadHold 持锁写
   bool markIdle;      // GC 线程已排空灰队列：终止握手请求（mutator 下一安全点执行 STW#2）
   MsObj** gray;       // 标记 worklist（与 minor 的 heap->gray 分离）
   int32_t grayCount, grayCap;
@@ -48,7 +48,8 @@ void gcMajorFinish(MsVM* vm);       // 同步完成：标记 → 清扫 → fina
 // false：mutator 自行标记（单测确定性 / 降级）。仅对尚未创建线程的堆生效（gcMajorStart 时判定）；
 // 线程已存在时用 gcSetGcThreadHold
 void gcSetGcThreadEnabled(GcHeap* heap, bool enabled);
-void gcSetGcThreadHold(MsVM* vm, bool hold);  // 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）
+// 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）；无并发基础设施时为 no-op
+void gcSetGcThreadHold(MsVM* vm, bool hold);
 // 标记完成后校验：返回"可达但未置色"的非 young 对象数。
 // 须在 GC 线程被按住或停用时调用——真线程下清扫步会清 MARK 位而误报
 int32_t gcDebugValidateMarks(MsVM* vm);

@@ -436,10 +436,13 @@ void gcSetGcThreadEnabled(GcHeap* heap, bool enabled) {
   heap->gcThreadOff = !enabled;
 }
 
-// 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）
+// 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）。
+// 无并发基础设施时为 no-op——同 gcWriteBarrierLock 的谓词纪律（断言在 NDEBUG 下不兜底，NULL 会落入 gcLock 解引用）
 void gcSetGcThreadHold(MsVM* vm, bool hold) {
   GcConcurrent* c = vm->heap->conc;
-  MS_ASSERT(c != NULL);
+  if (c == NULL) {
+    return;
+  }
   gcLock(vm);
   c->threadHold = hold;
   if (!hold) {

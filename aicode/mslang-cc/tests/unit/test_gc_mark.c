@@ -141,6 +141,8 @@ TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc =
   msVmInit(&vm);
   gcWriteBarrierLock(&vm);
   gcWriteBarrierUnlock(&vm);
+  gcSetGcThreadHold(&vm, true);   // 按住钩子：conc == NULL 时同为 no-op（NDEBUG 下不得落入 gcLock 解引用）
+  gcSetGcThreadHold(&vm, false);  // 放行亦然（无唤醒对象）
   EXPECT(ctx, vm.heap->conc == NULL);
   msVmFree(&vm);
 }
