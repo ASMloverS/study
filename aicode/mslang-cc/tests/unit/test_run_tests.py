@@ -316,5 +316,105 @@ class TestEnvSidecar(unittest.TestCase):
             self.assertIsNone(os.environ.get("MS_GC_X"))  # 注入只作用于子进程（env 为副本）
 
 
+class TestGcStatsThreshold(unittest.TestCase):
+    """T027 Step 6.8：.gcstats 首行阈值断言（对齐 test_runner.c parseGcStatsThreshold / gcMajorMeets）。"""
+
+    STATS = (
+        "vm: instrs=9\n"
+        "gc: minor=16 promoted=1217408 major=3\n"
+        "gc: major=3 stw1 p50=43us p99=69us stw2 p50=15us p99=15us\n"
+    )
+
+    def test_parse_first_line(self) -> None:
+        self.assertEqual(rt.parse_gc_major_threshold("major>=2\n"), 2)
+        self.assertEqual(rt.parse_gc_major_threshold("major>=12 \t\r\n"), 12)  # 行尾空白：空格/Tab/CR
+        self.assertEqual(rt.parse_gc_major_threshold("major>=3"), 3)  # 无尾换行
+        # 其它形态 → None（现行为：仅注入）：空 / 空白 / 非正整数 / 无数字 / 尾随垃圾 / 首部空白 / 大小写 / 非首行
+        rejects = ("", " \t\n", "major>=0\n", "major>=\n", "major>=2x\n", " major>=2", "Major>=2\n",
+                   "\nmajor>=2", "major>= 2\n", "major>=2 x\n", "major>=\u0662\n")  # 末项：非 ASCII 数字不算
+        for text in rejects:
+            with self.subTest(text=text):
+                self.assertIsNone(rt.parse_gc_major_threshold(text))
+
+    def test_three_states(self) -> None:
+        self.assertIsNone(rt.gc_major_failure(self.STATS, 2))  # 达标
+        self.assertIsNone(rt.gc_major_failure(self.STATS, 3))  # 边界：M == N
+        self.assertEqual(rt.gc_major_failure(self.STATS, 9), "stats threshold: major>=9 got 3")  # 未达
+        # major=0 时 "gc: major=0" 统计行同样命中 .err 针串 "gc: major="——断言须取 minor 行上的计数
+        zero = "gc: minor=5 promoted=10 major=0\ngc: major=0 stw1 p50=1us\n"
+        self.assertEqual(rt.gc_major_failure(zero, 2), "stats threshold: major>=2 got 0")
+        # 缺统计行：无 "gc: minor=" 行（仅 "gc: major=" 行不算）或 stderr 为空
+        self.assertEqual(rt.gc_major_failure("gc: major=3 stw1 p50=1us\n", 1),
+                         "stats threshold: major>=1 got <missing>")
+        self.assertEqual(rt.gc_major_failure("", 1), "stats threshold: major>=1 got <missing>")
+
+    def test_locates_within_line(self) -> None:
+        # "gc: minor p50=" 不是统计行（minor 后无 '='）；定位不要求行首
+        self.assertIsNone(rt.gc_major_failure("gc: minor p50=1us\ncfg: gc: minor=1 promoted=2 major=4\n", 4))
+        # " major=" 落在后续行 → 缺
+        self.assertEqual(rt.gc_major_failure("gc: minor=1 promoted=2\ngc: x major=5\n", 1),
+                         "stats threshold: major>=1 got <missing>")
+        # 行内首个 " major=" 后非数字 → 缺（不跳到下一个）
+        self.assertEqual(rt.gc_major_failure("gc: minor=1 promoted=2 major=x major=5\n", 1),
+                         "stats threshold: major>=1 got <missing>")
+        # 取数止于首个非数字（同 .mscache 命中数的手工解析口径）
+        self.assertEqual(rt.gc_major_failure("gc: minor=1 promoted=2 major=12abc\n", 13),
+                         "stats threshold: major>=13 got 12")
+
+    def test_load_sidecar_sets_gc_major_min(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_case_tree(root)
+            fx = root / "tests" / "fixtures" / "demo"
+            side = fx / "plain.gcstats"
+            self.assertFalse({c.rel: c for c in rt.discover_cases(root, 10.0)}["fixtures/demo/plain"].gc_stats)
+            side.write_text("", encoding="utf-8")  # 空文件：仅注入（现行为不变）
+            case = {c.rel: c for c in rt.discover_cases(root, 10.0)}["fixtures/demo/plain"]
+            self.assertTrue(case.gc_stats)
+            self.assertIsNone(case.gc_major_min)
+            side.write_text("major>=2\n", encoding="utf-8")
+            case = {c.rel: c for c in rt.discover_cases(root, 10.0)}["fixtures/demo/plain"]
+            self.assertTrue(case.gc_stats)
+            self.assertEqual(case.gc_major_min, 2)
+
+    def test_run_case_asserts_major_threshold(self) -> None:
+        # 用 Python 自身充当假 ms：<case>.ms 即脚本，统计行原样写 stderr。.err 针 "gc: major=" 在 major=0 也命中，
+        # 无阈值时 PASS（T026 现行为）；阈值在场才是真守卫——run_case 须在 stderr 上断言并给出期望与实得
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_case_tree(root)
+            fx = root / "tests" / "fixtures" / "demo"
+
+            def run_fake(stats_line: str, gcstats: str) -> rt.CaseResult:
+                (fx / "stat.ms").write_text(
+                    "import sys\n"
+                    f"sys.stderr.write({stats_line!r})\n"
+                    "print('ok')\n",
+                    encoding="utf-8",
+                )
+                (fx / "stat.out").write_text("ok\n", encoding="utf-8")
+                (fx / "stat.err").write_text("gc: major=\n", encoding="utf-8")
+                (fx / "stat.gcstats").write_text(gcstats, encoding="utf-8")
+                case = {c.rel: c for c in rt.discover_cases(root, 10.0)}["fixtures/demo/stat"]
+                return rt.run_case(Path(sys.executable), case)
+
+            zero = "gc: minor=5 promoted=10 major=0\ngc: major=0 stw1 p50=1us\n"
+            result = run_fake(zero, "")  # 空 .gcstats：仅注入
+            self.assertEqual(result.status, "pass", result.reason)
+            result = run_fake(zero, "major>=2\n")  # 未达：针串命中但 major=0 → FAIL
+            self.assertEqual(result.status, "fail")
+            self.assertEqual(result.reason, "stats threshold: major>=2 got 0")
+            # 达标：.err 针命中的是第二行，阈值取的是 minor 行上的计数（与真实 VM 统计输出同形）
+            both = "gc: minor=1 promoted=2 major=3\ngc: major=3 stw1 p50=1us\n"
+            result = run_fake(both, "major>=2\n")
+            self.assertEqual(result.status, "pass", result.reason)
+            result = run_fake("gc: major=0 stw1 p50=1us\n", "major>=2\n")  # 缺统计行：针串命中但无 minor 行
+            self.assertEqual(result.status, "fail")
+            self.assertEqual(result.reason, "stats threshold: major>=2 got <missing>")
+
+
 if __name__ == "__main__":
     unittest.main()

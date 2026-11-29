@@ -192,6 +192,61 @@ TEST(splitEnvLinesBoundaries) {  // T027 复审：.env 切分边界——空键/
   EXPECT(ctx, strcmp(values[0], "7") == 0);
 }
 
+TEST(parseGcStatsThresholdParses) {  // T027 Step 6.8：.gcstats 首行 "major>=N"（N 正整数，允许行尾空白）→ 阈值
+  unsigned long long minMajor = 0;
+  EXPECT(ctx, parseGcStatsThreshold("major>=2\n", &minMajor));
+  EXPECT(ctx, minMajor == 2);
+  EXPECT(ctx, parseGcStatsThreshold("major>=12 \t\r\n\n", &minMajor));  // 行尾空白：空格/Tab/CR（对齐 run_tests.py）
+  EXPECT(ctx, minMajor == 12);
+  EXPECT(ctx, parseGcStatsThreshold("major>=3", &minMajor));  // 无尾换行
+  EXPECT(ctx, minMajor == 3);
+  // 溢出饱和（同 .mscache strtol 的 ERANGE 口径）：不得回绕成小阈值而放水
+  EXPECT(ctx, parseGcStatsThreshold("major>=99999999999999999999", &minMajor) && minMajor == ~0ULL);
+  // 其它形态 → 无阈值（现行为：仅注入）：空 / 空白 / 非正整数 / 无数字 / 尾随垃圾 / 首部空白 / 大小写 / 非首行
+  const char* rejects[] = {"",          " \t\n",        "major>=0\n", "major>=\n",  "major>=2x\n",
+                           " major>=2", "Major>=2\n",   "\nmajor>=2", "major>= 2\n", "major>=2 x\n"};
+  for (size_t i = 0; i < sizeof(rejects) / sizeof(rejects[0]); i++) {
+    minMajor = 77;  // 哨兵：未命中不得改写出参
+    EXPECT(ctx, !parseGcStatsThreshold(rejects[i], &minMajor));
+    EXPECT(ctx, minMajor == 77);
+  }
+}
+
+TEST(gcMajorMeetsThreeStates) {  // T027 Step 6.8：stderr "gc: minor=… major=M" 行阈值断言——达标 / 未达 / 缺统计行
+  char msg[96] = "untouched";
+  const char* stats = "vm: instrs=9\ngc: minor=16 promoted=1217408 major=3\n"
+                      "gc: major=3 stw1 p50=43us p99=69us stw2 p50=15us p99=15us\n";
+  EXPECT(ctx, gcMajorMeets(stats, 2, msg, sizeof(msg)));  // 达标（3 >= 2）
+  EXPECT_STREQ(ctx, "untouched", msg);                    // 达标不改写信息缓冲
+  EXPECT(ctx, gcMajorMeets(stats, 3, msg, sizeof(msg)));  // 边界：M == N 达标
+  EXPECT(ctx, !gcMajorMeets(stats, 9, msg, sizeof(msg)));  // 未达：期望与实得并给
+  EXPECT_STREQ(ctx, "stats threshold: major>=9 got 3", msg);
+  // major=0 时 "gc: major=0" 统计行同样命中 .err 针串 "gc: major="——断言须取 minor 行上的计数
+  const char* zero = "gc: minor=5 promoted=10 major=0\ngc: major=0 stw1 p50=1us\n";
+  EXPECT(ctx, !gcMajorMeets(zero, 2, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=2 got 0", msg);
+  // 缺统计行：无 "gc: minor=" 行（仅 "gc: major=" 行不算）或 stderr 为空
+  EXPECT(ctx, !gcMajorMeets("gc: major=3 stw1 p50=1us\n", 1, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=1 got <missing>", msg);
+  EXPECT(ctx, !gcMajorMeets("", 1, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=1 got <missing>", msg);
+}
+
+TEST(gcMajorMeetsLocatesWithinLine) {  // 只认 "gc: minor=" 所在行内的首个 " major="：跨行 / 其后非数字均缺统计行
+  char msg[96];
+  // "gc: minor p50=" 不是统计行（minor 后无 '='）；定位不要求行首
+  EXPECT(ctx, gcMajorMeets("gc: minor p50=1us\ncfg: gc: minor=1 promoted=2 major=4\n", 4, msg, sizeof(msg)));
+  // " major=" 落在后续行 → 缺
+  EXPECT(ctx, !gcMajorMeets("gc: minor=1 promoted=2\ngc: x major=5\n", 1, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=1 got <missing>", msg);
+  // 行内首个 " major=" 后非数字 → 缺（不跳到下一个）
+  EXPECT(ctx, !gcMajorMeets("gc: minor=1 promoted=2 major=x major=5\n", 1, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=1 got <missing>", msg);
+  // 取数止于首个非数字（同 .mscache 命中数的手工解析口径）
+  EXPECT(ctx, !gcMajorMeets("gc: minor=1 promoted=2 major=12abc\n", 13, msg, sizeof(msg)));
+  EXPECT_STREQ(ctx, "stats threshold: major>=13 got 12", msg);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   normalizeLfStripsCr(&ctx);
@@ -205,6 +260,9 @@ int main(void) {
   splitArgsEmptyYieldsNone(&ctx);
   splitEnvLinesParses(&ctx);
   splitEnvLinesBoundaries(&ctx);
+  parseGcStatsThresholdParses(&ctx);
+  gcMajorMeetsThreeStates(&ctx);
+  gcMajorMeetsLocatesWithinLine(&ctx);
   if (ctx.failures == 0) {
     printf("all tests passed\n");
     return 0;

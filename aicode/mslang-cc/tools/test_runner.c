@@ -5,9 +5,11 @@
 // T025：<case>.mscache 侧文件 → 双跑缓存模式（临时缓存目录 + 第二跑 MS_VM_STATS 命中数断言，
 // 阈值取 .mscache 首行整数；可选 .mscache.stale = 首行目标文件 + 余下新内容，两跑之间改写、跑后恢复）；
 // 其余用例默认注入 MS_CACHE_OFF=1（确定性——缓存对 fixture 零语义影响，任务 T025 §6）
-// T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 该用例单跑注入 MS_VM_STATS=1（GC 统计
+// T026：<case>.gcstats 侧文件在场（空文件即仅注入）→ 该用例单跑注入 MS_VM_STATS=1（GC 统计
 // stderr 供 .err 针串断言，如 "gc: minor="），跑后还原原值（.mscache 用例自身接管 MS_VM_STATS，不并用）
 // T027：<case>.env 侧文件（每行 KEY=VALUE）→ 该用例单跑逐键注入环境，跑后逆序还原（.mscache 用例不并用）
+// T027（Step 6.8）：<case>.gcstats 首行 "major>=N" → 另断言 stderr "gc: minor=… major=M" 行 M >= N
+// （空/空白/其它形态仅注入；.err 针串 "gc: major=" 在 major=0 的统计行也命中，守护不了"并发 major 已触发"）
 // 已知限制：父进程若已导出同名变量（如 MS_VM_STATS），.env/.gcstats 的"注入生效"类 fixture 会假通过
 // ——跑器只注入不检测原值（自 T026 .gcstats 起继承；run_tests.py 同患）
 // 自测（tests/unit/test_runner_selftest.c）以 MS_TEST_RUNNER_NO_MAIN 屏蔽驱动段后包含本文件
@@ -15,6 +17,7 @@
 #define _POSIX_C_SOURCE 200809L  // setenv/unsetenv/mkdtemp（严格 c11 下需显式暴露）
 #endif
 #include <stdbool.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +222,61 @@ static int splitEnvLines(char* text, const char* namesOut[], const char* valuesO
     line = next;
   }
   return count;
+}
+
+// .gcstats 首行阈值解析（T027 Step 6.8；纯函数，自测见 test_runner_selftest.c）：
+// 首行形如 "major>=N"（N 十进制正整数，允许行尾空格/Tab/CR——对齐 run_tests.py）→ true 并写 *minMajor；
+// 空文件 / 空白 / 其它形态 → false 且不改写出参（现行为：仅注入 MS_VM_STATS=1）。
+// 手工数字循环（sscanf 在 MSVC 下弃用告警视为错误；同 .mscache 命中数断言）
+static bool parseGcStatsThreshold(const char* sideText, unsigned long long* minMajor) {
+  if (strncmp(sideText, "major>=", 7) != 0) {  // strlen("major>=")
+    return false;
+  }
+  const char* p = sideText + 7;
+  unsigned long long value = 0;
+  bool hasDigits = false;
+  while (*p >= '0' && *p <= '9') {
+    hasDigits = true;
+    const unsigned long long digit = (unsigned long long)(*p - '0');
+    value = value > (ULLONG_MAX - digit) / 10 ? ULLONG_MAX : value * 10 + digit;  // 溢出饱和，不回绕成小阈值
+    p++;
+  }
+  while (*p == ' ' || *p == '\t' || *p == '\r') {
+    p++;
+  }
+  if (!hasDigits || value == 0 || (*p != '\0' && *p != '\n')) {
+    return false;
+  }
+  *minMajor = value;
+  return true;
+}
+
+// .gcstats 阈值断言（T027 Step 6.8；纯函数）：stderr 须有 "gc: minor=… major=M" 统计行且 M >= minMajor。
+// 达标返回 true；否则把含期望与实得的失败信息写入 msgOut 并返回 false
+// （"stats threshold: major>=<N> got <M>"；无统计行 / 行内无整数 → got <missing>）。
+// .err 针串 "gc: major=" 在 major=0 的统计行同样命中——故只认 "gc: minor=" 所在行内的首个 " major="，跨行不算
+static bool gcMajorMeets(const char* stderrText, unsigned long long minMajor, char* msgOut, size_t msgCap) {
+  const char* line = strstr(stderrText, "gc: minor=");
+  const char* major = line != NULL ? strstr(line, " major=") : NULL;
+  if (major != NULL && memchr(line, '\n', (size_t)(major - line)) != NULL) {
+    major = NULL;  // " major=" 与 "gc: minor=" 不同行
+  }
+  const char* q = major != NULL ? major + 7 : NULL;  // strlen(" major=")
+  const bool hasStats = q != NULL && *q >= '0' && *q <= '9';
+  unsigned long long got = 0;
+  while (hasStats && *q >= '0' && *q <= '9') {
+    got = got * 10 + (unsigned long long)(*q - '0');
+    q++;
+  }
+  if (hasStats && got >= minMajor) {
+    return true;
+  }
+  if (hasStats) {
+    snprintf(msgOut, msgCap, "stats threshold: major>=%llu got %llu", minMajor, got);
+  } else {
+    snprintf(msgOut, msgCap, "stats threshold: major>=%llu got <missing>", minMajor);
+  }
+  return false;
 }
 
 #ifndef MS_TEST_RUNNER_NO_MAIN
@@ -830,11 +888,16 @@ static int runCase(const char* msExe, const char* casePath) {
   if (joinPath(path, sizeof(path), base, ".err")) {
     expectedErr = slurpFile(path, &expectedLen);
   }
-  // T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 单跑注入 MS_VM_STATS=1（GC 统计针串用例）
+  // T026：<case>.gcstats 侧文件在场 → 单跑注入 MS_VM_STATS=1（GC 统计针串用例）
+  // T027 Step 6.8：首行 "major>=N" → 另断言统计行 major 计数 >= N（0 = 无阈值：空/空白/其它形态仅注入）
   bool gcStatsMode = false;
+  unsigned long long gcMajorMin = 0;
   if (joinPath(path, sizeof(path), base, ".gcstats")) {
     char* gcStatsSide = slurpFile(path, &expectedLen);
     gcStatsMode = gcStatsSide != NULL;
+    if (gcStatsMode) {
+      parseGcStatsThreshold(gcStatsSide, &gcMajorMin);
+    }
     free(gcStatsSide);
   }
 
@@ -942,6 +1005,14 @@ static int runCase(const char* msExe, const char* casePath) {
       if (strstr(actualErr, expectedErr) == NULL) {
         printf("FAIL %s: stderr missing \"%s\"\n", casePath, expectedErr);
         printDiffLine(stdout, "actual  ", actualErr, 1);
+        failed = 1;
+      }
+    }
+    // T027 Step 6.8：.gcstats 阈值断言——守护"并发 major 已触发"而非"统计行被打印"（.err 针串在 major=0 也命中）
+    if (gcMajorMin > 0) {
+      char gcMsg[96];
+      if (!gcMajorMeets(bufText(&run.err), gcMajorMin, gcMsg, sizeof(gcMsg))) {
+        printf("FAIL %s: %s\n", casePath, gcMsg);
         failed = 1;
       }
     }

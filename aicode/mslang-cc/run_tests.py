@@ -54,6 +54,7 @@ class Case:
     msc_mode: bool = False  # T025：<case>.mscache 双跑缓存模式
     msc_min_hits: int = 0  # .mscache 首行：run2 最少命中数
     gc_stats: bool = False  # T026：<case>.gcstats 侧文件在场 → 注入 MS_VM_STATS=1（GC 统计针串用例）
+    gc_major_min: int | None = None  # T027 Step 6.8：.gcstats 首行 "major>=N" → 统计行 major 计数须 >= N
     env_vars: dict[str, str] = field(default_factory=dict)  # T027：<case>.env 侧文件（每行 KEY=VALUE，逐键注入）
 
 
@@ -116,6 +117,40 @@ def parse_code(text: str, default: int) -> int:
         return default
 
 
+def parse_gc_major_threshold(side_text: str) -> int | None:
+    """T027 Step 6.8：.gcstats 首行 "major>=N"（N 十进制正整数，允许行尾空白）→ N；其它形态 → None（仅注入）。
+
+    对齐 test_runner.c parseGcStatsThreshold：只看首行；行尾空白只认空格/Tab/CR，首部空白不算该形态。
+    """
+    first = side_text.split("\n", 1)[0]
+    digits = first[len("major>="):].rstrip(" \t\r") if first.startswith("major>=") else ""
+    if not (digits.isascii() and digits.isdigit()):  # 只认 ASCII 数字（str.isdigit 收阿拉伯-印度数字等）
+        return None
+    value = int(digits)
+    return value if value > 0 else None  # "major>=0" 非正整数
+
+
+def gc_major_failure(stderr: str, min_major: int) -> str | None:
+    """T027 Step 6.8：stderr 须有 "gc: minor=… major=M" 统计行且 M >= min_major（对齐 test_runner.c gcMajorMeets）。
+
+    达标返回 None；否则返回含期望与实得的失败原因（"stats threshold: major>=<N> got <M>"，缺统计行 got <missing>）。
+    .err 针串 "gc: major=" 在 major=0 的统计行也命中——故只认 "gc: minor=" 所在行内的首个 " major="，跨行不算。
+    """
+    got: int | None = None
+    line_at = stderr.find("gc: minor=")
+    major_at = stderr.find(" major=", line_at) if line_at >= 0 else -1
+    if major_at >= 0 and "\n" not in stderr[line_at:major_at]:
+        digits_at = major_at + len(" major=")
+        stop = digits_at
+        while stop < len(stderr) and "0" <= stderr[stop] <= "9":
+            stop += 1
+        if stop > digits_at:
+            got = int(stderr[digits_at:stop])
+    if got is None:
+        return f"stats threshold: major>={min_major} got <missing>"
+    return None if got >= min_major else f"stats threshold: major>={min_major} got {got}"
+
+
 def load_sidecars(case: Case, timeout_default: float) -> None:
     """按 test_runner 契约填充期望：.ast/.bc 优先定模式，侧文件解析失败一律回退缺省。"""
     # 侧文件一律从 case.path 一步换后缀：链式 with_suffix 会误伤带点词干（a.b.ms → a.ast）
@@ -152,8 +187,10 @@ def load_sidecars(case: Case, timeout_default: float) -> None:
             case.msc_min_hits = int(first)
         except ValueError:
             case.msc_min_hits = 0
-    if case.path.with_suffix(".gcstats").exists():  # T026：内容忽略，可为空（对齐 test_runner.c）
+    gcstats_file = case.path.with_suffix(".gcstats")
+    if gcstats_file.exists():  # T026：在场即注入（对齐 test_runner.c）；T027 Step 6.8：首行 "major>=N" 为阈值
         case.gc_stats = True
+        case.gc_major_min = parse_gc_major_threshold(gcstats_file.read_text(encoding="utf-8"))
     env_file = case.path.with_suffix(".env")  # T027：.env 侧文件逐键注入（.mscache 双跑模式不并用）
     if env_file.exists():
         for line in normalize_lf(env_file.read_text(encoding="utf-8")).split("\n"):
@@ -376,6 +413,12 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
         result.status = "fail"
         result.reason = f'stderr missing "{case.err_needle}"'
         return result
+    if case.gc_major_min is not None:  # T027 Step 6.8：守护"并发 major 已触发"而非"统计行被打印"
+        reason = gc_major_failure(stderr, case.gc_major_min)
+        if reason is not None:
+            result.status = "fail"
+            result.reason = reason
+            return result
     return result
 
 
