@@ -4871,9 +4871,13 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
 - `docs/tasks/T027-concurrent-mark.md`：状态改 `已完成（2026-11-26）`；设计文档行追加
   `；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-11-26-t027-concurrent-mark-design.md`；标题下追加
   "实现期关键裁决" 段（疏散式 full 退役、弱表 = WEAKREF arena 走查、整栈精确扫描、全宿主无条件插入+删除屏障、
-  `MS_FORCE_GC`/`MS_GC_FULL_FLOOR`/`.env` 侧文件）；§4 DoD 七项逐条勾选并附证据（用例名 / 实测数字）：
-  1. major 状态机单测 → `tricolorInvariant`/`validateMarksMidCycle`/`automaticMajorViaSafepoint`/`concurrentCycleKeepsGraph`
-  2. 写屏障无丢失引用 → `deletionBarrierKeepsOldValue` + fuzz 多配置一致
+  `MS_FORCE_GC`/`MS_GC_FULL_FLOOR`/`.env` 侧文件）。**实现期新增的裁决须一并写入**（均记在本计划各任务的落地记录里）：
+  `heapGoal` 初值 = `MS_GC_FULL_FLOOR`（用户裁决；同时堵上 T026"只分配大对象、从不 minor 的程序永驻 SIZE_MAX"的漏洞）、
+  free-list 整段授予与尾块封口、屏障槽位契约（暗槽恒 nil）、清扫窗口内"尚待清扫的快照尾块"不入 `partialBlocks` 的守卫；
+  §4 DoD 七项逐条勾选并附证据（用例名 / 实测数字）：
+  1. major 状态机单测 → `tricolorInvariant`/`validateMarksMidCycle`/`automaticMajorViaSafepoint`/`concurrentCycleKeepsGraph`/
+     `lazySweepWithConcurrentAllocation`（并发清扫期间分配的确定性交错 + 堆结构审计）
+  2. 写屏障无丢失引用 → `deletionBarrierKeepsOldValue`/`barrierSlowPathsShadeDuringMarking`（变异检查）+ fuzz 多配置一致
   3. STW 两段时长统计 → `stwDurationsReported` + `gc: major=... stw1 ... stw2 ...` 行（记录 major_cycle 实测 p50/p99）
   4. WeakRef → `test_gc_weakref` 5 用例 + `gc/weakref.ms`
   5. handle root → `handleRootSurvivesFull`/`handleUnrootReleases`
@@ -4881,6 +4885,7 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/gc-nightly.yml`
   §4 末尾追加"验证口径"行（三配置 / ASan+UBSan 各 201 全绿；fuzz 实测数字）。
 - `docs/tasks/README.md`：总表 T027 行状态 `⬜` → `✅`。
+- 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 全部步骤；控制者在各任务关闭时只写了落地记录，复选框未勾）。
 
 - [ ] **Step 11.6: 提交**
 
