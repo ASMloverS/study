@@ -11,6 +11,7 @@
 #include "gc/gc_stats.h"
 #include "gc/gc_sweep.h"
 #include "gc/gc_young.h"
+#include "gc/handles.h"
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "obj/obj_string.h"
@@ -1064,6 +1065,54 @@ TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程
   setEnv("MS_FORCE_GC", saved);
 }
 
+TEST(handleRootSurvivesFull) {  // 仅 handle 引用的对象跨 full GC（含 minor 移动）可达；取值恒为现址
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  MsObjList* obj = msObjListNew(&vm);
+  EXPECT(ctx, obj != NULL);
+  MsObj* addr = &obj->head;
+  MsGcHandle hd = gcHandleRoot(&vm, msValueObj(addr));
+  EXPECT(ctx, hd >= 0);
+  EXPECT_EQ(ctx, 1, (long long)gcHandleCount(h));
+  gcCollectAll(&vm);  // 栈上无强引用：仅 handle 注册表为 root
+  MsValue got = gcHandleValue(&vm, hd);
+  EXPECT(ctx, gcSlotRefValid(&vm, &got));  // 现址有效：活跃半空间副本，非 from-space 残骸（免解引，先于下方解引用）
+  EXPECT(ctx, got.kind == MS_VAL_OBJ && got.as.obj->type == MS_OBJ_LIST);  // minor 复制后槽已修正
+  EXPECT(ctx, got.as.obj != addr);  // 取值恒为现址：minor 已移动对象
+  EXPECT(ctx, ((MsObjList*)got.as.obj)->count == 0);
+  msVmFree(&vm);
+}
+
+TEST(handleUnrootReleases) {  // 解除后无其他引用 → 回收；空位复用（索引稳定）；陈旧 handle 取值为 nil
+  MsVM vm;
+  msVmInit(&vm);
+  gcSetGcThreadEnabled(vm.heap, false);
+  GcHeap* h = vm.heap;
+  MsObjList* obj = msObjListNew(&vm);
+  EXPECT(ctx, obj != NULL);
+  msVmPush(&vm, msValueObj(&obj->head));
+  gcMinor(&vm);
+  gcMinor(&vm);  // 晋升 old：回收须经 major
+  MsGcHandle spare = gcHandleRoot(&vm, msValueNil());
+  gcHandleUnroot(&vm, spare);  // 先占后放：空位栈复用
+  MsGcHandle hd = gcHandleRoot(&vm, vm.stack[vm.stackTop - 1]);
+  EXPECT_EQ(ctx, 0, (long long)hd);  // 复用空位 0（稳定槽索引）
+  vm.stackTop = 0;                   // 弹强引用
+  gcCollectAll(&vm);
+  MsValue got = gcHandleValue(&vm, hd);
+  EXPECT(ctx, gcSlotRefValid(&vm, &got));  // 仅 handle 为 root：存活（免解引——已清扫者即在此显形，而非读到残骸）
+  EXPECT(ctx, got.kind == MS_VAL_OBJ && !gcIsYoung(h, got.as.obj));
+  gcHandleUnroot(&vm, hd);
+  EXPECT_EQ(ctx, 0, (long long)gcHandleCount(h));
+  gcCollectAll(&vm);
+  MsValue stale = gcHandleValue(&vm, hd);
+  EXPECT(ctx, msIsNil(&stale));  // 陈旧 handle：槽已置 nil
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);      // 无 root → 回收
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -1103,6 +1152,8 @@ int main(int argc, char** argv) {
       stwDurationsReported,
       bornDuringSweepNotSwept,
       lazySweepWithConcurrentAllocation,
+      handleRootSurvivesFull,
+      handleUnrootReleases,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

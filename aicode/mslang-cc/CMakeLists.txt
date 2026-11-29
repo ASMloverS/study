@@ -124,6 +124,7 @@ target_sources(ms_gc PRIVATE src/gc/gc_stats.c)  # T027：统计埋点（STW 样
 target_sources(ms_gc PRIVATE src/gc/gc_mark.c)   # T027：GC 锁与并发基础设施
 target_sources(ms_gc PRIVATE src/gc/gc_sweep.c)  # T027：块清扫 / free-list / finalize
 target_sources(ms_gc PRIVATE src/gc/weakref.c)  # T027：WeakRef（弱表走查/清理）
+target_sources(ms_gc PRIVATE src/gc/handles.c)  # T027：Handle 注册表（C API 稳定根槽）
 # T013：string 实例方法表（Task 8；charLen/compareTo 首批，机制 D5 供容器复用）
 target_sources(ms_vm PRIVATE src/vm/str_methods.c)
 # T018：帧切换调用装配 + upvalue 开放链（Task 2）

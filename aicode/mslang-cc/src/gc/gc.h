@@ -122,6 +122,13 @@ typedef struct GcHeap {
   ms_u64 sweepStartNs;        // 本周期清扫起点（STW#2 末）
   ms_u64 majorLiveBytes;      // 最近周期finalize 时 old 存活（oldBytes − oldFree + slabBytes）
   ms_u64 guardedSeals;        // 测试观测：封口"尚待清扫的快照尾块"的次数（守卫拦下入链）；累计跨周期（不在 gcSweepBegin 重置）
+  // ---- T027 handle 注册表（gc/handles.h）：C API 稳定根槽（槽 + 空位栈）----
+  // 仅 mutator 读写：gcMarkRoots 的调用者全在 mutator 线程（STW#1/STW#2/assist/minor：持 GC 锁或无并发基础设施），
+  // GC 线程从不读 roots——注册/解除无需 GC 锁
+  MsValue* handles;           // root 槽数组（稳定索引；FORWARD 模式原地修正为转发址）
+  int32_t handleCount, handleCap;
+  int32_t* handleFree;        // 空位索引栈（LIFO：解除的槽优先再发）
+  int32_t handleFreeCount, handleFreeCap;
 } GcHeap;
 
 // T027 major 周期阶段（spec §2）：OFF → STW#1 → MARKING → STW#2 → SWEEPING → SWEEP_DONE → OFF
@@ -214,9 +221,9 @@ void gcMarkValue(MsVM* vm, MsValue v);
 void gcMarkObjField(MsVM* vm, void* field);
 // Cheney 槽修正（T026 Task 6 实装；gc_young.c 定义——mode 恒 GC_MARK 时不可达）
 void gcForwardSlot(MsVM* vm, MsValue* slot);
-// 值数组区段逐槽标记（T019 协程挂起栈历史面；当前零调用，T028 G 栈扫描预留；FORWARD 原地改写故去 const）
+// 值数组区段逐槽标记（T027：gcMarkRoots 经此扫描 handle 注册表；T019 协程挂起栈历史面 / T028 G 栈扫描预留；FORWARD 原地改写故去 const）
 void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count);
-// root 集扫描（栈[0,stackTop)/globals/开放 upvalue 链/IC/异常/模块注册表/intern 表）
+// root 集扫描（栈[0,stackTop)/globals/开放 upvalue 链/IC/异常/模块注册表/intern 表/handle 注册表（T027））
 void gcMarkRoots(MsVM* vm);
 // 类型 markFn 分发（未注册 = 无 children；gc_young.c 扫描驱动与 gcCollectAll 共用）
 void gcMarkChildren(MsVM* vm, MsObj* obj);

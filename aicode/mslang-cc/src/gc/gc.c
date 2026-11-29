@@ -90,6 +90,10 @@ void gcHeapInit(GcHeap* heap) {
   heap->sweepStartNs = 0;
   heap->majorLiveBytes = 0;
   heap->guardedSeals = 0;
+  heap->handles = NULL;  // T027：handle 注册表（槽 + 空位栈）空基
+  heap->handleCount = heap->handleCap = 0;
+  heap->handleFree = NULL;
+  heap->handleFreeCount = heap->handleFreeCap = 0;
   heap->gray = NULL;
   heap->grayCount = heap->grayCap = 0;
   heap->collecting = false;
@@ -237,6 +241,12 @@ void gcHeapFree(GcHeap* heap) {
   free(heap->releasedBlocks);
   heap->releasedBlocks = NULL;
   heap->releasedCount = heap->releasedCap = 0;
+  free(heap->handles);  // T027：handle 注册表（槽值非拥有——所指对象已在上方释放）
+  heap->handles = NULL;
+  heap->handleCount = heap->handleCap = 0;
+  free(heap->handleFree);
+  heap->handleFree = NULL;
+  heap->handleFreeCount = heap->handleFreeCap = 0;
 }
 
 size_t gcHeapBytes(const MsVM* vm) {
@@ -326,6 +336,7 @@ void gcMarkRoots(MsVM* vm) {
   msErrorsMarkRoots(vm);  // T023：异常类缓存 + curExc + 各帧 defers 表（vm/errors.h 同款跨库）
   msModuleRegistryMarkRoots(vm);  // T024：模块注册表（module/module.h 同款跨库；ns 经 markFn 展开）
   msInternMarkRoots(vm);  // T026：intern 表（动态 intern 的 young 串经 root 覆盖；perm 串天然不移动）
+  gcMarkValueRange(vm, vm->heap->handles, vm->heap->handleCount);  // T027：handle 注册表（root）
 }
 
 // 类型 markFn 分发（gc_young.c 扫描驱动与 gcCollectAll drain 共用）：未注册 = 无 children
