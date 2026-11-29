@@ -3788,6 +3788,31 @@ Python 19 测试 OK）+ 卫生 `2f721ef79`（`splitEnvLines` 跳过键长 ≥ 32
 对齐——计划原文自相矛盾）、`.mscache` 提前返回分支的 `free(envText)`、`.env` 在 `.gcstats` 之后生效。已知残留分歧（与既有
 `.args` 的分歧同构，接受）：ASCII vs Unicode 空白；16 键上限；Python 侧无 32 字符键名上限。**Task 6 关闭。**
 
+- [ ] **Step 6.8: 审查后追加——`.gcstats` 阈值断言（Task 9 两段审查的 Important）**
+
+Task 9 的 fixture `major_cycle` 的 `.err` 针串 `gc: major=` 在 `major=0` 的统计行里也命中：去掉 `.env` 后 fixture 仍 PASS——ctest
+守护的是"统计行被打印"而非"并发 major 已触发"，失败模式是静默降级（`.env` 管路或 pacer 回归时 CI 依然绿）。纯子串无解
+（`major=0` 与 `major>0` 的统计行逐字段同构）；正则方案不取（C 跑器无正则）。最小方案——给 `.gcstats` **首行**赋予阈值语义：
+
+1. `.gcstats` 首行形如 `major>=N`（N 为十进制正整数）→ 该用例除注入 `MS_VM_STATS=1` 外，还断言 stderr 存在 `gc: minor=… major=M`
+   行且 `M >= N`；空文件 / 空白 / 首行不是该形态 → 现行为不变（仅注入；`young_churn`、`env_sidecar` 零改动）
+2. `tools/test_runner.c`：解析首行（`strstr` + 手工数字循环——**禁 `sscanf`**，仓库纪律；同文件的 `.mscache` 命中数断言是
+   同构先例，含 MSVC 下的手工解析写法）；`spawnCapture` 之后在 stderr 中定位 `gc: minor=` 行、取 ` major=` 之后的整数并比较。
+   解析与比较做成纯函数以便自测；失败信息同时给出期望与实得（如 `stats threshold: major>=2 got 0`；缺行给 `got <missing>`）。
+   `tests/unit/test_runner_selftest.c` 补三态用例：达标 / 未达 / 缺统计行
+3. `run_tests.py`（仓库根）：`load_sidecars` 解析首行入 `Case` 新字段（如 `gc_major_min: int | None`）；`run_case` 在 stderr 上
+   做同样断言。`tests/unit/test_run_tests.py` 补对齐的三态用例
+4. `tests/fixtures/gc/major_cycle.gcstats` 写入 `major>=2`（实测恰为 3；阈值留一档余量以容忍无关重构引起的轮数漂移，而 0/1 轮的
+   真回归必被捕获）。同 fixture 的 `.env` 追加 `MS_FORCE_GC=` 与 `MS_GC_STRESS=` 两行（空值即关闭：`gcHeapInit` 以
+   `env[0] != '\0'` 判定）——把 fixture 对两个诊断开关密封：全局 `MS_FORCE_GC=1` 下本 fixture 约 35–37 s，超过 `.timeout`；
+   语义上也正确——它测的是 pacer 路径而非强制路径
+5. 反向核对：`.gcstats` 临时改为 `major>=9` → 两跑器下该 fixture 须 FAIL 且信息含 `major>=9 got 3`；临时去掉 `.env`
+   （`major>=2` 仍在）→ 须 FAIL（`got 0`）。还原。另在全局 `MS_FORCE_GC=1` 下单跑 `fixture_gc_major_cycle` 须 PASS 且 < 2 s
+
+Run: C 自测 + `python -m unittest tests.unit.test_run_tests` + `ctest -R "runner_selftest|env_sidecar|young_churn|major_cycle" --timeout 120`
++ `cmake --build build --clean-first` 后全量 201。
+Commit: `🧪 test(runner): major-cycle threshold in .gcstats sidecar; seal major_cycle fixture from diagnostic switches`
+
 ---
 
 ## Task 7: WeakRef
@@ -4448,6 +4473,9 @@ Commit: `🧪 test(fixtures/gc): major cycle churn fixture with pacer floor env 
 从未达到（晋升约 1.2 MB），ctest 守护的是"统计行被打印"而非"并发 major 已触发"（加强方案见 Task 6 的 Step 6.8）。
 另：`MS_GC_STRESS=1` 下诊断门在 minor 后直接返回、不消费 pacer 标志——即使下限 64 KiB 也 major=0（既定语义；STRESS 不是能
 锻炼并发 major 的配置）；`MS_FORCE_GC=1` 全局环境下本 fixture 约 35–37 s，超过其 `.timeout`（非本用例配置）。
+质量 **Yes**：6/6 次 `major=3, assist=3` 完全一致（assist=3 证明 mutator 真实分摊了标记）；`keep.append(新 young 对象)` 走
+`msWriteBarrier` 打到混合屏障慢路径、`keep[i] = nil` 打到 Yuasa 删除屏障——young→old 的并发写屏障压力经代码级核实确在并发窗口内
+持续触发。两项非阻塞跟进并入 Task 6 的 Step 6.8（`.gcstats` 阈值断言；fixture 对诊断开关密封）。**Task 9 关闭。**
 
 ---
 
