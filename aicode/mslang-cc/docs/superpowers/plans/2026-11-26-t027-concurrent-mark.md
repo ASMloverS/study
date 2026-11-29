@@ -3609,6 +3609,7 @@ class TestEnvSidecar(unittest.TestCase):
 
     def test_run_case_injects_env(self) -> None:
         import tempfile
+        import sys  # 模块顶部未导入 sys；用例内补（同 tempfile 的既有写法）
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             make_case_tree(root)
@@ -4200,7 +4201,7 @@ handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapI
 - [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
-Expected: `gc_mark` 36 用例 PASS；全量 `199` 全绿
+Expected: `gc_mark` 36 用例 PASS；全量 `200` 全绿
 Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 ---
