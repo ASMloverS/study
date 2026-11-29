@@ -208,6 +208,12 @@ void gcWriteBarrierUnlock(MsVM* vm);
 - `WeakRef(o)`: `o` 非对象 → TypeError；`w.get()` → 对象或 nil；类型名 `weakref`；不可 hash。
 - 清理时机: STW#2 排空后（先于 sweep 释放），存活的 weakref 节点其 target 为非 young 且未置色 → 置 NULL；
   minor GC 中 young target 已转发 → 跟随新址，未转发（死亡）→ 置 NULL。
+- 语义澄清（2026-11，实现期审查确立）: `weakClear` 置于"排空后、置 SWEEPING 前"是承重的——此后到任一对象的清扫判定
+  之间 MARK 位无清位者，故"清理时未清 ⇒ 本周期必不回收"，`get()` **永不返回已回收的对象**；位置不可移入 SWEEPING 摊销
+  （会与 `get()` 复活竞态）。判据把误清风险完全押在 §5 的标记不变式上（可达 ⇒ 已置色），不确定性只体现为**浮动垃圾**:
+  MARKING 期诞生或被删除屏障重新置色的对象即便已不可达，也要到下一周期的 STW#2 才清——`get()` 至多延迟一个回收周期。
+  `get()` 的返回值是普通强引用: 落栈/全局/容器即保活目标（复活，由 STW#2 的栈重扫覆盖）。STW#2 停顿随在用 weakref
+  数线性增长（与 perm 全量走查同型）。
 - 弱节点不持有 target 的强引用（无 markFn），故不阻碍回收。
 
 ## 9. Handle 注册表（25 §4 前置）

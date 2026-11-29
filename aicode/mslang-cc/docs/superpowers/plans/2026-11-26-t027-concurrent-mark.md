@@ -4089,6 +4089,104 @@ Expected: `gc_weakref` 5 用例 PASS；`fixture_gc_weakref` PASS；其余 PASS
 Run: `ctest --test-dir build --output-on-failure` → `200` 全绿（196 基线 + gc_mark + env_sidecar + gc_weakref + weakref）
 Commit: `✨ feat(gc): WeakRef builtin with minor/major weak table clearing`
 
+落地：`07a3c7137`（spec ✅——三个新文件与计划逐字节一致，四条偏离均为计划缺陷的必要修正或规范义务，变异实验独立复现；
+质量 **Yes**——两处清理的放置点与判据方向经全类别穷举 + 真 GC 线程探针实验（MARKING 期建弱引用、born-black 浮动 target、
+SWEEPING 期分配、`get()` 复活）验证无误清、无悬垂：`weakClear` 在排空后、置 SWEEPING 前执行，此后到任一对象的清扫判定之间
+MARK 位无清位者——"weakClear 时未清 ⇒ 整周期不回收"，`get()` 永不返回已回收对象；位置**不可**移入 SWEEPING 摊销
+（会与 `get()` 复活竞态：返回未置色的将死对象 → 无处置色 → 被扫）。200/200）。
+
+- [ ] **Step 7.8: 审查后返工——真线程弱表用例 + 注释**
+
+质量审查的唯一 Important：并发交错路径（MARKING 期建的弱引用在 STW#2 清理、浮动垃圾留到下一周期、`get()` 复活、
+SWEEPING 期建弱引用）没有回归用例——现有 5 个用例里 4 个关了线程，`weakrefScript` 的 GC 线程只旁观。
+
+1. `tests/unit/test_gc_weakref.c` 新增 `weakrefConcurrentMajor`（`main` 表追加，5 → 6）：
+
+```c
+TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建的弱引用在 STW#2 清理；浮动垃圾留到下一周期；
+  MsVM vm;                      // get() 的返回值落栈即保活目标（复活）；SWEEPING 期建弱引用无悬垂
+  msVmInit(&vm);
+  GcHeap* h = vm.heap;
+  gcConcurrentEnsure(&vm);
+  gcSetGcThreadHold(&vm, true);  // STW#1 起只有 mutator 推进（确定性）；放行后 GC 线程并发标记
+  MsObjList* live = msObjListNew(&vm);  // 栈 [0]：old，强引用保持
+  MsObjList* dead = msObjListNew(&vm);  // 栈 [1]：old，稍后断强引用
+  MsObjList* res = msObjListNew(&vm);   // 栈 [2]：old，断强引用后经 get() 复活
+  EXPECT(ctx, live != NULL && dead != NULL && res != NULL);
+  msVmPush(&vm, msValueObj(&live->head));
+  msVmPush(&vm, msValueObj(&dead->head));
+  msVmPush(&vm, msValueObj(&res->head));
+  gcMinor(&vm);
+  gcMinor(&vm);  // 三者晋升 old：major 的判定对象（young 目标被 weakClear 显式排除，测不到强引用语义）
+  live = (MsObjList*)vm.stack[0].as.obj;
+  dead = (MsObjList*)vm.stack[1].as.obj;
+  res = (MsObjList*)vm.stack[2].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, &live->head) && !gcIsYoung(h, &dead->head) && !gcIsYoung(h, &res->head));
+  gcMajorStart(&vm);
+  MsObjWeak* wLive = msObjWeakNew(&vm, &live->head);  // MARKING 期诞生：黑
+  MsObjWeak* wDead = msObjWeakNew(&vm, &dead->head);
+  MsObjWeak* wRes = msObjWeakNew(&vm, &res->head);
+  EXPECT(ctx, wLive != NULL && wDead != NULL && wRes != NULL);
+  EXPECT(ctx, (wLive->head.flags & MS_OBJ_MARK) != 0);
+  msVmPush(&vm, msValueObj(&wLive->head));  // 弱引用节点入栈为 root：下一周期 weakClear 仍会处理它们
+  msVmPush(&vm, msValueObj(&wDead->head));  // 栈 [4]
+  msVmPush(&vm, msValueObj(&wRes->head));   // 栈 [5]
+  vm.stack[1] = msValueNil();  // 断强引用：dead 仅被弱引用
+  vm.stack[2] = msValueNil();  // res 同上……
+  msVmPush(&vm, msObjWeakGet(wRes));  // ……随即经 get() 复活：栈 [6] 是普通强引用
+  MsObjList* flt = msObjListNew(&vm);  // 浮动候选：MARKING 期晋升 → 黑 → 建弱引用 → 断强引用
+  msVmPush(&vm, msValueObj(&flt->head));  // 栈 [7]
+  gcMinor(&vm);
+  gcMinor(&vm);
+  flt = (MsObjList*)vm.stack[7].as.obj;
+  EXPECT(ctx, !gcIsYoung(h, &flt->head) && (flt->head.flags & MS_OBJ_MARK) != 0);  // 晋升副本诞生即黑
+  MsObjWeak* wFlt = msObjWeakNew(&vm, &flt->head);
+  msVmPush(&vm, msValueObj(&wFlt->head));  // 栈 [8]
+  vm.stack[7] = msValueNil();
+  MsObjList* yLive = msObjListNew(&vm);  // 存活的 young 目标：minor 跟随新址；major 不触碰
+  msVmPush(&vm, msValueObj(&yLive->head));  // 栈 [9]
+  MsObjWeak* wYoung = msObjWeakNew(&vm, &yLive->head);
+  msVmPush(&vm, msValueObj(&wYoung->head));  // 栈 [10]
+  gcMinor(&vm);  // yLive 复制（age1 仍 young）
+  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj && wYoung->target != &yLive->head);
+  gcSetGcThreadHold(&vm, false);  // 放行：GC 线程并发标记
+  for (int i = 0; i < 200; i++) { (void)gcOldAlloc(&vm, 80); }  // 分配风暴制造并发标记窗口
+  gcMajorFinishMark(&vm);  // 同步 STW#2 → weakClear
+  EXPECT(ctx, wLive->target == &live->head);                                   // 强引用保持：不清
+  EXPECT(ctx, wDead->target == NULL);                                          // 白 target：清
+  EXPECT(ctx, wRes->target != NULL && wRes->target == vm.stack[6].as.obj);     // 复活：栈重扫置色，不清
+  EXPECT(ctx, wFlt->target != NULL);                                           // 浮动垃圾：诞生即黑，本周期不清
+  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj);                           // young 目标：major 不触碰
+  MsObjWeak* wSweep = msObjWeakNew(&vm, &live->head);  // SWEEPING 期建弱引用（分配窗口）
+  gcMajorFinish(&vm);
+  EXPECT(ctx, msObjWeakGet(wSweep).as.obj == &live->head);
+  EXPECT(ctx, gcSlotRefValid(&vm, &vm.stack[6]) && !(vm.stack[6].as.obj->flags & MS_OBJ_FREE));  // 复活对象未被回收
+  gcSetGcThreadHold(&vm, true);
+  gcMajorStart(&vm);
+  gcMajorFinishMark(&vm);  // 下一周期：浮动垃圾此刻才被判定不可达
+  EXPECT(ctx, wFlt->target == NULL);
+  EXPECT(ctx, wRes->target != NULL && wDead->target == NULL);  // 复活者仍活；已清者不复活
+  gcMajorFinish(&vm);
+  gcSetGcThreadHold(&vm, false);
+  msVmFree(&vm);
+}
+```
+
+   头文件追加 `#include "gc/gc_old.h"`（`gcOldAlloc`）。栈布局注释即契约：弱引用节点必须入栈为 root——否则第二周期它们
+   已是白节点，`weakClear` 会跳过（第一周期靠"诞生即黑"仍被处理，恰是审查员疑虑 3 的情形，不能依赖）。
+
+   **变异检查**：临时摘掉 `gcStw2Locked` 的 `gcWeakClearDead`
+   调用 → `wDead->target == NULL` 处须红；临时摘掉 `weakClear` 的 `!gcIsYoung(...)` 条件 → `wYoung->target == …` 处须红
+   （young 目标未置色，会被误清）；临时摘掉 `gcMinor` 的 `gcWeakFixupMinor` 调用 → 跟随断言处须红。逐项还原并在报告中确认。
+2. `src/gc/weakref.c` `gcWeakClearDead` 注释补两点：STW#2 停顿随在用 weakref 数线性增长（与 perm 全量走查同型；
+   `stw2Ns` 环可观测）；位置**不可**移入 SWEEPING 摊销（会与 `get()` 复活竞态：返回未置色的将死对象 → 无处置色 → 被扫）。
+
+语言文档（`docs/language/10-builtins.md` 的 `get()` 契约、`22-object-model.md` 仍写的旧设计"全局弱表 `对象→weak 节点链`"、
+`23-gc.md` 的清理时机）归 Task 11 的文档同步，措辞见该任务。`gc_weakref` 现 6 用例；ctest 总数不变（200）。
+
+Run: `cmake --build build` → `build\tests\test_gc_weakref.exe`（带超时）6 用例；`cmake --build build --clean-first` → 全量 200。
+Commit: `🧪 test(gc): real-thread weakref clearing across marking, floating garbage and resurrection`
+
 ---
 
 ## Task 8: Handle 注册表
@@ -4892,6 +4990,13 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/gc-nightly.yml`
   §4 末尾追加"验证口径"行（三配置 / ASan+UBSan 各 201 全绿；fuzz 实测数字）。
 - `docs/tasks/README.md`：总表 T027 行状态 `⬜` → `✅`。
+- **语言文档同步**（T027 改变了既有文档描述的设计或语义，须与实现对齐）：`docs/language/10-builtins.md` 的 `WeakRef.get()`
+  契约；`22-object-model.md` 的弱表描述（仍写旧设计"全局弱表 `对象→weak 节点链`"——实现为 WEAKREF 池走查，无反向索引）；
+  `23-gc.md` 对照实现核对（major 四阶段、触发与 `heapGoal` 初值 = `MS_GC_FULL_FLOOR`、弱引用清理时机、assist 记账入口）。
+  `get()` 契约措辞：(1) 返回目标对象或 nil；nil 化发生在 GC 判定目标不可达之后——young 目标在下次 minor 收尾，
+  old/slab 目标在下次 major 周期标记终止（STW#2）后；(2) 可能返回强引用已全部断除但尚未被下一轮判定的对象（至多一个
+  回收周期的延迟，即并发回收的浮动垃圾），但绝不会返回已被回收的对象；(3) 返回值是普通强引用：落栈/全局/容器即保活
+  目标（复活）——与一切 `MsValue` 同规。
 - 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 全部步骤；控制者在各任务关闭时只写了落地记录，复选框未勾）。
 
 - [ ] **Step 11.6: 提交**
