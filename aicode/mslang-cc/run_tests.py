@@ -8,6 +8,7 @@
   python run_tests.py --fixtures --list        # 只列 fixtures 用例
   python run_tests.py --update                 # 生成/修复 golden（.ast/.bc 快照除外）
   python run_tests.py --format json            # 机器可读输出
+  <case>.env 侧文件（KEY=VALUE 逐行）→ 子进程环境逐键注入（T027 GC fixture 用）
 
 退出码：0 全过；1 有失败/超时；2 环境错误（找不到 ms.exe、-k 语法错、零匹配）。
   --update 修复过失败后仍退出 1，重跑确认转绿。
@@ -53,6 +54,7 @@ class Case:
     msc_mode: bool = False  # T025：<case>.mscache 双跑缓存模式
     msc_min_hits: int = 0  # .mscache 首行：run2 最少命中数
     gc_stats: bool = False  # T026：<case>.gcstats 侧文件在场 → 注入 MS_VM_STATS=1（GC 统计针串用例）
+    env_vars: dict[str, str] = field(default_factory=dict)  # T027：<case>.env 侧文件（每行 KEY=VALUE，逐键注入）
 
 
 @dataclass
@@ -152,6 +154,15 @@ def load_sidecars(case: Case, timeout_default: float) -> None:
             case.msc_min_hits = 0
     if case.path.with_suffix(".gcstats").exists():  # T026：内容忽略，可为空（对齐 test_runner.c）
         case.gc_stats = True
+    env_file = case.path.with_suffix(".env")  # T027：.env 侧文件逐键注入（.mscache 双跑模式不并用）
+    if env_file.exists():
+        for line in normalize_lf(env_file.read_text(encoding="utf-8")).split("\n"):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip():
+                case.env_vars[key.strip()] = value
 
 
 def discover_cases(repo_root: Path, timeout_default: float = 10.0) -> list[Case]:
@@ -329,6 +340,7 @@ def run_case(ms_exe: Path, case: Case) -> CaseResult:
     env["MS_CACHE_OFF"] = "1"  # T025：golden 默认禁缓存（确定性；.mscache 用例走独立流程）
     if case.gc_stats:  # T026：GC 统计 stderr 针串用例（env 为副本，天然免还原——C 版为进程级需还原）
         env["MS_VM_STATS"] = "1"
+    env.update(case.env_vars)  # T027：.env 逐键注入（同键以 .env 为准）
     start = time.monotonic()
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=case.timeout, check=False, env=env)

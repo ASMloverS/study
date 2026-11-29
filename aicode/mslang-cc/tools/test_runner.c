@@ -7,6 +7,7 @@
 // 其余用例默认注入 MS_CACHE_OFF=1（确定性——缓存对 fixture 零语义影响，任务 T025 §6）
 // T026：<case>.gcstats 侧文件在场（内容忽略，可为空）→ 该用例单跑注入 MS_VM_STATS=1（GC 统计
 // stderr 供 .err 针串断言，如 "gc: minor="），跑后还原原值（.mscache 用例自身接管 MS_VM_STATS，不并用）
+// T027：<case>.env 侧文件（每行 KEY=VALUE）→ 该用例单跑逐键注入环境，跑后逆序还原（.mscache 用例不并用）
 // 自测（tests/unit/test_runner_selftest.c）以 MS_TEST_RUNNER_NO_MAIN 屏蔽驱动段后包含本文件
 #if !defined(_MSC_VER)
 #define _POSIX_C_SOURCE 200809L  // setenv/unsetenv/mkdtemp（严格 c11 下需显式暴露）
@@ -173,6 +174,43 @@ static int splitArgs(char* text, const char* argvOut[], int maxArgs) {
     if (*p != '\0') {
       *p++ = '\0';
     }
+  }
+  return count;
+}
+
+#define RUNNER_MAX_ENV 16
+
+// 就地切分 .env 侧文件（T027；每行 KEY=VALUE，# 起始注释与空行跳过，无 '=' 行忽略）；指针指向 text 内部
+static int splitEnvLines(char* text, const char* namesOut[], const char* valuesOut[], int maxVars) {
+  int count = 0;
+  char* line = text;
+  while (*line != '\0' && count < maxVars) {
+    char* end = strchr(line, '\n');
+    char* next = end != NULL ? end + 1 : line + strlen(line);
+    if (end != NULL) {
+      *end = '\0';
+    }
+    while (*line == ' ' || *line == '\t') {
+      line++;
+    }
+    // 行尾空白剥除：对齐 run_tests.py 的 line.strip()（否则值 "1 " 与 "1" 分叉）
+    char* tail = line + strlen(line);
+    while (tail > line && (tail[-1] == ' ' || tail[-1] == '\t' || tail[-1] == '\r')) {
+      tail--;
+      *tail = '\0';
+    }
+    char* eq = strchr(line, '=');
+    if (*line != '\0' && *line != '#' && eq != NULL && eq != line) {
+      char* keyEnd = eq;
+      while (keyEnd > line && (keyEnd[-1] == ' ' || keyEnd[-1] == '\t')) {
+        keyEnd--;
+      }
+      *keyEnd = '\0';
+      namesOut[count] = line;
+      valuesOut[count] = eq + 1;
+      count++;
+    }
+    line = next;
   }
   return count;
 }
@@ -803,6 +841,18 @@ static int runCase(const char* msExe, const char* casePath) {
       extraArgCount = splitArgs(extraArgsText, extraArgs, RUNNER_MAX_EXTRA_ARGS);
     }
   }
+  // T027：<case>.env 侧文件逐键注入（GC fixture 确定性触发 MS_FORCE_GC / MS_GC_FULL_FLOOR 等路径）
+  char* envText = NULL;
+  const char* envNames[RUNNER_MAX_ENV];
+  const char* envValues[RUNNER_MAX_ENV];
+  int envCount = 0;
+  if (joinPath(path, sizeof(path), base, ".env")) {
+    envText = slurpFile(path, &expectedLen);
+    if (envText != NULL) {
+      normalizeLf(envText);
+      envCount = splitEnvLines(envText, envNames, envValues, RUNNER_MAX_ENV);
+    }
+  }
   char* spawnArgv[RUNNER_MAX_EXTRA_ARGS + 4];
   spawnArgv[0] = (char*)msExe;
   int argBase = 1;
@@ -829,6 +879,7 @@ static int runCase(const char* msExe, const char* casePath) {
       free(expectedOut);
       free(expectedErr);
       free(extraArgsText);
+      free(envText);  // .mscache 自管环境，不并用 .env（对齐 run_tests.py run_case_cache）
       return mscFailed;
     }
   }
@@ -838,7 +889,15 @@ static int runCase(const char* msExe, const char* casePath) {
   if (gcStatsMode) {
     envSaveAndSet("MS_VM_STATS", "1", &sGcStats);
   }
+  // T027：.env 键在 .gcstats 之后注入（同键以 .env 为准，同 run_tests.py 的 env.update）；逆序还原回原值
+  EnvSlot envSlots[RUNNER_MAX_ENV];
+  for (int i = 0; i < envCount; i++) {
+    envSaveAndSet(envNames[i], envValues[i], &envSlots[i]);
+  }
   SpawnResult run = spawnCapture(spawnArgv, timeoutSec);
+  for (int i = envCount - 1; i >= 0; i--) {
+    envRestore(&envSlots[i]);
+  }
   if (gcStatsMode) {
     envRestore(&sGcStats);
   }
@@ -887,6 +946,7 @@ static int runCase(const char* msExe, const char* casePath) {
   free(expectedOut);
   free(expectedErr);
   free(extraArgsText);
+  free(envText);
   bufFree(&run.out);
   bufFree(&run.err);
   return failed;

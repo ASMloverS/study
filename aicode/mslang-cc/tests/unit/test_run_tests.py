@@ -27,6 +27,7 @@ def make_case_tree(root: Path) -> None:
     (fx / "full.err").write_text("SyntaxError: boom\nsecond line\n", encoding="utf-8")
     (fx / "full.args").write_text("--trace\n", encoding="utf-8")
     (fx / "full.timeout").write_text("7\n", encoding="utf-8")
+    (fx / "full.env").write_text("MS_GC_X=1\n# c\nMS_GC_Y=a b\n", encoding="utf-8")
     (fx / "dotted.name.ms").write_text("", encoding="utf-8")
     (fx / "dotted.name.out").write_text("D\n", encoding="utf-8")
     (fx / "byte.ms").write_text("1\n", encoding="utf-8")
@@ -279,6 +280,40 @@ class TestStripPathPrefix(unittest.TestCase):
         self.assertEqual(rt.strip_path_prefix("C:/a/b/c.ms: boom", win), "boom")  # 无行号
         posix = Path("/tmp/t/c.ms")
         self.assertEqual(rt.strip_path_prefix("/tmp/t/c.ms:7:9: msg", posix), "msg")
+
+
+class TestEnvSidecar(unittest.TestCase):
+
+    def test_load_env_sidecar(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_case_tree(root)
+            cases = {c.rel: c for c in rt.discover_cases(root, 10.0)}
+            self.assertEqual(cases["fixtures/demo/full"].env_vars, {"MS_GC_X": "1", "MS_GC_Y": "a b"})
+            self.assertEqual(cases["fixtures/demo/plain"].env_vars, {})
+
+    def test_run_case_injects_env(self) -> None:
+        import tempfile
+        import sys  # 模块顶部未导入 sys；用例内补（同 tempfile 的既有写法）
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            make_case_tree(root)
+            fx = root / "tests" / "fixtures" / "demo"
+            # 用 Python 自身充当假 ms：<case>.ms 即脚本，回显注入的环境变量
+            (fx / "full.ms").write_text(
+                "import os\n"
+                "print(os.environ.get('MS_GC_X', 'unset'), os.environ.get('MS_GC_Y', 'unset'))\n",
+                encoding="utf-8",
+            )
+            for side in ("full.args", "full.err", "full.code"):
+                (fx / side).unlink()
+            (fx / "full.out").write_text("1 a b\n", encoding="utf-8")
+            case = {c.rel: c for c in rt.discover_cases(root, 10.0)}["fixtures/demo/full"]
+            self.assertIsNone(os.environ.get("MS_GC_X"))
+            result = rt.run_case(Path(sys.executable), case)
+            self.assertEqual(result.status, "pass", result.reason)
+            self.assertIsNone(os.environ.get("MS_GC_X"))  # 注入只作用于子进程（env 为副本）
 
 
 if __name__ == "__main__":

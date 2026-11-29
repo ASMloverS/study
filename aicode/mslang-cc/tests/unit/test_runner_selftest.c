@@ -145,6 +145,21 @@ TEST(splitArgsEmptyYieldsNone) {
   EXPECT_EQ(ctx, 0, splitArgs(text, args, RUNNER_MAX_EXTRA_ARGS));
 }
 
+TEST(splitEnvLinesParses) {  // T027 .env 侧文件：KEY=VALUE 逐行切分；# 注释/空行跳过；无 '=' 行忽略
+  char text[] = "MS_GC_X=1\n# comment\n\nMS_GC_Y=a b\nBADLINE\n";
+  const char* names[16];
+  const char* values[16];
+  int count = splitEnvLines(text, names, values, 16);
+  EXPECT_EQ(ctx, 2, (long long)count);
+  EXPECT(ctx, strcmp(names[0], "MS_GC_X") == 0 && strcmp(values[0], "1") == 0);
+  EXPECT(ctx, strcmp(names[1], "MS_GC_Y") == 0 && strcmp(values[1], "a b") == 0);
+  // 行尾空白须剥除：对齐 run_tests.py 的 line.strip()（否则 "1 " 与 "1" 分叉）
+  char padded[] = "MS_GC_Z=2 \t\r\n";
+  count = splitEnvLines(padded, names, values, 16);
+  EXPECT_EQ(ctx, 1, (long long)count);
+  EXPECT(ctx, strcmp(names[0], "MS_GC_Z") == 0 && strcmp(values[0], "2") == 0);
+}
+
 int main(void) {
   TestCtx ctx = {0};
   normalizeLfStripsCr(&ctx);
@@ -156,6 +171,7 @@ int main(void) {
   readOptionalIntParses(&ctx);
   splitArgsSplitsWhitespace(&ctx);
   splitArgsEmptyYieldsNone(&ctx);
+  splitEnvLinesParses(&ctx);
   if (ctx.failures == 0) {
     printf("all tests passed\n");
     return 0;
