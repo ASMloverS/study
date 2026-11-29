@@ -2980,6 +2980,34 @@ U1 断言中止——均经 spec 复审独立复现。复审裁定：L1/L2/U1/Re
 (4) 质量审查的 Important（既有代码）：OP_YIELD 快照写入面（栈 `realloc`+`memcpy`、`co->links`/`co->parked` 的 push）未持锁——
 即 Step 5.6，已跟踪。
 
+- [ ] **Step 4.12: 追加修复——Release-only 偶发崩溃（Task 4 引入的崩溃面 + 既存的测试缺陷）**
+
+Task 5 返工的 spec 复审员在 MinSizeRel（NDEBUG）下跑全量时遇到 `gc_basic` SEGFAULT（`permanentSurvives`），归因为"T026 遗留、
+不构成合规问题"。控制者未采信——它只回溯到 Task 4 完成，没有验证基线，"Task 5 之前就有"不等于"T027 之前就有"——派独立诊断
+（临时 worktree；Release 构建内嵌 VEH 探针 + `/MAP` 符号化）：
+
+- 触发率：基线 `ebee06715` **0/1600**；Task 3 末 `a80abb2d2` 0/500；**Task 4 首个提交 `aab1dea47` 6/500**；HEAD 16/1600
+  （p ≈ 1.4e-4）；HEAD + 修复 0/1300。**崩溃面由本分支引入**，首个引入提交 = `aab1dea47`
+- **两层根因**：① 既存的测试缺陷——`tests/unit/test_gc_basic.c` 的 `permanentSurvives`（约 :209）用 `MS_OBJ_ITERATOR` 类型
+  分配 `TestNode`，却没像同文件其余用例那样 `gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode)`；进程级 mark 表被 `msVmInit` 重注册为
+  生产 `iterMark`，后者按 `MsObjIter` 布局扫描 `TestNode`，越界读到对象尾部填充字节——垃圾 `kind` 恰为 `MS_VAL_OBJ`(4) 时
+  垃圾指针进入 GC。② T027 的崩溃面——基线只有 FORWARD 模式，`gcForwardSlot` 按地址范围过滤、不解引用，故一直无害；Task 4 的
+  `gcWalkYoung` 在 MARK 模式下对 young 空间每个对象过 markFn → `gcMarkSlot` → `gcShade`：`obj->flags & MS_OBJ_MARK` 先于
+  `gcIsYoung` 求值，无条件解引用。Debug 不崩：CRT 以 0xCD 填充新内存，永不等于 4
+- 崩溃栈：`gcShade` ← `gcMarkSlot` ← `msObjIterMarkChildren` ← `gcMarkChildren` ← `gcWalkYoung` ← `gcMajorStart` ←
+  `gcCollectAll` ← `permanentSurvives`；相关性实验：崩溃 ⟺ 垃圾 kind 字节 == 4（4/4/4）
+- 审查员归因的修正：dead-walk 自保复制只是缺陷的**入口**，致命的是新增的 MARK 模式扫描。T027 使任何 markFn 注册错误从
+  "静默过滤"变为"野指针崩溃"——把潜伏的未定义行为显影，方向正确，但报错位置远离犯错位置
+
+修复在**测试侧**；**不改库侧 `gcShade`**（对垃圾指针加 NULL/范围检查只能挡住一种形态，是在给未定义行为打掩护）：
+1. `permanentSurvives` 在 `msVmInit` 之后补 `gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);`（与其余用例同构）
+2. **审计全部单测**的同一纪律：凡以 `MS_OBJ_ITERATOR` 类型分配 `TestNode` 载荷的用例，须在 `msVmInit` 之后、任何 GC 之前
+   注册测试 markFn（FORWARD 模式下越界读被范围检查掩盖，但仍是未定义行为）。控制者初查另有：`tests/unit/test_gc_young.c`
+   的 `statsLinesShape`（约 :688）用了未注册的节点；`test_gc_mark.c` 的 `slotRefValidity` 若以 `youngNode` 分配亦同
+3. 验证：Debug 全量；`cmake --preset msvc` → `cmake --build build --config MinSizeRel` → 受影响用例单独锤打 ≥1000 次 +
+   `test_gc_basic` 整体 ≥300 次，零崩溃且退出码全 0；完成后恢复 `cmake --preset debug` 并 `--clean-first` 重建、全量回归
+Commit: `🐛 fix(tests): register iterator markFn in every gc test using TestNode payloads`
+
 ---
 
 ## Task 5: GC 线程、混合屏障激活、assist 与并发清扫
@@ -4411,6 +4439,15 @@ Expected: 输出逐行相等；stderr 含 `gc: minor=... major=N`（N ≥ 2）�
 
 Run: `ctest --test-dir build -R "major_cycle|gc_" --output-on-failure` → PASS
 Commit: `🧪 test(fixtures/gc): major cycle churn fixture with pacer floor env and stats needle`
+
+落地：`3c437fd87`（spec ✅：六个文件与计划一致（唯一偏离——计划脚本的 `print filled` 是语句写法，本语言的 `print` 是内置函数，
+计划原文经实证报 `MSE1001` 无法运行）；期望值经实现者与审查员各自独立的 Python 模型 + 实跑三方一致；201/201）。
+实测（Debug，`.env` 配置）：major=3、assist=3，stw1 p50 ≈ 40–44µs / p99 ≈ 55–82µs，stw2 p50 ≈ 14–17µs / p99 ≈ 15–26µs，
+单跑 70–122 ms——Task 11 的 DoD 证据。五配置（缺省 / floor / forcegc / stress / young4k）stdout 与退出码一致。
+如实记录的规格弱点：`.err` 针串 `gc: major=` 在 `major=0` 的统计行里也命中——去掉 `.env` 后 fixture 仍 PASS；缺省下限 16 MiB
+从未达到（晋升约 1.2 MB），ctest 守护的是"统计行被打印"而非"并发 major 已触发"（加强方案见 Task 6 的 Step 6.8）。
+另：`MS_GC_STRESS=1` 下诊断门在 minor 后直接返回、不消费 pacer 标志——即使下限 64 KiB 也 major=0（既定语义；STRESS 不是能
+锻炼并发 major 的配置）；`MS_FORCE_GC=1` 全局环境下本 fixture 约 35–37 s，超过其 `.timeout`（非本用例配置）。
 
 ---
 
