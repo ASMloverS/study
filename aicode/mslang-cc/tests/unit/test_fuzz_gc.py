@@ -38,9 +38,14 @@ def _config_of(env: dict[str, str], configs: dict[str, dict[str, str]]) -> str:
 
 
 def _check_seed_with_fake_runs(
-    outcome: dict[str, tuple[int, bytes, bytes] | None], envs: list[dict[str, str]] | None = None
+    outcome: dict[str, tuple[int, bytes, bytes] | None],
+    envs: list[dict[str, str]] | None = None,
+    archived: dict[str, str] | None = None,
 ) -> list[str]:
-    """以 env（而非调用序号）区分配置的假 subprocess.run：outcome 把配置名映射到 (code, stdout, stderr)；None = 超时。"""
+    """以 env（而非调用序号）区分配置的假 subprocess.run：outcome 把配置名映射到 (code, stdout, stderr)；None = 超时。
+
+    archived 若给出，调用后填入 out 目录下留档的全部文件（相对路径 → 内容；通过时为空）。
+    """
     fuzz = _load()
 
     def fake_run(
@@ -55,7 +60,12 @@ def _check_seed_with_fake_runs(
         return subprocess.CompletedProcess(cmd, code, stdout=out, stderr=err)
 
     with mock.patch.object(fuzz.subprocess, "run", side_effect=fake_run), tempfile.TemporaryDirectory() as td:
-        return fuzz.check_seed(Path("ms"), 1, Path(td), fuzz.CONFIGS, 300.0)
+        reasons = fuzz.check_seed(Path("ms"), 1, Path(td), fuzz.CONFIGS, 300.0)
+        if archived is not None:
+            for path in sorted(Path(td).rglob("*")):
+                if path.is_file():
+                    archived[path.relative_to(td).as_posix()] = path.read_text(encoding="utf-8")
+        return reasons
 
 
 class TestGenerate(unittest.TestCase):
@@ -143,6 +153,37 @@ class TestCheckSeed(unittest.TestCase):
     def test_timeout_skips_consistency_comparison(self) -> None:  # 无输出可比：不参与比对，基准顺延
         reasons = _check_seed_with_fake_runs({"default": None})
         self.assertEqual(reasons, ["[default] timeout after 300s (slow or hung — review)"])
+
+    def test_failure_archives_per_config_outputs(self) -> None:  # 差异长什么样须随脚本留档
+        fuzz = _load()
+        archived: dict[str, str] = {}
+        _check_seed_with_fake_runs({"forcegc": (0, b"2\n", b"")}, archived=archived)
+        expected = {"failures/fuzz_1.ms": fuzz.generate(1)}
+        expected.update({f"failures/fuzz_1.ms.{name}.txt": "exit code: 0\nstdout:\n1\n" for name in fuzz.CONFIGS})
+        expected["failures/fuzz_1.ms.forcegc.txt"] = "exit code: 0\nstdout:\n2\n"
+        self.assertEqual(archived, expected)
+
+    def test_passing_seed_archives_nothing(self) -> None:
+        archived: dict[str, str] = {}
+        self.assertEqual(_check_seed_with_fake_runs({}, archived=archived), [])
+        self.assertEqual(archived, {})
+
+    def test_archive_records_timeout_as_TIMEOUT(self) -> None:
+        archived: dict[str, str] = {}
+        _check_seed_with_fake_runs({"stress": None}, archived=archived)
+        self.assertEqual(archived["failures/fuzz_1.ms.stress.txt"], "exit code: TIMEOUT\nstdout:\n")
+        self.assertEqual(archived["failures/fuzz_1.ms.default.txt"], "exit code: 0\nstdout:\n1\n")
+
+    def test_archive_records_nonzero_exit_code(self) -> None:
+        archived: dict[str, str] = {}
+        _check_seed_with_fake_runs({"major": (1, b"partial\n", b"IndexError: x")}, archived=archived)
+        self.assertEqual(archived["failures/fuzz_1.ms.major.txt"], "exit code: 1\nstdout:\npartial\n")
+
+    def test_archive_stdout_is_capped_at_OUTPUT_CAP(self) -> None:
+        fuzz = _load()
+        archived: dict[str, str] = {}
+        _check_seed_with_fake_runs({"forcegc": (0, b"x" * (fuzz.OUTPUT_CAP + 500), b"")}, archived=archived)
+        self.assertEqual(archived["failures/fuzz_1.ms.forcegc.txt"], "exit code: 0\nstdout:\n" + "x" * fuzz.OUTPUT_CAP)
 
     def test_child_env_is_scrubbed_of_shell_switches(self) -> None:  # shell 残留的 MS_* 不得让矩阵静默坍缩
         fuzz = _load()

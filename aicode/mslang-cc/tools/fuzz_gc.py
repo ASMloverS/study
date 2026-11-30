@@ -11,7 +11,8 @@
   python tools/fuzz_gc.py --configs default,forcegc    # 配置子集
 
 退出码：0 全部通过；1 存在崩溃 / 输出不一致 / 生成脚本不可编译；2 环境错误（找不到 ms 可执行文件等）。
-失败脚本保留在 --out 目录的 failures/ 子目录（--out 缺省为临时目录，路径打印在摘要里）。
+失败脚本保留在 --out 目录的 failures/ 子目录（--out 缺省为临时目录，路径打印在摘要里），并逐配置附
+<脚本名>.<配置名>.txt（退出码与 stdout）。
 """
 
 from __future__ import annotations
@@ -336,14 +337,20 @@ def classify(code: int, out: str, err: str) -> str | None:
 def check_seed(
     ms: Path, seed: int, out_dir: Path, configs: dict[str, dict[str, str]], timeout: float, *, iterations: int = 120
 ) -> list[str]:
-    """生成并逐配置运行一个脚本；返回失败原因列表（空 = 通过）。失败脚本留档 failures/。"""
+    """生成并逐配置运行一个脚本；返回失败原因列表（空 = 通过）。失败脚本留档 failures/。
+
+    留档含逐配置的 <脚本名>.<配置名>.txt（退出码与 stdout；超时记 TIMEOUT）：夜跑在 ASan 下发现的不一致
+    本机不可复现时，"差异长什么样"须随脚本一起留下。
+    """
     script = out_dir / f"fuzz_{seed}.ms"
     script.write_text(generate(seed, iterations), encoding="utf-8", newline="\n")
     reasons: list[str] = []
+    runs: dict[str, tuple[int | None, str]] = {}  # 配置名 → (退出码, stdout)，仅用于失败留档
     baseline: tuple[int, str] | None = None
     base_name = ""
     for name, env_over in configs.items():
         code, out, err = run_once(ms, script, env_over, timeout)
+        runs[name] = (code, out)
         if code is None:  # 挂起或过慢均算失败；无输出可比，不参与一致性比对
             reasons.append(f"[{name}] timeout after {timeout:.0f}s (slow or hung — review)")
             continue
@@ -358,6 +365,10 @@ def check_seed(
         keep = out_dir / "failures"
         keep.mkdir(exist_ok=True)
         (keep / script.name).write_text(script.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        for name, (code, out) in runs.items():  # run_once 返回的 stdout 已按 OUTPUT_CAP 截断
+            exit_line = f"exit code: {code}" if code is not None else "exit code: TIMEOUT"
+            text = f"{exit_line}\nstdout:\n{out}"
+            (keep / f"{script.name}.{name}.txt").write_text(text, encoding="utf-8", newline="\n")
     script.unlink(missing_ok=True)
     return reasons
 
