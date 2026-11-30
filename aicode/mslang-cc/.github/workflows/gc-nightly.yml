@@ -26,5 +26,13 @@ jobs:
       - run: cmake --preset asan
       - run: cmake --build build
       - name: fuzz (sanitizer build)
-        # 起始种子按日期派生：每晚探索新序列；runner 仅 4 vCPU 且 ASan 更慢 → --jobs 4、超时放宽到 900 s
-        run: python tools/fuzz_gc.py --count 2000 --hours "${{ github.event.inputs.hours || '2' }}" --seed "$(date +%Y%m%d)" --jobs 4 --timeout 900
+        # 起始种子 = 日期 × 10000：种子连续，若只按日期起算，相邻两晚的种子区间会重叠 96–99.6% 的算力；
+        # × 10000 让每晚的起点相隔一万个种子。runner 仅 4 vCPU 且 ASan 更慢 → --jobs 4、超时放宽到 900 s
+        run: python tools/fuzz_gc.py --count 2000 --hours "${{ github.event.inputs.hours || '2' }}" --seed "$(( $(date +%Y%m%d) * 10000 ))" --jobs 4 --timeout 900 --out build/fuzz-gc-out
+      - name: upload failing scripts
+        if: always()  # fuzz 步骤以 1 退出（或作业超时被取消）时同样留档
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-gc-failures
+          path: aicode/mslang-cc/build/fuzz-gc-out/failures/
+          if-no-files-found: ignore  # 无失败时目录不存在，不告警

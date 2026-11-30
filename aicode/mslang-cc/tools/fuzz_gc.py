@@ -31,10 +31,10 @@ from pathlib import Path
 EXE_NAME = "ms.exe" if os.name == "nt" else "ms"
 RUN_TIMEOUT_S = 300.0  # 单次运行上限：探测挂起的运行上限而非正确性判据，宁松勿紧——过紧只会把慢尾误报为失败
 # 依据：Debug 下 MS_FORCE_GC=1 每安全点一次完整同步周期，慢尾单线程已达 51 s，32 路并发下再翻倍
-OUTPUT_CAP = 1 << 20  # 输出捕获上限（防失控脚本撑爆内存）
+# 比对用输出的裁剪上限：capture_output=True 已把全部输出读入内存，此上限只截断参与比对的字节，并不限制内存占用
+OUTPUT_CAP = 1 << 20
 SANITIZER_NEEDLES = ("AddressSanitizer", "LeakSanitizer", "UndefinedBehaviorSanitizer", "runtime error:")
 # ms 约定退出码（27 §10）：0 正常 / 1 运行时错误 / 3 编译错误；其余（含负数信号）视为崩溃
-TIMEOUT_CODE = -1  # run_once 超时标记：Windows 退出码为无符号 32 位，不会与之相撞
 
 # GC 配置矩阵（T027 spec §12）：缺省 / 最小 nursery / 诊断压测 / 每安全点强制 full / 压低 pacer 下限的并发 major
 CONFIGS: dict[str, dict[str, str]] = {
@@ -75,6 +75,13 @@ func* gen(n) {
     }
 }
 
+func* genHold(n) {
+    var items = [n, n * 2, n + 1]
+    for j in range(n) {
+        yield items[j % 3] + j
+    }
+}
+
 func mkCounter(n) {
     return func() { n += 1; return n }
 }
@@ -85,6 +92,7 @@ var strs = []
 var fns = []
 var nodes = []
 var weak = []
+var parked = []
 var table = {}
 var sink = 0
 """
@@ -210,6 +218,23 @@ def generate(seed: int, iterations: int = 120) -> str:
     def s_gen(k: int) -> list[str]:  # 生成器：协程 YIELD 快照路径
         return [f"var g{k} = gen({iv} % 5)", f"for y{k} in g{k} {{", f"    sink = sink + y{k}", "}"]
 
+    def s_gen_park(k: int) -> list[str]:  # 半消费后停放进全局列表：挂起帧（局部持有 young 列表）跨多个 GC 周期存活
+        return [
+            f"var gp{k} = genHold(3 + {iv} % 6)",
+            f"sink = sink + next(gp{k})",
+            f"parked.append(gp{k})",
+        ]
+
+    def s_gen_resume(k: int) -> list[str]:  # 恢复停放最久者（FIFO）：从上次 yield 处续跑
+        return [
+            "if len(parked) > 0 {",
+            f"    var gr{k} = parked.pop(0)",
+            f"    for r{k} in gr{k} {{",
+            f"        sink = sink + r{k}",
+            "    }",
+            "}",
+        ]
+
     def s_box(k: int) -> list[str]:  # 实例字段生长：内联 8 槽 + 溢出数组（T022 Shape 转移链）
         lines = [f"var b{k} = Box()"]
         lines += [f"b{k}.f{j} = {iv} % ({j} + 2)" for j in range(12)]
@@ -245,14 +270,14 @@ def generate(seed: int, iterations: int = 120) -> str:
         s_map, s_map, s_map, s_map_nil, s_map_read, s_ints, s_ints, s_ints_pop, s_ints_edit, s_strs, s_strs,
         s_strs_pop, s_big, s_fn, s_fn, s_fn_call, s_counter, s_node, s_node, s_node_link, s_node_read, s_table_put,
         s_table_put, s_table_read, s_table_remove, s_table_iter, s_weak, s_weak_read, s_weak_garbage, s_gen, s_try,
-        s_box, s_slice, s_throw, s_inner_loop,
+        s_box, s_slice, s_throw, s_inner_loop, s_gen_park, s_gen_resume,
     ]
     body: list[str] = []
     for k in range(iterations):
         body.extend("    " + line for line in rng.choice(statements)(k))
     tail = (
         f"for i in range({iterations}) {{\n" + "\n".join(body) + "\n}\n\nprint(sink)\n"
-        "print(len(maps) + len(ints) + len(strs) + len(fns) + len(nodes) + len(weak))\n"
+        "print(len(maps) + len(ints) + len(strs) + len(fns) + len(nodes) + len(weak) + len(parked))\n"
     )
     return PRELUDE.replace("{seed}", str(seed)) + "\n" + tail
 
@@ -275,15 +300,19 @@ def find_ms(explicit: Path | None, root: Path) -> Path:
     raise ToolError("ms executable not found; build it first or pass --ms PATH")
 
 
-def run_once(ms: Path, script: Path, env_over: dict[str, str], timeout: float) -> tuple[int, str, str]:
-    """执行一次：返回 (退出码, stdout, stderr)；超时退出码记 -1（stderr 为 TIMEOUT）。"""
-    env = dict(os.environ)
+def run_once(ms: Path, script: Path, env_over: dict[str, str], timeout: float) -> tuple[int | None, str, str]:
+    """执行一次：返回 (退出码, stdout, stderr)；超时退出码为 None（stderr 为 TIMEOUT）。
+
+    stderr 原样返回但不参与跨配置比对：GC 统计行按设计随回收时机变化且只写 stderr，纳入比对会天天假阳性。
+    """
+    # 先剥离 shell 残留的 MS_* 开关再设本配置的覆盖：否则外层的 MS_GC_STRESS=1 会让 "default" 实际跑 stress，矩阵静默坍缩
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MS_")}
     env["MS_CACHE_OFF"] = "1"  # 确定性
     env.update(env_over)
     try:
         proc = subprocess.run([str(ms), str(script)], capture_output=True, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
-        return TIMEOUT_CODE, "", "TIMEOUT"
+        return None, "", "TIMEOUT"
     out = proc.stdout[:OUTPUT_CAP].decode("utf-8", errors="replace").replace("\r\n", "\n")
     err = proc.stderr[:OUTPUT_CAP].decode("utf-8", errors="replace")
     return proc.returncode, out, err
@@ -315,7 +344,7 @@ def check_seed(
     base_name = ""
     for name, env_over in configs.items():
         code, out, err = run_once(ms, script, env_over, timeout)
-        if code == TIMEOUT_CODE:  # 挂起或过慢均算失败；无输出可比，不参与一致性比对
+        if code is None:  # 挂起或过慢均算失败；无输出可比，不参与一致性比对
             reasons.append(f"[{name}] timeout after {timeout:.0f}s (slow or hung — review)")
             continue
         bad = classify(code, out, err)
@@ -333,11 +362,8 @@ def check_seed(
     return reasons
 
 
-def main(argv: list[str] | None = None) -> int:
-    # Windows 管道/控制台可能是 GBK：失败原因含 stderr 解码出的非 GBK 字符时，报告阶段不得抛 UnicodeEncodeError
-    for stream in (sys.stdout, sys.stderr):
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """命令行解析与校验：--jobs 夹到 [1, 256]；负数、或非浸泡模式下 --count < 1 视为用法错误（退出码 2）。"""
     parser = argparse.ArgumentParser(prog="fuzz_gc.py", description="ms GC random-script fuzzing")
     parser.add_argument("--count", type=int, default=100, help="number of scripts (ignored in --hours mode)")
     parser.add_argument("--seed", type=int, default=1, help="first seed (seeds are consecutive)")
@@ -348,6 +374,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=None, help="directory for failing scripts")
     parser.add_argument("--timeout", type=float, default=RUN_TIMEOUT_S, help="per-run timeout in seconds")
     args = parser.parse_args(argv)
+    args.jobs = min(256, max(1, args.jobs))
+    if args.count < 0:
+        parser.error("--count must be >= 0")
+    if args.hours < 0:
+        parser.error("--hours must be >= 0")
+    if args.timeout < 0:
+        parser.error("--timeout must be >= 0")
+    if args.hours <= 0 and args.count < 1:
+        parser.error("--count must be >= 1 when not soaking (--hours 0)")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Windows 管道/控制台可能是 GBK：失败原因含 stderr 解码出的非 GBK 字符时，报告阶段不得抛 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
+    args = _parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:
         ms = find_ms(args.ms, root)
@@ -366,17 +410,29 @@ def main(argv: list[str] | None = None) -> int:
     done = failed = 0
     failures: list[str] = []
     next_seed = args.seed
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+
+    def guarded(seed: int) -> list[str]:  # 单个 seed 的内部错误记为该 seed 的失败，不中断整轮
+        try:
+            return check_seed(ms, seed, out_dir, configs, args.timeout)
+        except Exception as exc:
+            return [f"internal error: {exc!r}"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         while deadline is not None or done < args.count:
             size = max(1, args.jobs * 8) if deadline is not None else min(max(1, args.jobs * 8), args.count - done)
             batch = list(range(next_seed, next_seed + size))
             next_seed += size
-            results = pool.map(lambda seed: check_seed(ms, seed, out_dir, configs, args.timeout), batch)
+            results = pool.map(guarded, batch)
             for seed, reasons in zip(batch, results, strict=True):
                 done += 1
                 if reasons:
                     failed += 1
                     failures.append(f"seed {seed}: " + "; ".join(reasons))
+            print(  # 长浸泡期间日志不能为零；stdout 接管道时为块缓冲，须显式 flush（failed 为累计值）
+                f"fuzz_gc: batch seeds {batch[0]}-{batch[-1]} done, {failed} failed, "
+                f"{time.monotonic() - started:.1f}s elapsed",
+                flush=True,
+            )
             if deadline is not None and time.monotonic() >= deadline:
                 break
     seeds = f"seeds {args.seed}-{args.seed + done - 1}" if done else "no seeds"  # 夜跑日志须能拿到种子区间
