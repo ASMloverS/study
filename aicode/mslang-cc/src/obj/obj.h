@@ -35,13 +35,14 @@ typedef enum MsObjType {
 #define MS_OBJ_MARK ((ms_u8)(1u << 0))       // 标记清除黑位
 // 永久代（intern/常量池雏形）：跳过回收；仅保对象自身——持有子引用的永久对象必须同时为 root（T013 intern 表），
 // 否则 children 可能被回收。T026：永生语义实际按居所门控（perm 块链恒生；old 链上带位对象随可达性回收
-//（标记-清扫，非移动），见 gc_young.c 保身注记）
+// （标记-清扫，非移动），见 gc_young.c 保身注记）
 #define MS_OBJ_PERMANENT ((ms_u8)(1u << 1))
 #define MS_OBJ_AGE0 ((ms_u8)(1u << 2))          // 年龄位 0（T026，22 §2：存活 2 次晋升 old）
 #define MS_OBJ_AGE1 ((ms_u8)(1u << 3))          // 年龄位 1
 #define MS_OBJ_FORWARDED ((ms_u8)(1u << 4))     // from-space 副本已转发（next 字段复用为目标地址）
-#define MS_OBJ_FREE ((ms_u8)(1u << 5))       // old 块 free-list 空闲节点（T027，spec §7）：头即节点，size 为段长、next 为后继
-#define MS_OBJ_VISIT ((ms_u8)(1u << 6))       // 校验访问位（gcDebugValidateMarks；仅测试模式置位）
+#define MS_OBJ_FREE \
+  ((ms_u8)(1u << 5))  // old 块 free-list 空闲节点（T027，spec §7）：头即节点，size 为段长、next 为后继
+#define MS_OBJ_VISIT ((ms_u8)(1u << 6))  // 校验访问位（gcDebugValidateMarks；仅测试模式置位）
 #define MS_OBJ_AGE(x) ((ms_u8)(((x) & 3) << 2))
 #define MS_OBJ_AGE_OF(f) ((int)(((f) >> 2) & 3))
 

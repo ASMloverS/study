@@ -130,7 +130,7 @@ void gcSlabInit(GcHeap* heap) {
 }
 
 // slab 诞生色（spec §5）：MARKING → 黑；SWEEPING 且所在 arena 属本周期清扫范围（seq ≤ 快照）且尚未清扫 → 黑
-//（由该 arena 的清扫步清位）；其余（已清扫 / 快照后新建）→ 白——不被本周期扫到
+// （由该 arena 的清扫步清位）；其余（已清扫 / 快照后新建）→ 白——不被本周期扫到
 static ms_u8 slabBornFlags(const GcHeap* heap, MsSlabPool pool, const GcSlabArena* a) {
   if (heap->conc == NULL) {
     return 0;
@@ -138,8 +138,8 @@ static ms_u8 slabBornFlags(const GcHeap* heap, MsSlabPool pool, const GcSlabAren
   if (gcIsMarking(heap)) {
     return MS_OBJ_MARK;
   }
-  bool inSweep = gcPhaseLoad(heap) == GC_PHASE_SWEEPING && a->sweptCycle != heap->cycleNo &&
-                 a->seq <= heap->sweepArenaEnd[pool];
+  bool inSweep =
+      gcPhaseLoad(heap) == GC_PHASE_SWEEPING && a->sweptCycle != heap->cycleNo && a->seq <= heap->sweepArenaEnd[pool];
   return inSweep ? MS_OBJ_MARK : 0;
 }
 
@@ -177,7 +177,8 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
     heap->slabMalloc[pool]++;  // 新 chunk（沿用"池空新块"逐对象计数口径）
   }
   obj->type = (ms_u8)type;
-  obj->flags = slabBornFlags(heap, pool, a);  // T027 分配色（spec §5）
+  // T027 分配色（spec §5）
+  obj->flags = slabBornFlags(heap, pool, a);
   obj->size = chunkSize;  // 定长（枚举按 slabChunk 步进，size 仅供记账对称）
   // T026：arena 为 old 性质，永不复制；四计数汇总口径（slabBytes/slabCount 即总量组成）
   heap->slabBytes += chunkSize;

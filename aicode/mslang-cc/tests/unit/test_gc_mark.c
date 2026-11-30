@@ -102,7 +102,7 @@ TEST(minorRingKeepsRecent) {  // 回归：minor 采样环满后最新样本居�
   EXPECT_EQ(ctx, 64, (long long)h->minorNsCount);
   EXPECT_EQ(ctx, 100001, (long long)h->minorNs[0]);  // 最旧哨兵被淘汰，其余前移
   EXPECT_EQ(ctx, 100063, (long long)h->minorNs[62]);
-  EXPECT(ctx, h->minorNs[63] < 100000);             // 最新样本居尾
+  EXPECT(ctx, h->minorNs[63] < 100000);  // 最新样本居尾
   msVmFree(&vm);
 }
 
@@ -127,7 +127,7 @@ TEST(barrierWritesSlotAndCards) {  // 新屏障：执行写入；非 young 宿�
   vm.stackTop = 1;
   vm.stack[0] = msValueObj(&oldList->head);
   MsValue sv = msValueObj(&s->head);
-  EXPECT(ctx, msObjListPush(&vm, oldList, sv));  // push 经屏障写槽
+  EXPECT(ctx, msObjListPush(&vm, oldList, sv));       // push 经屏障写槽
   EXPECT_EQ(ctx, 1, (long long)gcCardDirtyCount(h));  // T026 标卡规则保持
   EXPECT(ctx, oldList->items[0].as.obj == &s->head);
   MsValue removed = msValueNil();
@@ -142,7 +142,7 @@ TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc =
   msVmInit(&vm);
   gcWriteBarrierLock(&vm);
   gcWriteBarrierUnlock(&vm);
-  gcSetGcThreadHold(&vm, true);   // 按住钩子：conc == NULL 时同为 no-op（NDEBUG 下不得落入 gcLock 解引用）
+  gcSetGcThreadHold(&vm, true);  // 按住钩子：conc == NULL 时同为 no-op（NDEBUG 下不得落入 gcLock 解引用）
   gcSetGcThreadHold(&vm, false);  // 放行亦然（无唤醒对象）
   EXPECT(ctx, vm.heap->conc == NULL);
   msVmFree(&vm);
@@ -195,7 +195,7 @@ TEST(freeListReuseAfterSweep) {  // 清扫：白回收（freeFn 释放 items）�
   MsObjList* live = oldListRaw(&vm);
   MsObjList* tail = oldListRaw(&vm);
   EXPECT(ctx, msObjListPush(&vm, dead, msValueInt(1)));  // 死者持外部数组：清扫须 freeFn 释放（ASan 门禁）
-  live->head.flags = MS_OBJ_MARK;  // 白盒置色：清扫只认 MARK 位
+  live->head.flags = MS_OBJ_MARK;                        // 白盒置色：清扫只认 MARK 位
   tail->head.flags = MS_OBJ_MARK;
   EXPECT_EQ(ctx, 3, (long long)h->oldCount);
   gcConcurrentEnsure(&vm);  // 清扫以 GC 锁为前提：先建并发基础设施（本任务无周期、无线程）
@@ -203,12 +203,12 @@ TEST(freeListReuseAfterSweep) {  // 清扫：白回收（freeFn 释放 items）�
   while (gcSweepStep(&vm)) {
   }
   gcSweepFinalize(&vm);
-  EXPECT_EQ(ctx, 2, (long long)h->oldCount);            // 白回收出账
-  EXPECT(ctx, h->oldFree >= dead->head.size);           // 死者占位成为空闲段
+  EXPECT_EQ(ctx, 2, (long long)h->oldCount);                 // 白回收出账
+  EXPECT(ctx, h->oldFree >= dead->head.size);                // 死者占位成为空闲段
   EXPECT_EQ(ctx, 0, (int)(live->head.flags & MS_OBJ_MARK));  // 黑者清位（下轮可重新置色）
-  MsObjList* again = oldListRaw(&vm);                   // 尾块有余量 → 仍走 bump（free-list 留待尾块满后复用）
+  MsObjList* again = oldListRaw(&vm);  // 尾块有余量 → 仍走 bump（free-list 留待尾块满后复用）
   EXPECT(ctx, again != NULL);
-  MsObj* taken = gcFreeListTake(h, dead->head.size);    // 直接取用：命中死者原址
+  MsObj* taken = gcFreeListTake(h, dead->head.size);  // 直接取用：命中死者原址
   EXPECT(ctx, taken == &dead->head);
   msVmFree(&vm);  // gcHeapFree 内部 gcConcurrentFree
 }
@@ -303,7 +303,8 @@ TEST(tailSealedOnSupersede) {  // 尾块被超越前封口：余量成正常空�
   msVmFree(&vm);
 }
 
-TEST(splitTakesFrontAndUnlinksFullBlock) {  // 分裂：前段分配、余量成新节点原址保序；连续死对象合并；块取满后摘出 partial 链
+TEST(splitTakesFrontAndUnlinksFullBlock) {  // 分裂：前段分配、余量成新节点原址保序；连续死对象合并；块取满后摘出
+                                            // partial 链
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
@@ -379,14 +380,15 @@ TEST(sealedResidualNeverUnderflows) {  // 回归：被超越尾块的余量先�
   msVmFree(&vm);
 }
 
-TEST(sealOfPendingTailSkipsPartialLink) {  // 窗口内被超越的快照尾块：封口但暂不入 partial 链——尚待清扫，届时自行入链恰一次
+TEST(sealOfPendingTailSkipsPartialLink) {  // 窗口内被超越的快照尾块：封口但暂不入 partial
+                                           // 链——尚待清扫，届时自行入链恰一次
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
   (void)gcOldAlloc(&vm, 48);  // 白：快照尾块 X 的唯一对象
   GcBlock* x = h->oldBlocks;
   size_t residual = (size_t)(x->limit - x->bump);
-  gcSweepBegin(&vm);  // 快照：X = sweepTail；游标尚在链首，未扫到 X
+  gcSweepBegin(&vm);                   // 快照：X = sweepTail；游标尚在链首，未扫到 X
   (void)gcLargeAlloc(&vm, 40 * 1024);  // 交错：窗口内 mutator 超越 X
   EXPECT(ctx, x->bump == x->limit);
   EXPECT_EQ(ctx, residual, (long long)h->oldFree);  // 账照记
@@ -408,7 +410,7 @@ TEST(sealOfPostSnapshotTailLinks) {  // 窗口内被超越的是快照之后的�
   (void)gcOldAlloc(&vm, 48);  // 快照尾块 X（白）
   GcBlock* x = h->oldBlocks;
   gcSweepBegin(&vm);
-  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 满块 N 超越 X：X 待清扫 → 封口不入链
+  (void)gcOldAlloc(&vm, MS_OLD_BLOCK);           // 满块 N 超越 X：X 待清扫 → 封口不入链
   GcBlock* c = blockOf(h, gcOldAlloc(&vm, 48));  // X 的封口余量暂不可用 → 另起新尾块 N2
   EXPECT(ctx, c != x && c != x->next && h->oldTail == c);
   (void)gcLargeAlloc(&vm, 40 * 1024);  // N2 被超越：非快照尾块 → 照常入链
@@ -480,14 +482,14 @@ TEST(tricolorInvariant) {  // 同步周期：标记后无白可达；清扫后�
   gcSetGcThreadEnabled(h, false);  // 确定性：mutator 自行标记
   TestNode* a = oldNode(&vm, 0xA);
   TestNode* b = oldNode(&vm, 0xB);
-  a->child = msValueObj(&b->head);  // 直填：a、b 均为本测试构造中的未发布对象
-  (void)oldNode(&vm, 0xD);          // 垃圾
-  (void)oldNode(&vm, 0xE);          // 垃圾
+  a->child = msValueObj(&b->head);      // 直填：a、b 均为本测试构造中的未发布对象
+  (void)oldNode(&vm, 0xD);              // 垃圾
+  (void)oldNode(&vm, 0xE);              // 垃圾
   msVmPush(&vm, msValueObj(&a->head));  // 栈 root 仅持 a
   size_t activeBefore = gcOldActive(h);
-  gcCollectAll(&vm);                    // minor + 同步完整周期
+  gcCollectAll(&vm);  // minor + 同步完整周期
   TestNode* aNow = (TestNode*)vm.stack[vm.stackTop - 1].as.obj;
-  EXPECT(ctx, aNow == a);               // 非移动
+  EXPECT(ctx, aNow == a);  // 非移动
   TestNode* bNow = (TestNode*)aNow->child.as.obj;
   EXPECT(ctx, bNow == b && bNow->magic == 0xB);  // 经 a 可达的 b 存活
   EXPECT_EQ(ctx, 0xA, (long long)aNow->magic);
@@ -515,7 +517,7 @@ TEST(validateMarksMidCycle) {  // 标记完成、清扫之前：自 roots 遍历
   gcMajorFinishMark(&vm);  // STW#2：排空 → SWEEPING（清扫游标已备，尚未清扫）
   EXPECT_EQ(ctx, GC_PHASE_SWEEPING, (int)gcPhaseLoad(h));
   EXPECT_EQ(ctx, 0, (long long)gcDebugValidateMarks(&vm));
-  gcMajorFinish(&vm);      // 同步清扫 + finalize
+  gcMajorFinish(&vm);  // 同步清扫 + finalize
   EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
   EXPECT_EQ(ctx, 3, (long long)h->oldCount);
   TestNode* aNow = (TestNode*)vm.stack[vm.stackTop - 1].as.obj;
@@ -544,7 +546,8 @@ TEST(youngToOldEdgeCovered) {  // STW#1 young 走查：仅被 young list 引用�
   msVmFree(&vm);
 }
 
-TEST(promotedCopyKeepsGrantedSize) {  // Task 3 返工遗留覆盖：晋升副本落入余量 < 32B 的空闲段——整段授予的 size 不被 gcCopyOf 的 memcpy 压回请求尺寸
+TEST(promotedCopyKeepsGrantedSize) {  // Task 3 返工遗留覆盖：晋升副本落入余量 < 32B 的空闲段——整段授予的 size 不被
+                                      // gcCopyOf 的 memcpy 压回请求尺寸
   MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
@@ -587,9 +590,9 @@ TEST(bornDuringMarkNotSwept) {  // MARKING 期诞生于 old 的对象直接置�
   EXPECT(ctx, (born->flags & MS_OBJ_MARK) != 0);
   gcMajorFinishMark(&vm);
   gcMajorFinish(&vm);
-  EXPECT(ctx, (born->flags & MS_OBJ_FREE) == 0);  // 黑：未并入空闲段
+  EXPECT(ctx, (born->flags & MS_OBJ_FREE) == 0);        // 黑：未并入空闲段
   EXPECT_EQ(ctx, 0, (int)(born->flags & MS_OBJ_MARK));  // 清扫步已清位（下轮可重新置色）
-  EXPECT_EQ(ctx, 0, (int)gcBornFlags(h));  // 阶段回到 OFF：诞生色恢复为白
+  EXPECT_EQ(ctx, 0, (int)gcBornFlags(h));               // 阶段回到 OFF：诞生色恢复为白
   msVmFree(&vm);
 }
 
@@ -625,8 +628,10 @@ TEST(automaticMajorViaSafepoint) {  // pacer：oldActive ≥ heapGoal → 安全
   setEnv("MS_GC_STRESS", saved);  // env 卫生：还原套件注入
 }
 
-TEST(barrierSlowPathsShadeDuringMarking) {  // MARKING 窗口内的屏障慢路径：插入屏障立即置色新值、删除屏障置色被覆写/被删的旧值
-                                            //（删任一 gcShade 即红——同步模式下其余用例的屏障写都发生在阶段 OFF、走快路径）
+TEST(barrierSlowPathsShadeDuringMarking) {  // MARKING
+                                            // 窗口内的屏障慢路径：插入屏障立即置色新值、删除屏障置色被覆写/被删的旧值
+                                            // （删任一 gcShade 即红——同步模式下其余用例的屏障写都发生在阶段
+                                            // OFF、走快路径）
   MsVM vm;
   msVmInit(&vm);
   gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
@@ -640,7 +645,7 @@ TEST(barrierSlowPathsShadeDuringMarking) {  // MARKING 窗口内的屏障慢路�
   EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&removed->head)));
   gcMajorStart(&vm);  // STW#1：roots 置灰（holder）；三个 old 对象仍白
   EXPECT(ctx, !(overwritten->head.flags & MS_OBJ_MARK) && !(removed->head.flags & MS_OBJ_MARK) &&
-              !(inserted->head.flags & MS_OBJ_MARK));
+                  !(inserted->head.flags & MS_OBJ_MARK));
   EXPECT(ctx, msObjListSet(&vm, holder, 0, msValueNil()));  // 覆写慢路径的 Yuasa：旧值置色
   EXPECT(ctx, overwritten->head.flags & MS_OBJ_MARK);
   EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&inserted->head)));  // 慢路径的 Dijkstra：新值立即置色
@@ -677,7 +682,8 @@ TEST(largeOnlyGrowthTriggersPacer) {  // heapGoal 初值 = 下限：只分配大
   setEnv("MS_GC_FULL_FLOOR", "");
 }
 
-TEST(oldAllocationFeedsAssistDebt) {  // spec §6：每次 old 侧分配（晋升/large/slab）都计入 assist 欠账；perm 属本周期标记量
+TEST(oldAllocationFeedsAssistDebt) {  // spec §6：每次 old 侧分配（晋升/large/slab）都计入 assist 欠账；perm
+                                      // 属本周期标记量
   MsVM vm;
   msVmInit(&vm);
   gcSetGcThreadEnabled(vm.heap, false);
@@ -707,7 +713,8 @@ TEST(forcedFullClearsMinorPending) {  // gcCollectAll 内含 minor：过期的 g
 
 // ---- 屏障槽位绊线（Task 5 Step 5.0）----
 
-TEST(slotRefValidity) {  // 屏障槽位契约的免解引校验：nil / 活 old / perm / young / 在用 slab chunk 有效；空闲节点 / 待释放块 / 已释放块 / 死 young / 回池 chunk 过期
+TEST(slotRefValidity) {  // 屏障槽位契约的免解引校验：nil / 活 old / perm / young / 在用 slab chunk 有效；空闲节点 /
+                         // 待释放块 / 已释放块 / 死 young / 回池 chunk 过期
   MsVM vm;
   msVmInit(&vm);
   GcHeap* h = vm.heap;
@@ -720,7 +727,7 @@ TEST(slotRefValidity) {  // 屏障槽位契约的免解引校验：nil / 活 old
   EXPECT(ctx, gcSlotRefValid(&vm, &lv));
   MsValue pv = msValueObj(gcPermAlloc(&vm, MS_OBJ_STRING, 48));  // perm 块对象（永不清扫）
   EXPECT(ctx, gcSlotRefValid(&vm, &pv));
-  MsObjList* dead = oldListRaw(&vm);         // 白：清扫后成空闲节点
+  MsObjList* dead = oldListRaw(&vm);          // 白：清扫后成空闲节点
   MsObj* big = gcLargeAlloc(&vm, 40 * 1024);  // 白 large：清扫后摘链入待释放表
   big->type = MS_OBJ_STRING;
   MsValue dv = msValueObj(&dead->head);
@@ -736,7 +743,7 @@ TEST(slotRefValidity) {  // 屏障槽位契约的免解引校验：nil / 活 old
   EXPECT(ctx, s != NULL && gcIsYoung(h, &s->head));
   MsValue yv = msValueObj(&s->head);
   EXPECT(ctx, gcSlotRefValid(&vm, &yv));
-  gcMinor(&vm);                           // 无根：死 young
+  gcMinor(&vm);                            // 无根：死 young
   EXPECT(ctx, !gcSlotRefValid(&vm, &yv));  // 非活跃半空间 → 过期
   MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
   EXPECT(ctx, chunk != NULL);
@@ -763,15 +770,15 @@ TEST(deletionBarrierKeepsOldValue) {  // Yuasa 删除：灰宿主旧值被覆写
   EXPECT(ctx, msObjListPush(&vm, holder, msValueObj(&a->head)));
   msVmPush(&vm, msValueObj(&holder->head));  // 栈 root 仅持 holder
   gcMajorStart(&vm);
-  EXPECT(ctx, (holder->head.flags & MS_OBJ_MARK) != 0);  // 灰：置色未扫描
+  EXPECT(ctx, (holder->head.flags & MS_OBJ_MARK) != 0);   // 灰：置色未扫描
   EXPECT_EQ(ctx, 0, (int)(a->head.flags & MS_OBJ_MARK));  // a 仍白
-  MsObjList* bornList = oldListRaw(&vm);  // MARKING 期诞生：黑（本周期不扫描）
+  MsObjList* bornList = oldListRaw(&vm);                  // MARKING 期诞生：黑（本周期不扫描）
   EXPECT(ctx, (bornList->head.flags & MS_OBJ_MARK) != 0);
   bornList->items = malloc(sizeof(MsValue));  // 构造直填（不经屏障——模拟 BUILD_*/拷贝路径）
   bornList->items[0] = msValueObj(&a->head);
   bornList->count = 1;
   bornList->cap = 1;
-  msVmPush(&vm, msValueObj(&bornList->head));  // 栈同时持黑色诞生对象
+  msVmPush(&vm, msValueObj(&bornList->head));               // 栈同时持黑色诞生对象
   EXPECT(ctx, msObjListSet(&vm, holder, 0, msValueNil()));  // 覆写灰宿主槽：删除屏障 shade(a)
   gcMajorFinishMark(&vm);
   EXPECT(ctx, (a->head.flags & MS_OBJ_MARK) != 0);  // 无删除屏障则仅黑色对象引用 → 白 → 误收
@@ -794,7 +801,7 @@ TEST(mutatorAssistQuota) {  // assist 配额：GC 线程被按住时，分配欠
   gcConcurrentEnsure(&vm);
   GcConcurrent* c = h->conc;
   gcSetGcThreadHold(&vm, true);  // 测试手段：GC 线程创建后仅休眠（mutator 独自分摊）
-  const int32_t kNodes = 600;  // > 单次 assist 上限 256：一次 assist 不可能排空
+  const int32_t kNodes = 600;    // > 单次 assist 上限 256：一次 assist 不可能排空
   MsObjList* graph = msObjListNew(&vm);
   EXPECT(ctx, graph != NULL);
   msVmPush(&vm, msValueObj(&graph->head));
@@ -806,10 +813,10 @@ TEST(mutatorAssistQuota) {  // assist 配额：GC 线程被按住时，分配欠
   gcMajorStart(&vm);  // STW#1：graph 置灰入队；GC 线程被按住
   ms_u64 assists = h->assistCount;
   (void)oldNode(&vm, 0x5EED);  // 分配风暴（晋升产生 assist 欠账）
-  gcSafepoint(&vm);  // 欠账 > 0 且线程未排空 → 配额 assist
+  gcSafepoint(&vm);            // 欠账 > 0 且线程未排空 → 配额 assist
   EXPECT_EQ(ctx, (long long)(assists + 1), (long long)h->assistCount);  // 恰一次 assist
-  EXPECT(ctx, h->assistBytes > 0);            // mutator 分摊了标记
-  EXPECT(ctx, c->grayCount > 0);              // 配额有界：未排空
+  EXPECT(ctx, h->assistBytes > 0);                                      // mutator 分摊了标记
+  EXPECT(ctx, c->grayCount > 0);                                        // 配额有界：未排空
   EXPECT_EQ(ctx, GC_PHASE_MARKING, (int)gcPhaseLoad(h));
   gcSetGcThreadHold(&vm, false);
   gcMajorFinish(&vm);
@@ -835,7 +842,7 @@ TEST(concurrentCycleKeepsGraph) {  // 真线程：标记期间 mutator 经屏障
   ms_u64 sum = ((ms_u64)kNodes * ((ms_u64)kNodes + 1)) / 2;
   for (int round = 0; round < 6; round++) {  // 多轮：交错覆盖"GC 线程先行 / mutator 先行"
     graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
-    gcMajorStart(&vm);  // STW#1
+    gcMajorStart(&vm);                                 // STW#1
     for (int32_t i = round % 2; i < kNodes; i += 2) {  // 标记期改图：原位换新节点（删旧 + 插新）
       TestNode* fresh = oldNode(&vm, (ms_u64)i + 1);
       graph = (MsObjList*)vm.stack[vm.stackTop - 1].as.obj;
@@ -889,7 +896,7 @@ TEST(stwDurationsReported) {  // STW 两段时长统计：样本数 = 周期数�
 }
 
 TEST(bornDuringSweepNotSwept) {  // SWEEPING 期诞生：old 对象白（清扫上界快照之后）；slab chunk 所在 arena 未清扫则黑，
-  MsVM vm;                       // 二者均不被本周期回收；arena 清扫步为黑 chunk 清位
+  MsVM vm;  // 二者均不被本周期回收；arena 清扫步为黑 chunk 清位
   msVmInit(&vm);
   GcHeap* h = vm.heap;
   gcConcurrentEnsure(&vm);
@@ -914,7 +921,8 @@ TEST(bornDuringSweepNotSwept) {  // SWEEPING 期诞生：old 对象白（清扫�
 
 // ---- 核心交错的确定性用例（Task 5 Step 5.9）----
 
-// 堆结构审计（阶段 OFF、mutator 静止时）：块走查闭合、记账闭合、partialBlocks 有界无环无重复且节点升序不重叠、slab 记账对称
+// 堆结构审计（阶段 OFF、mutator 静止时）：块走查闭合、记账闭合、partialBlocks 有界无环无重复且节点升序不重叠、slab
+// 记账对称
 static void auditOldHeap(TestCtx* ctx, MsVM* vm) {
   GcHeap* h = vm->heap;
   EXPECT_EQ(ctx, GC_PHASE_OFF, (int)gcPhaseLoad(h));
@@ -981,7 +989,7 @@ static void auditOldHeap(TestCtx* ctx, MsVM* vm) {
 }
 
 TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程并发清扫，mutator 同时经全部 old 侧路径分配
-  char saved[64];                         //（慢路径 assist / 封口 / 新块 / large / slab 新 arena / minor 晋升）
+  char saved[64];  // （慢路径 assist / 封口 / 新块 / large / slab 新 arena / minor 晋升）
   const char* force = getenv("MS_FORCE_GC");  // 受控非 force：强制 full 会在安全点提前完成周期
   snprintf(saved, sizeof(saved), "%s", force != NULL ? force : "");
   setEnv("MS_FORCE_GC", "");
@@ -991,7 +999,7 @@ TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程
   GcHeap* h = vm.heap;
   gcConcurrentEnsure(&vm);
   const int32_t kLive = 200;
-  MsObjList* graph = oldListRaw(&vm);     // 有根存活图（old 不可移动：本地指针即栈槽 root 的稳定视图）
+  MsObjList* graph = oldListRaw(&vm);  // 有根存活图（old 不可移动：本地指针即栈槽 root 的稳定视图）
   MsObjList* slabLive = oldListRaw(&vm);  // 有根 slab chunk（跨周期存活）
   msVmPush(&vm, msValueObj(&graph->head));
   msVmPush(&vm, msValueObj(&slabLive->head));
@@ -1002,10 +1010,18 @@ TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程
   ms_u64 sum = (ms_u64)kLive * ((ms_u64)kLive + 1) / 2;
   for (int round = 0; round < 3; round++) {
     gcSetGcThreadHold(&vm, true);  // 每轮重新按住：STW#1/STW#2 与首个慢路径分配期间只有 mutator 推进
-    for (int i = 0; i < 300; i++) { (void)oldNode(&vm, 0xAB00); }    // 小垃圾
-    for (int i = 0; i < 400; i++) { (void)gcOldAlloc(&vm, 60000); }  // ~200 个纯垃圾块：并发清扫撑过整个风暴
-    for (int i = 0; i < 4; i++) { (void)gcLargeAlloc(&vm, 40 * 1024); }
-    for (int i = 0; i < 60; i++) { (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue)); }
+    for (int i = 0; i < 300; i++) {
+      (void)oldNode(&vm, 0xAB00);
+    }  // 小垃圾
+    for (int i = 0; i < 400; i++) {
+      (void)gcOldAlloc(&vm, 60000);
+    }  // ~200 个纯垃圾块：并发清扫撑过整个风暴
+    for (int i = 0; i < 4; i++) {
+      (void)gcLargeAlloc(&vm, 40 * 1024);
+    }
+    for (int i = 0; i < 60; i++) {
+      (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+    }
     for (int i = 0; i < 20; i++) {  // 有根 UPVALUE chunk：出生相位各异
       MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
       EXPECT(ctx, chunk != NULL && msObjListPush(&vm, slabLive, msValueObj(chunk)));
@@ -1035,15 +1051,25 @@ TEST(lazySweepWithConcurrentAllocation) {  // 核心交错：STW#2 后 GC 线程
       MsObj* chunk = msSlabAlloc(&vm, MS_OBJ_BOUND_METHOD, sizeof(MsObjBoundMethod));
       EXPECT(ctx, chunk != NULL && msObjListPush(&vm, slabLive, msValueObj(chunk)));
     }
-    (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 慢路径：整块请求，free-list 永无可容段（整块空闲者已摘链释放）→ assist 8 块 →
-                                           // 封口尚未被扫的快照尾块（守卫拦下入链）
+    (void)gcOldAlloc(&vm, MS_OLD_BLOCK);  // 慢路径：整块请求，free-list 永无可容段（整块空闲者已摘链释放）→ assist 8 块
+                                          // → 封口尚未被扫的快照尾块（守卫拦下入链）
     EXPECT_EQ(ctx, (long long)(round + 1), (long long)h->guardedSeals);  // 每轮恰一次：线程被按住，交错完全确定
     gcSetGcThreadHold(&vm, false);  // 放行并唤醒：GC 线程开始并发清扫剩余的 ~190 块
-    for (int i = 0; i < 29; i++) { (void)gcOldAlloc(&vm, 70000); }  // 慢路径风暴：未命中 → assist → 封口 → 新块
-    for (int i = 0; i < 200; i++) { (void)gcOldAlloc(&vm, 80); }   // free-list 命中 / 尾块 bump
-    for (int i = 0; i < 5; i++) { (void)gcLargeAlloc(&vm, 150000); }
-    for (int i = 0; i < 600; i++) { (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue)); }
-    for (int i = 0; i < 10; i++) { (void)oldNode(&vm, 0xCD00); }  // minor 与清扫步并发
+    for (int i = 0; i < 29; i++) {
+      (void)gcOldAlloc(&vm, 70000);
+    }  // 慢路径风暴：未命中 → assist → 封口 → 新块
+    for (int i = 0; i < 200; i++) {
+      (void)gcOldAlloc(&vm, 80);
+    }  // free-list 命中 / 尾块 bump
+    for (int i = 0; i < 5; i++) {
+      (void)gcLargeAlloc(&vm, 150000);
+    }
+    for (int i = 0; i < 600; i++) {
+      (void)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+    }
+    for (int i = 0; i < 10; i++) {
+      (void)oldNode(&vm, 0xCD00);
+    }  // minor 与清扫步并发
     gcMajorFinish(&vm);
     auditOldHeap(ctx, &vm);
     ms_u64 got = 0;
@@ -1080,7 +1106,7 @@ TEST(handleRootSurvivesFull) {  // 仅 handle 引用的对象跨 full GC（含 m
   MsValue got = gcHandleValue(&vm, hd);
   EXPECT(ctx, gcSlotRefValid(&vm, &got));  // 现址有效：活跃半空间副本，非 from-space 残骸（免解引，先于下方解引用）
   EXPECT(ctx, got.kind == MS_VAL_OBJ && got.as.obj->type == MS_OBJ_LIST);  // minor 复制后槽已修正
-  EXPECT(ctx, got.as.obj != addr);  // 取值恒为现址：minor 已移动对象
+  EXPECT(ctx, got.as.obj != addr);                                         // 取值恒为现址：minor 已移动对象
   EXPECT(ctx, ((MsObjList*)got.as.obj)->count == 0);
   msVmFree(&vm);
 }
@@ -1115,8 +1141,8 @@ TEST(handleUnrootReleases) {  // 解除后无其他引用 → 回收；空位复
   EXPECT_EQ(ctx, 0, (long long)gcHandleCount(h));
   gcCollectAll(&vm);
   MsValue stale = gcHandleValue(&vm, hd);
-  EXPECT(ctx, msIsNil(&stale));  // 陈旧 handle：槽已置 nil
-  EXPECT_EQ(ctx, 0, (long long)h->oldCount);      // 无 root → 回收
+  EXPECT(ctx, msIsNil(&stale));               // 陈旧 handle：槽已置 nil
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);  // 无 root → 回收
   msVmFree(&vm);
 }
 

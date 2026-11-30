@@ -35,7 +35,7 @@ void gcStatSample(ms_u64* ring, int32_t* count, ms_u64 ns) {
     return;
   }
   // 环满：count 封顶兼作有效样本数（无独立回绕游标，count % 64 恒 0），故整体前移淘汰最旧、最新居尾
-  //（ring 恒按时间序）；每轮收集仅一笔样本，63 字搬移相对收集成本可忽略
+  // （ring 恒按时间序）；每轮收集仅一笔样本，63 字搬移相对收集成本可忽略
   memmove(ring, ring + 1, sizeof(ms_u64) * 63);
   ring[63] = us;
 }

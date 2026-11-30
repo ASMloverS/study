@@ -19,7 +19,7 @@ typedef struct GcBlock {
   ms_u8 cards[MS_OLD_BLOCK / MS_CARD / 8];  // 256 card = 32B 脏位图
   bool large;
   bool perm;
-  MsObj* freeHead;              // T027 地址有序空闲段单链（节点 = MsObj 头：size 段长、next 后继、MS_OBJ_FREE）
+  MsObj* freeHead;  // T027 地址有序空闲段单链（节点 = MsObj 头：size 段长、next 后继、MS_OBJ_FREE）
   size_t freeBytes;             // 空闲段总字节
   struct GcBlock* nextPartial;  // partialBlocks 链（freeBytes > 0 的已清扫/已封口块）
 } GcBlock;

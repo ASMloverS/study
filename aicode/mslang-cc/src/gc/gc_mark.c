@@ -16,11 +16,11 @@
 #include "obj/slab.h"
 #include "plat/plat_time.h"
 
-#define GC_ASSIST_MAX_OBJECTS 256         // 单次 assist 对象数上限
-#define GC_MARK_BATCH 256                 // 每步对象数上限
+#define GC_ASSIST_MAX_OBJECTS 256          // 单次 assist 对象数上限
+#define GC_MARK_BATCH 256                  // 每步对象数上限
 #define GC_MARK_BATCH_BYTES (16u * 1024u)  // 每步字节上限
-#define GC_STW2_MAX_QUEUE 4096            // STW#2 重扫后灰队列放弃阈
-#define GC_STW2_MAX_ABORTS 4              // STW#2 连续放弃上限
+#define GC_STW2_MAX_QUEUE 4096             // STW#2 重扫后灰队列放弃阈
+#define GC_STW2_MAX_ABORTS 4               // STW#2 连续放弃上限
 
 void gcLock(MsVM* vm) {
   GcConcurrent* c = vm->heap->conc;
@@ -136,7 +136,8 @@ bool gcSlotRefValid(MsVM* vm, const MsValue* v) {
 void gcWriteBarrierSlow(MsVM* vm, MsObj* host, MsValue* slot, MsValue newVal) {
   GcHeap* heap = vm->heap;
   gcLock(vm);
-  MS_ASSERT(gcSlotRefValid(vm, slot));  // 屏障槽位契约绊线（持锁：与清扫步互斥）；只校验 *slot——newVal 是 mutator 当前持有的值
+  MS_ASSERT(gcSlotRefValid(
+      vm, slot));  // 屏障槽位契约绊线（持锁：与清扫步互斥）；只校验 *slot——newVal 是 mutator 当前持有的值
   gcShade(heap, *slot);   // Yuasa 删除：被覆写的旧值不失联
   gcShade(heap, newVal);  // Dijkstra 插入：新值对黑宿主可见
   *slot = newVal;         // 写入与 GC 线程的整对象扫描互斥（消除多字 MsValue 的撕裂读）
@@ -242,8 +243,7 @@ static void gcEnqueuePerm(GcHeap* heap) {
 // （spec §5 基例；young 对象本身不置色：major 不回收 young）
 static void gcWalkYoung(MsVM* vm) {
   GcHeap* heap = vm->heap;
-  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump;
-       obj = (MsObj*)((ms_u8*)obj + obj->size)) {
+  for (MsObj* obj = (MsObj*)heap->youngFrom; (ms_u8*)obj < heap->youngBump; obj = (MsObj*)((ms_u8*)obj + obj->size)) {
     gcMarkChildren(vm, obj);
   }
 }
@@ -320,8 +320,7 @@ static void gcAssistLocked(MsVM* vm, bool all) {
   c->assistDebt = 0;
   ms_u64 before = c->markScannedBytes;
   int32_t n = 0;
-  while (c->grayCount > 0 && (all || (n < GC_ASSIST_MAX_OBJECTS &&
-                                       (double)(c->markScannedBytes - before) < quota))) {
+  while (c->grayCount > 0 && (all || (n < GC_ASSIST_MAX_OBJECTS && (double)(c->markScannedBytes - before) < quota))) {
     (void)gcMarkStepLocked(vm, 1);
     n++;
   }
@@ -345,7 +344,7 @@ static bool gcStw2Locked(MsVM* vm) {
     return false;
   }
   gcAssistLocked(vm, true);  // 排空残余灰（计入 assist 统计）
-  gcWeakClearDead(vm);       // T027：排空后全部可达者已置色——先于 sweep 释放：get() 不会取得悬垂指针
+  gcWeakClearDead(vm);  // T027：排空后全部可达者已置色——先于 sweep 释放：get() 不会取得悬垂指针
   c->markIdle = true;
   heap->majorCount++;  // 标记终止即计一次 major
   ms_u64 stw2Ns = (ms_u64)(platTimeMonotonicNs() - t0);
@@ -372,7 +371,7 @@ void gcMajorStart(MsVM* vm) {  // STW#1（23-gc §4 阶段 1）
   c->markTotalEst = gcOldActive(heap) + heap->permBytes;  // perm 对象在 STW#1 全部入灰队列，属本周期标记量（spec §6）
   c->assistDebt = 0;
   platAtomicStore(&heap->phase, GC_PHASE_MARKING, memory_order_relaxed);  // 先置位：gcMarkSlot 进入置色态
-  gcMarkRoots(vm);      // 固定 roots（栈/globals/upvalue 对象/IC/异常/模块表/intern）
+  gcMarkRoots(vm);  // 固定 roots（栈/globals/upvalue 对象/IC/异常/模块表/intern）
   gcEnqueuePerm(heap);
   gcWalkYoung(vm);
   gcThreadStart(vm);
@@ -434,9 +433,7 @@ void gcMajorFinish(MsVM* vm) {  // 同步完成：标记 → 清扫全部 → fi
   gcUnlock(vm);
 }
 
-void gcSetGcThreadEnabled(GcHeap* heap, bool enabled) {
-  heap->gcThreadOff = !enabled;
-}
+void gcSetGcThreadEnabled(GcHeap* heap, bool enabled) { heap->gcThreadOff = !enabled; }
 
 // 测试钩子：按住 / 放行 GC 线程（持锁写，消除与线程锁内读的数据竞争；放行即唤醒）。
 // 无并发基础设施时为 no-op——同 gcWriteBarrierLock 的谓词纪律（断言在 NDEBUG 下不兜底，NULL 会落入 gcLock 解引用）

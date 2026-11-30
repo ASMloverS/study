@@ -313,7 +313,8 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
     }
     if (hit >= 0) {
       if (kind == DU_MAP_PUT) {
-        msWriteBarrier(vm, &m->head, &m->slots[hit].value, *value);  // 改值不动序（22 §4）；T027 混合写屏障（执行写入）：内联改值（不经 msObjMapPut）
+        msWriteBarrier(vm, &m->head, &m->slots[hit].value,
+                       *value);  // 改值不动序（22 §4）；T027 混合写屏障（执行写入）：内联改值（不经 msObjMapPut）
         return MS_MAP_OK;
       }
       if (kind == DU_MAP_GET) {
@@ -363,7 +364,8 @@ static MsMapOp mapOpRooted(MsVM* vm, int32_t root, MsValue* outOld, DuMapKind ki
       bool reuseTomb = m->slots[insert].state == MS_MSS_TOMBSTONE;
       MsMapSlot* s = &m->slots[insert];
       // 载荷先写后入链：扫描仅走 seq 链，不会读到未入链槽的陈旧载荷
-      msWriteBarrier(vm, &m->head, &s->key, *key);  // T027 混合写屏障（执行写入）：新槽键写（对象键/set 元素即键，值恒 bool）
+      msWriteBarrier(vm, &m->head, &s->key,
+                     *key);  // T027 混合写屏障（执行写入）：新槽键写（对象键/set 元素即键，值恒 bool）
       msWriteBarrier(vm, &m->head, &s->value, *value);  // T027 混合写屏障（执行写入）：新槽内联写入（同上）
       s->hash = hash;
       s->state = MS_MSS_ACTIVE;

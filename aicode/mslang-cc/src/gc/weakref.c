@@ -30,17 +30,11 @@ MsObjWeak* msObjWeakNew(MsVM* vm, MsObj* target) {
   return w;
 }
 
-MsValue msObjWeakGet(const MsObjWeak* w) {
-  return w->target != NULL ? msValueObj(w->target) : msValueNil();
-}
+MsValue msObjWeakGet(const MsObjWeak* w) { return w->target != NULL ? msValueObj(w->target) : msValueNil(); }
 
-void gcWeakFixupMinor(MsVM* vm) {
-  msSlabForEachInUse(vm->heap, MS_SLAB_WEAKREF, weakFixup, vm);
-}
+void gcWeakFixupMinor(MsVM* vm) { msSlabForEachInUse(vm->heap, MS_SLAB_WEAKREF, weakFixup, vm); }
 
 // STW#2 排空后、置 SWEEPING 前调用（持 GC 锁）。停顿随在用 weakref 数线性增长——与 STW#2 的 perm 全量走查同型，
 // 样本落在 stw2Ns 环可观测。位置不可移入 SWEEPING 摊销：清扫与 mutator 的 get() 并发，若 target 尚未置空而对象
 // 已判死，get() 返回该未置色的将死对象后无处再置色（标记期已过），对象照常被扫 → 悬垂
-void gcWeakClearDead(MsVM* vm) {
-  msSlabForEachInUse(vm->heap, MS_SLAB_WEAKREF, weakClear, vm);
-}
+void gcWeakClearDead(MsVM* vm) { msSlabForEachInUse(vm->heap, MS_SLAB_WEAKREF, weakClear, vm); }

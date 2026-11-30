@@ -475,7 +475,8 @@ TEST(builtinVars) {  // __name__/__version__ 内置变量（10 §5）
   free(r.out);
 }
 
-TEST(placeholders) {  // 占位内置：各自报 RuntimeError 并指明目标任务（WeakRef 已随 T027 落地，参数错误见 test_gc_weakref）
+TEST(placeholders) {  // 占位内置：各自报 RuntimeError 并指明目标任务（WeakRef 已随 T027 落地，参数错误见
+                      // test_gc_weakref）
   const char* srcs[] = {"make(nil)", "cap(nil)", "race(nil)", "input()"};
   const char* lands[] = {"T030", "T030", "T031", "T035"};
   for (int i = 0; i < 4; i++) {

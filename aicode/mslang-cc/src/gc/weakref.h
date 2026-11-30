@@ -15,6 +15,6 @@ typedef struct MsObjWeak {
 MsObjWeak* msObjWeakNew(MsVM* vm, MsObj* target);  // 失败 NULL
 MsValue msObjWeakGet(const MsObjWeak* w);          // 对象或 nil
 void gcWeakFixupMinor(MsVM* vm);  // minor 收尾（半空间交换前）：young target 跟随转发址；未转发（死亡）→ NULL
-void gcWeakClearDead(MsVM* vm);   // STW#2 排空后（先于 sweep）：存活节点的白 target → NULL
+void gcWeakClearDead(MsVM* vm);  // STW#2 排空后（先于 sweep）：存活节点的白 target → NULL
 
 #endif  // INCLUDE_MS_GC_WEAKREF_H_

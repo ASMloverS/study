@@ -169,8 +169,9 @@ TEST(splitEnvLinesBoundaries) {  // T027 复审：.env 切分边界——空键/
   EXPECT(ctx, strcmp(names[0], "MS_A") == 0 && strcmp(values[0], "1") == 0);
   EXPECT(ctx, strcmp(names[1], "MS_B") == 0 && strcmp(values[1], "2") == 0);
   // 键数封顶：第 RUNNER_MAX_ENV + 1 个键不写入（哨兵保持 NULL）
-  char many[] = "K0=0\nK1=1\nK2=2\nK3=3\nK4=4\nK5=5\nK6=6\nK7=7\nK8=8\nK9=9\n"
-                "K10=10\nK11=11\nK12=12\nK13=13\nK14=14\nK15=15\nK16=16\n";
+  char many[] =
+      "K0=0\nK1=1\nK2=2\nK3=3\nK4=4\nK5=5\nK6=6\nK7=7\nK8=8\nK9=9\n"
+      "K10=10\nK11=11\nK12=12\nK13=13\nK14=14\nK15=15\nK16=16\n";
   names[RUNNER_MAX_ENV] = NULL;
   values[RUNNER_MAX_ENV] = NULL;
   count = splitEnvLines(many, names, values, RUNNER_MAX_ENV);
@@ -203,8 +204,8 @@ TEST(parseGcStatsThresholdParses) {  // T027 Step 6.8：.gcstats 首行 "major>=
   // 溢出饱和（同 .mscache strtol 的 ERANGE 口径）：不得回绕成小阈值而放水
   EXPECT(ctx, parseGcStatsThreshold("major>=99999999999999999999", &minMajor) && minMajor == ~0ULL);
   // 其它形态 → 无阈值（现行为：仅注入）：空 / 空白 / 非正整数 / 无数字 / 尾随垃圾 / 首部空白 / 大小写 / 非首行
-  const char* rejects[] = {"",          " \t\n",        "major>=0\n", "major>=\n",  "major>=2x\n",
-                           " major>=2", "Major>=2\n",   "\nmajor>=2", "major>= 2\n", "major>=2 x\n"};
+  const char* rejects[] = {"",          " \t\n",      "major>=0\n", "major>=\n",   "major>=2x\n",
+                           " major>=2", "Major>=2\n", "\nmajor>=2", "major>= 2\n", "major>=2 x\n"};
   for (size_t i = 0; i < sizeof(rejects) / sizeof(rejects[0]); i++) {
     minMajor = 77;  // 哨兵：未命中不得改写出参
     EXPECT(ctx, !parseGcStatsThreshold(rejects[i], &minMajor));
@@ -214,11 +215,12 @@ TEST(parseGcStatsThresholdParses) {  // T027 Step 6.8：.gcstats 首行 "major>=
 
 TEST(gcMajorMeetsThreeStates) {  // T027 Step 6.8：stderr "gc: minor=… major=M" 行阈值断言——达标 / 未达 / 缺统计行
   char msg[96] = "untouched";
-  const char* stats = "vm: instrs=9\ngc: minor=16 promoted=1217408 major=3\n"
-                      "gc: major=3 stw1 p50=43us p99=69us stw2 p50=15us p99=15us\n";
-  EXPECT(ctx, gcMajorMeets(stats, 2, msg, sizeof(msg)));  // 达标（3 >= 2）
-  EXPECT_STREQ(ctx, "untouched", msg);                    // 达标不改写信息缓冲
-  EXPECT(ctx, gcMajorMeets(stats, 3, msg, sizeof(msg)));  // 边界：M == N 达标
+  const char* stats =
+      "vm: instrs=9\ngc: minor=16 promoted=1217408 major=3\n"
+      "gc: major=3 stw1 p50=43us p99=69us stw2 p50=15us p99=15us\n";
+  EXPECT(ctx, gcMajorMeets(stats, 2, msg, sizeof(msg)));   // 达标（3 >= 2）
+  EXPECT_STREQ(ctx, "untouched", msg);                     // 达标不改写信息缓冲
+  EXPECT(ctx, gcMajorMeets(stats, 3, msg, sizeof(msg)));   // 边界：M == N 达标
   EXPECT(ctx, !gcMajorMeets(stats, 9, msg, sizeof(msg)));  // 未达：期望与实得并给
   EXPECT_STREQ(ctx, "stats threshold: major>=9 got 3", msg);
   // major=0 时 "gc: major=0" 统计行同样命中 .err 针串 "gc: major="——断言须取 minor 行上的计数

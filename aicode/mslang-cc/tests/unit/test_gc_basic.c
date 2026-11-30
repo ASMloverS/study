@@ -233,7 +233,8 @@ TEST(allocGuardAutoTrigger) {  // MS_GC_HEAP_MAX 小阈值：循环分配堆稳�
 #endif
   MsVM vm;
   msVmInit(&vm);  // gcHeapInit 读 env
-  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);  // 覆盖生产 mark（注册纪律见 testMarkNode）
+  // 覆盖生产 mark（注册纪律见 testMarkNode）
+  gcSetMarkFn(MS_OBJ_ITERATOR, testMarkNode);
   size_t maxSeen = 0;
   for (int i = 0; i < 10000; i++) {
     (void)allocNode(&vm, (ms_u64)i);  // 死对象

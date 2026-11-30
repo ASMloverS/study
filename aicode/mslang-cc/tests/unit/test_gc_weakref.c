@@ -48,8 +48,8 @@ TEST(weakrefClearedAfterMajor) {  // 强引用断除 + 强制 full：target 被�
   vm.stack[0] = msValueNil();           // 断除强引用：target 仅被 weakref 弱引用
   gcCollectAll(&vm);
   MsValue got = msObjWeakGet(w);
-  EXPECT(ctx, msIsNil(&got));                  // STW#2 清理：白 target → NULL
-  EXPECT_EQ(ctx, 0, (long long)h->oldCount);   // 回收实证
+  EXPECT(ctx, msIsNil(&got));                 // STW#2 清理：白 target → NULL
+  EXPECT_EQ(ctx, 0, (long long)h->oldCount);  // 回收实证
   msVmFree(&vm);
 }
 
@@ -61,14 +61,14 @@ TEST(weakrefYoungTargetFollowsMinor) {  // young target：minor 复制后跟随�
   MsObj* oldAddr = &target->head;
   MsObjWeak* w = msObjWeakNew(&vm, oldAddr);
   EXPECT(ctx, w != NULL);
-  msVmPush(&vm, msValueObj(oldAddr));    // 栈 [0]：强引用
-  msVmPush(&vm, msValueObj(&w->head));   // 栈 [1]：weakref
-  gcMinor(&vm);                          // target 存活复制（age1 仍 young）
+  msVmPush(&vm, msValueObj(oldAddr));   // 栈 [0]：强引用
+  msVmPush(&vm, msValueObj(&w->head));  // 栈 [1]：weakref
+  gcMinor(&vm);                         // target 存活复制（age1 仍 young）
   MsObj* moved = vm.stack[0].as.obj;
   EXPECT(ctx, moved != oldAddr);
   EXPECT(ctx, w->target == moved && msObjWeakGet(w).as.obj == moved);
-  vm.stack[0] = msValueNil();            // 断强引用
-  gcMinor(&vm);                          // target 死亡
+  vm.stack[0] = msValueNil();  // 断强引用
+  gcMinor(&vm);                // target 死亡
   MsValue dead = msObjWeakGet(w);
   EXPECT(ctx, w->target == NULL && msIsNil(&dead));
   msVmFree(&vm);
@@ -91,12 +91,13 @@ static RunResult runSrcForceGc(const char* src) {
 }
 
 TEST(weakrefScript) {  // 任务书 §5.2：存活期 is 原对象；断强引用 + 强制 full 后 get() 为 nil
-  RunResult r = runSrcForceGc("var o = {\"k\": 1}\n"
-                              "var w = WeakRef(o)\n"
-                              "print(w.get() is o)\n"
-                              "o = nil\n"
-                              "for _ in range(1) { o = nil }\n"  // 回边安全点：MS_FORCE_GC 强制 full
-                              "print(w.get())\n");
+  RunResult r = runSrcForceGc(
+      "var o = {\"k\": 1}\n"
+      "var w = WeakRef(o)\n"
+      "print(w.get() is o)\n"
+      "o = nil\n"
+      "for _ in range(1) { o = nil }\n"  // 回边安全点：MS_FORCE_GC 强制 full
+      "print(w.get())\n");
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, !r.hasError);
   EXPECT_STREQ(ctx, "true\nnil\n", r.out);
@@ -119,7 +120,7 @@ TEST(weakrefArgErrors) {  // WeakRef(非对象) → TypeError；type(w) 为 "wea
 }
 
 TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建的弱引用在 STW#2 清理；浮动垃圾留到下一周期；
-  MsVM vm;                      // get() 的返回值落栈即保活目标（复活）；SWEEPING 期建弱引用无悬垂
+  MsVM vm;  // get() 的返回值落栈即保活目标（复活）；SWEEPING 期建弱引用无悬垂
   msVmInit(&vm);
   GcHeap* h = vm.heap;
   gcConcurrentEnsure(&vm);
@@ -139,7 +140,8 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
   EXPECT(ctx, !gcIsYoung(h, &live->head) && !gcIsYoung(h, &dead->head) && !gcIsYoung(h, &res->head));
   vm.stack[1] = msValueNil();
   vm.stack[2] = msValueNil();
-  // 断强引用须先于 STW#1：STW#1 已置色的对象本周期即浮动垃圾，造不出"STW#2 时的白色 old target"。此后到 msObjWeakNew 之间
+  // 断强引用须先于 STW#1：STW#1 已置色的对象本周期即浮动垃圾，造不出"STW#2 时的白色 old target"。此后到 msObjWeakNew
+  // 之间
   //  dead/res 仅由 C 局部持有——该窗口无回收点（STW#1 不清扫；STW#2 先清弱表后清扫），故安全
   gcMajorStart(&vm);
   MsObjWeak* wLive = msObjWeakNew(&vm, &live->head);  // MARKING 期诞生：黑
@@ -151,7 +153,7 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
   msVmPush(&vm, msValueObj(&wDead->head));  // 栈 [4]
   msVmPush(&vm, msValueObj(&wRes->head));   // 栈 [5]
   msVmPush(&vm, msObjWeakGet(wRes));  // 经 get() 复活：栈 [6] 是此刻唯一的强引用（STW#2 栈重扫置色，不清）
-  MsObjList* flt = msObjListNew(&vm);  // 浮动候选：MARKING 期晋升 → 黑 → 建弱引用 → 断强引用
+  MsObjList* flt = msObjListNew(&vm);     // 浮动候选：MARKING 期晋升 → 黑 → 建弱引用 → 断强引用
   msVmPush(&vm, msValueObj(&flt->head));  // 栈 [7]
   gcMinor(&vm);
   gcMinor(&vm);
@@ -160,20 +162,22 @@ TEST(weakrefConcurrentMajor) {  // 真线程下的弱表清理：MARKING 期建�
   MsObjWeak* wFlt = msObjWeakNew(&vm, &flt->head);
   msVmPush(&vm, msValueObj(&wFlt->head));  // 栈 [8]
   vm.stack[7] = msValueNil();
-  MsObjList* yLive = msObjListNew(&vm);  // 存活的 young 目标：minor 跟随新址；major 不触碰
+  MsObjList* yLive = msObjListNew(&vm);     // 存活的 young 目标：minor 跟随新址；major 不触碰
   msVmPush(&vm, msValueObj(&yLive->head));  // 栈 [9]
   MsObjWeak* wYoung = msObjWeakNew(&vm, &yLive->head);
   msVmPush(&vm, msValueObj(&wYoung->head));  // 栈 [10]
-  gcMinor(&vm);  // yLive 复制（age1 仍 young）
+  gcMinor(&vm);                              // yLive 复制（age1 仍 young）
   EXPECT(ctx, wYoung->target == vm.stack[9].as.obj && wYoung->target != &yLive->head);
   gcSetGcThreadHold(&vm, false);  // 放行：GC 线程并发标记
-  for (int i = 0; i < 200; i++) { (void)gcOldAlloc(&vm, 80); }  // 分配风暴制造并发标记窗口
-  gcMajorFinishMark(&vm);  // 同步 STW#2 → weakClear
-  EXPECT(ctx, wLive->target == &live->head);                                   // 强引用保持：不清
-  EXPECT(ctx, wDead->target == NULL);                                          // 白 target：清
-  EXPECT(ctx, wRes->target != NULL && wRes->target == vm.stack[6].as.obj);     // 复活：栈重扫置色，不清
-  EXPECT(ctx, wFlt->target != NULL);                                           // 浮动垃圾：诞生即黑，本周期不清
-  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj);                           // young 目标：major 不触碰
+  for (int i = 0; i < 200; i++) {
+    (void)gcOldAlloc(&vm, 80);
+  }  // 分配风暴制造并发标记窗口
+  gcMajorFinishMark(&vm);                                                   // 同步 STW#2 → weakClear
+  EXPECT(ctx, wLive->target == &live->head);                                // 强引用保持：不清
+  EXPECT(ctx, wDead->target == NULL);                                       // 白 target：清
+  EXPECT(ctx, wRes->target != NULL && wRes->target == vm.stack[6].as.obj);  // 复活：栈重扫置色，不清
+  EXPECT(ctx, wFlt->target != NULL);                   // 浮动垃圾：诞生即黑，本周期不清
+  EXPECT(ctx, wYoung->target == vm.stack[9].as.obj);   // young 目标：major 不触碰
   MsObjWeak* wSweep = msObjWeakNew(&vm, &live->head);  // SWEEPING 期建弱引用（分配窗口）
   gcMajorFinish(&vm);
   EXPECT(ctx, msObjWeakGet(wSweep).as.obj == &live->head);

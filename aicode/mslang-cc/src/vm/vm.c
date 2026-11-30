@@ -155,8 +155,7 @@ void msVmFree(MsVM* vm) {
             (unsigned long long)vm->stats.cacheMiss);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
       // malloc= 标签沿用：口径=池空新块（T026 起为 arena bump 新 chunk），打印名不变保金样兼容
-      static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter",
-                                                      "weakref"};
+      static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter", "weakref"};
       for (int p = 0; p < MS_SLAB_COUNT; p++) {
         fprintf(stderr, "slab: %s hit=%llu malloc=%llu recycle=%llu\n", kSlabNames[p],
                 (unsigned long long)vm->heap->slabHit[p], (unsigned long long)vm->heap->slabMalloc[p],
@@ -176,9 +175,8 @@ void msVmFree(MsVM* vm) {
               (unsigned long long)gcStwPercentile(vm->heap, 1, 0.99),
               (unsigned long long)gcStwPercentile(vm->heap, 2, 0.5),
               (unsigned long long)gcStwPercentile(vm->heap, 2, 0.99));
-      fprintf(stderr, "gc: major assist=%llu sweep=%lluus live=%llu\n",
-              (unsigned long long)vm->heap->assistCount, (unsigned long long)(vm->heap->sweepNs / 1000u),
-              (unsigned long long)vm->heap->majorLiveBytes);
+      fprintf(stderr, "gc: major assist=%llu sweep=%lluus live=%llu\n", (unsigned long long)vm->heap->assistCount,
+              (unsigned long long)(vm->heap->sweepNs / 1000u), (unsigned long long)vm->heap->majorLiveBytes);
     }
   }
 #endif
@@ -2901,7 +2899,7 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsObjCoroutine* co = (MsObjCoroutine*)coroSlot->as.obj;
         int32_t count = vm->stackTop - cur->base;
-        gcWriteBarrierLock(vm);  // T027：已发布协程的快照批量写与 GC 整对象扫描互斥（spec §3）
+        gcWriteBarrierLock(vm);      // T027：已发布协程的快照批量写与 GC 整对象扫描互斥（spec §3）
         if (count > co->stackCap) {  // 快照区扩容（重联设计下无 upvalue 指入：realloc 安全）
           MsValue* grown = realloc(co->stack, sizeof(MsValue) * (size_t)count);
           MS_ASSERT(grown != NULL);

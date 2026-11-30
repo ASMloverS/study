@@ -13,9 +13,7 @@
 
 #define GC_FREE_MIN ((size_t)32)  // 空闲段可分裂余量下限（不足则整段授予）
 
-size_t gcOldActive(const GcHeap* heap) {
-  return heap->oldBytes - heap->oldFree + heap->slabBytes;
-}
+size_t gcOldActive(const GcHeap* heap) { return heap->oldBytes - heap->oldFree + heap->slabBytes; }
 
 void gcSweepBegin(MsVM* vm) {
   GcHeap* heap = vm->heap;
@@ -96,7 +94,7 @@ static bool sweepRegular(GcHeap* heap, GcBlock* blk) {
     }
   }
   // 仅 [base, end) 内的死对象成段。被超越的尾块余量不在此处理：尾块被追加超越时已"封口"
-  //（gcSealTailResidual：余量成正常空闲节点且 bump = limit，节点恒在 [base, bump) 内——走查协议得以成立）
+  // （gcSealTailResidual：余量成正常空闲节点且 bump = limit，节点恒在 [base, bump) 内——走查协议得以成立）
   *link = NULL;
   for (MsObj* node = blk->freeHead; node != NULL; node = node->next) {
     blk->freeBytes += node->size;
@@ -143,9 +141,8 @@ bool gcSweepStep(MsVM* vm) {
     return true;
   }
   // 跳过无 chunk 尺寸/已走完的池；遇快照后新建的 arena（seq > sweepArenaEnd）即本池扫毕
-  while (heap->sweepPool < MS_SLAB_COUNT &&
-         (heap->slabChunk[heap->sweepPool] == 0 || heap->sweepArena == NULL ||
-          heap->sweepArena->seq > heap->sweepArenaEnd[heap->sweepPool])) {
+  while (heap->sweepPool < MS_SLAB_COUNT && (heap->slabChunk[heap->sweepPool] == 0 || heap->sweepArena == NULL ||
+                                             heap->sweepArena->seq > heap->sweepArenaEnd[heap->sweepPool])) {
     heap->sweepPool++;
     heap->sweepArena = heap->sweepPool < MS_SLAB_COUNT ? heap->slabArena[heap->sweepPool] : NULL;
   }
@@ -198,8 +195,9 @@ MsObj* gcFreeListTake(GcHeap* heap, size_t size16) {
       continue;
     }
     MsObj* next = node->next;
-    size_t granted = node->size;  // 余量不足 GC_FREE_MIN 时整段授予：段长与请求皆 16 的倍数，余量恰 16B——放不下 24B 的
-                                  // 节点头；若只授予请求尺寸，尾部 16B 既非对象也非空闲节点，按 size 步进的走查在此读垃圾头
+    size_t granted =
+        node->size;  // 余量不足 GC_FREE_MIN 时整段授予：段长与请求皆 16 的倍数，余量恰 16B——放不下 24B 的
+                     // 节点头；若只授予请求尺寸，尾部 16B 既非对象也非空闲节点，按 size 步进的走查在此读垃圾头
     if (node->size - size16 >= GC_FREE_MIN) {  // 分裂：前段分配，余量成新节点（原址保序）
       MsObj* rest = (MsObj*)((ms_u8*)node + size16);
       rest->type = 0xFF;

@@ -33,6 +33,4 @@ void gcHandleUnroot(MsVM* vm, MsGcHandle handle) {
   MS_ARRAY_PUSH(heap->handleFree, heap->handleFreeCount, heap->handleFreeCap, handle);
 }
 
-int32_t gcHandleCount(const GcHeap* heap) {
-  return heap->handleCount - heap->handleFreeCount;
-}
+int32_t gcHandleCount(const GcHeap* heap) { return heap->handleCount - heap->handleFreeCount; }
