@@ -5050,6 +5050,17 @@ Commit: `🧪 test(gc): seeded random-script GC fuzzer with multi-config oracle 
    （不推送）——首次实际运行在合并时
 Commit: `🔧 ci(mslang-cc): host workflows at the monorepo root so GitHub Actions discovers them`
 
+落地：首次实现 `1189b1c33`（实现者按处置线在 `--jobs 32` 下遇 30 个 `TIMEOUT` 时停手上报——控制者裁定为诊断开关
+`MS_FORCE_GC=1` 的固有代价而非 GC 缺陷，并下达五点调整：默认超时 300 s、超时口径 `timeout after Ns (slow or hung — review)`、
+`check_seed` 的 `iterations` 参数、摘要打印种子区间、夜跑按日期派生种子）→ 返工 `56f81539e`（质量审查的 Important：判据的
+跨配置比较此前**没有任何仓内单测锚定**——spec 审查员删掉比较后 0 个单测变红；补三条按 env 区分假 ms 的锚定用例，变异 M1 删
+比较 → 2 红、M2 只比 stdout → 仅"退出码不一致"那条红。另：`run_once` 剥离子进程环境里残留的 `MS_*`（否则 shell 里的
+`MS_GC_STRESS=1` 会让 default 配置静默偷跑 stress）、超时哨兵改 `None`（`-1` 与 POSIX SIGHUP 的 `returncode` 重叠）、
+线程池单 seed 异常记为失败并继续、argparse 校验、夜跑失败留档 + 每批进度行、生成器新增"停放中的生成器"形态——实现者新写
+`genHold` 而非复用 `gen`，因后者帧内只有整数与不可移动的 slab 迭代器，压不到帧槽的修复路径）→ 迁移 `db6d51ad7`。
+量级（Debug）：`forcegc` 占单种子耗时 92%，中位 18 s、慢尾 48 s；300 脚本 `--jobs 32` 约 8 分钟；外推 1000 脚本约 26–37 分钟。
+340 个脚本 × 5 配置输出全部一致，无崩溃。**未经 sanitizer**（见 Step 11.1）。
+
 ---
 
 ## Task 11: 收尾——ASan 全量、fuzz ≥1000、文档与任务状态
@@ -5162,6 +5173,14 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   old/slab 目标在下次 major 周期标记终止（STW#2）后；(2) 可能返回强引用已全部断除但尚未被下一轮判定的对象（至多一个
   回收周期的延迟，即并发回收的浮动垃圾），但绝不会返回已被回收的对象；(3) 返回值是普通强引用：落栈/全局/容器即保活
   目标（复活）——与一切 `MsValue` 同规。
+- **`docs/` 内工作流旧路径的失实引用**（Step 10.7 迁移后；实现者已排查，旧路径 `aicode/mslang-cc/.github/workflows/ci.yml` 与
+  文件名 `gc-nightly.yml` 均已不存在）：`docs/tasks/T044-benchmark-release.md:33`（"修改：`.github/workflows/ci.yml`"——
+  未来任务，须改指 `.github/workflows/mslang-cc-ci.yml`）；本计划 Task 10 的 Files 清单、Step 10.4 标题、Task 11 DoD 第 7 项
+  （`gc-nightly.yml` → `.github/workflows/mslang-cc-gc-nightly.yml`）、Step 11.4 的"CI `format` job"注明所在文件。
+  历史任务记录（`T001`、`T002` 及其计划）写的是当时的路径——不改写历史，可各加一句"（T027 起工作流迁至 monorepo 根
+  `.github/workflows/mslang-cc-ci.yml`）"的注。
+- 任务文档"实现期关键裁决"补一条：CI 与夜跑工作流迁至 monorepo 根（子项目目录下的工作流 GitHub Actions 不发现——
+  既有 `ci.yml` 从未运行过；用户裁决）。
 - 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 全部步骤；控制者在各任务关闭时只写了落地记录，复选框未勾）。
 
 - [ ] **Step 11.6: 提交**
