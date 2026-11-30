@@ -5060,6 +5060,12 @@ Commit: `🔧 ci(mslang-cc): host workflows at the monorepo root so GitHub Actio
 `genHold` 而非复用 `gen`，因后者帧内只有整数与不可移动的 slab 迭代器，压不到帧槽的修复路径）→ 迁移 `db6d51ad7`。
 量级（Debug）：`forcegc` 占单种子耗时 92%，中位 18 s、慢尾 48 s；300 脚本 `--jobs 32` 约 8 分钟；外推 1000 脚本约 26–37 分钟。
 340 个脚本 × 5 配置输出全部一致，无崩溃。**未经 sanitizer**（见 Step 11.1）。
+复审：返工 + 迁移的 spec ✅（三项变异全部命中；审查员独立手算并实跑"停放 2 个半消费生成器后 FIFO 恢复"的脚本）；
+质量确认 **Yes**——提出九条发现的审查员逐条核销，并核实迁移的四个集成点（根树位置、`paths` 语义、`build/ms` 与
+`find_ms` 的依赖链——端到端用例在 CI 将真跑而非跳过、`upload-artifact` 的路径相对工作区根而不吃 `working-directory`）。
+**Task 10 关闭。** 遗留一条 Minor 转 Task 11-A：`check_seed` 的失败留档只有脚本本体，不含各配置的 `(code, stdout)`——夜跑在
+ASan 下发现的不一致恰是本机不可复现的，"差异长什么样"须随脚本一起留档。另一条须知的后果：迁移使**整套** `ci.yml`
+（7 项矩阵 + `format`）首次真正上线——首次实跑（合并时）可能暴露 runner 环境的琐碎问题，属预期内。
 
 ---
 
