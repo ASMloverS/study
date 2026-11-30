@@ -1,0 +1,30 @@
+name: mslang-gc-nightly
+
+on:
+  schedule:
+    - cron: "0 18 * * *"  # UTC 每日：GC 压力抽样夜跑（T027 DoD：24h 随机脚本以抽样形式落地）
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "soak duration in hours (0 = fixed --count only)"
+        default: "2"
+
+defaults:
+  run:
+    working-directory: aicode/mslang-cc
+
+jobs:
+  gc-fuzz-asan:
+    runs-on: ubuntu-latest
+    # 作业硬上限 360 min（含 ASan 构建）：--hours 实际不应超过约 5；更长的浸泡须自行在别处运行
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: cmake --preset asan
+      - run: cmake --build build
+      - name: fuzz (sanitizer build)
+        # 起始种子按日期派生：每晚探索新序列；runner 仅 4 vCPU 且 ASan 更慢 → --jobs 4、超时放宽到 900 s
+        run: python tools/fuzz_gc.py --count 2000 --hours "${{ github.event.inputs.hours || '2' }}" --seed "$(date +%Y%m%d)" --jobs 4 --timeout 900

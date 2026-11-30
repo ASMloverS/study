@@ -4,7 +4,7 @@ function(ms_add_test name)
   add_executable(test_${name} unit/test_${name}.c)
   target_link_libraries(test_${name} PRIVATE ms_common ms_plat ${ARGN})
   add_test(NAME ${name} COMMAND test_${name})
-  set_tests_properties(${name} PROPERTIES LABELS unit)
+  set_tests_properties(${name} PROPERTIES LABELS unit TIMEOUT 60)
 endfunction()
 
 # golden 跑器与用例扫描收进函数：include() 直通变量作用域，裸 foreach 会把循环变量泄入包含者
