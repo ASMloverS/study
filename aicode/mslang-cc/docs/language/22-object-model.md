@@ -113,7 +113,7 @@ Shape: { 父指针, 字段名→槽位 map, 实例字段数, 迁移表(属性名
 
 ## 8. 弱引用与 handle
 
-- WeakRef：全局弱表 `对象 → weak 节点链`；对象回收时节点置 nil（`23-gc.md` §7）。
+- WeakRef：弱节点 `MsObjWeak`（`target` 指针，不被强引用）经 WEAKREF slab 池分配；弱表即该池在用 chunk 的走查，无"对象 → 弱节点"反向索引。GC 判定 target 不可达后节点置 nil（young 在 minor 收尾，old/slab 在 major 标记终止后；`23-gc.md` §7）。
 - C API handle：独立注册表数组，GC 扫描为根；见 `25-capi.md` §4。
 
 ## 9. 对象池（小对象 slab）

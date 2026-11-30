@@ -876,7 +876,7 @@ git commit -m "✨ feat(plat): add thread/atomic/time wrappers and io placeholde
 ### Task 4: CI 工作流与全量格式门禁
 
 **Files:**
-- Create: `.github/workflows/ci.yml`（项目目录内；GitHub 暂不执行——已与用户确认，DoD 的 CI 项标记待远端）
+- Create: `.github/workflows/ci.yml`（项目目录内；GitHub 暂不执行——已与用户确认，DoD 的 CI 项标记待远端。T027 起工作流迁至 monorepo 根 `.github/workflows/mslang-cc-ci.yml`）
 
 - [ ] **Step 1: 写 .github/workflows/ci.yml**（按 monorepo 根路径书写，未来拆库/根工作流可直接迁移）
 

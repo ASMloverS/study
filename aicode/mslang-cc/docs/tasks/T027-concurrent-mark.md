@@ -3,8 +3,27 @@
 - 阶段: P7 GC（roadmap 期 7）
 - 依赖: T026
 - 规模: L
-- 状态: 未开始
-- 设计文档: `docs/language/23-gc.md` §2 §4 §6-§9 §11、`22-object-model.md` §8 §9、`25-capi.md` §4（handle 注册表前置）
+- 状态: 进行中（2026-12-01）——实现已提交；DoD 第 6、7 项未满足，见 §4
+- 设计文档: `docs/language/23-gc.md` §2 §4 §6-§9 §11、`22-object-model.md` §8 §9、`25-capi.md` §4（handle 注册表前置）；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-11-26-t027-concurrent-mark-design.md；实现计划：docs/superpowers/plans/2026-11-26-t027-concurrent-mark.md
+
+## 实现期关键裁决
+
+覆盖 §2 原始设计字面表述之处；依据与论证见 spec 对应章节与实现计划各任务的落地记录。
+
+- **疏散式 full 退役**：old 区唯一回收算法 = 标记-清扫（非移动 + free-list）；`gcCollectAll` 保留原名，语义改为 `gcMinor` + 同步完整 major 周期——spec §1，用户批准（T036 `runtime.gc()` 直接复用）。
+- **整栈精确重扫**：栈图沿用 T026"整栈皆 MsValue"的精确扫描，无逐帧 frame map；STW#1 与 STW#2 各扫一遍栈（assist 前也重扫）——沿用既有扫描即可，栈顶以上的死槽仅产生浮动垃圾（spec §1）。
+- **全宿主无条件插入 + 删除屏障**：`msWriteBarrier(vm, host, slot, newVal)` 执行写入；MARKING 期对任意宿主代别 `shade(*slot)`（Yuasa 删除）+ `shade(newVal)`（Dijkstra 插入），不看宿主颜色；移除路径走 `gcWriteBarrierRemove`——spec §5 的存活不变式（周期后新建的边经屏障插入 shade）对任意宿主成立，以此覆盖 23 §4 字面的"old 灰则 shade(new)"。
+- **弱表 = 走查 WEAKREF slab 池的在用 chunk**（无"对象→弱节点链"哈希表）——效果等价，省一张反向索引；弱节点无 markFn，不阻碍 target 回收。
+- **`heapGoal` 初值 = `MS_GC_FULL_FLOOR`**（用户裁决）——首个 major 不依赖 minor 建立基线；同时堵上 T026 的漏洞：只分配大对象、从不 minor 的程序 `heapGoal` 永驻 `SIZE_MAX`，死大对象要到 4GB 硬上限才回收。
+- **old 区 free-list 分配器：整段授予 + 尾块封口**——余量 < 32B 时授予整段（否则留下 16B 孤儿残隙，按 `size` 步进的走查在此读到垃圾头）；尾块被超越前把余量封成正常空闲节点并把 `bump` 推到 `limit`（取代"清扫时造欠额节点"的原设计——欠额计入 `oldFree` 不计入 `oldBytes` 会下溢，且 `bump` 之上的对象走查不到）。
+- **屏障槽位契约**：传入屏障的槽位须持有 nil 或有效引用（慢路径的 `shade(*slot)` 解引用旧值）——容器腾空槽位（list 的 `[count, cap)` 恒 nil）、map 墓碑载荷、重开的 upvalue `closed` 须为 nil：它们是"屏障会读、扫描器永不看"的暗槽，留存过期指针在并发标记下即越界读 mark 表 / use-after-free。
+- **清扫窗口内"尚待清扫的快照尾块"封口后不入 `partialBlocks`**的守卫——否则 `sweepRegular` 重建后再次入链，`nextPartial` 成环，`gcFreeListTake` 活锁（质量复审在仓库外复现）。
+- **slab 按 arena 快照清扫与诞生色**——STW#2 记各池 arena 序号快照，快照之后新建的 arena 不属本周期；chunk 诞生色：MARKING 期黑，SWEEPING 期所在 arena 尚未清扫则黑（由该 arena 的清扫步清位），已清扫或快照后新建则白。
+- **`MS_FORCE_GC` / `MS_GC_FULL_FLOOR` 与跑器 `.env` 侧文件、`.gcstats` 首行阈值 `major>=N`**——fixture/fuzz 须在 Debug 时限内触发 major；`.env` 让环境变量成为用例级输入；阈值把 `.err` 针串 `gc: major=` 的"统计行被打印"收紧为"major 已触发 ≥N 轮"（针串在 `major=0` 行也命中）。
+- **模糊测试器 `tools/fuzz_gc.py`**（跨配置 stdout/退出码一致判据）——GC 配置只改变回收时机，不得改变程序可观察行为；同一脚本在 5 种配置下输出与退出码须一致且无崩溃/sanitizer 报告。
+- **CI 与夜跑工作流迁至 monorepo 根**（`.github/workflows/mslang-cc-ci.yml`、`mslang-cc-gc-nightly.yml`）——GitHub Actions 只发现仓库根 `.github/workflows/`，子项目目录下的既有 `ci.yml` 从未运行过（用户裁决）。
+
+与 §2 原始设计的差异：弱表形态（"全局弱表 `对象→weak 节点链`"→ WEAKREF slab 池走查）、栈处理方式（"frame map + 免重扫栈"→ 整栈精确扫描 + STW#2 重扫）、屏障条件（"old 灰则 shade(new)"→ 全宿主无条件插入 + 删除）。
 
 ## 1. 目标与范围
 
@@ -34,13 +53,18 @@
 
 ## 4. 验收标准（DoD）
 
-- [ ] major 全阶段状态机单测通过（强制触发 + 统计断言）
-- [ ] 写屏障：并发期间修改 old 图，无丢失引用（压力随机对照）
-- [ ] safepoint：STW 两段时长统计输出（P99 < 500µs 目标口径，29 §4）
-- [ ] WeakRef：对象回收后 get() 为 nil；存活期非 nil；弱表不阻碍回收
-- [ ] handle：root 保活跨 full GC
-- [ ] 随机脚本模糊（fuzz_gc.py 生成 ≥1000 脚本）ASan 构建全量跑无崩溃（roadmap 期 7 出口）
-- [ ] 24h 压力抽样（CI 夜跑，本任务交付脚本）
+- [x] major 全阶段状态机单测通过（强制触发 + 统计断言）——`tricolorInvariant`、`validateMarksMidCycle`、`automaticMajorViaSafepoint`、`concurrentCycleKeepsGraph`、`lazySweepWithConcurrentAllocation`（并发清扫期间分配的确定性交错 + 堆结构审计）、`bornDuringSweepNotSwept`、`mutatorAssistQuota`
+- [x] 写屏障：并发期间修改 old 图，无丢失引用（压力随机对照）——`deletionBarrierKeepsOldValue`、`barrierSlowPathsShadeDuringMarking`（变异检查：删插入置色 / 删删除置色各转红）、`weakrefConcurrentMajor`（四项变异）；随机对照见下文"验证口径"
+- [x] safepoint：STW 两段时长统计输出（P99 < 500µs 目标口径，29 §4）——`stwDurationsReported`；fixture `gc/major_cycle.ms`（Debug、Windows、下限 64 KiB）：major=3、assist=3，stw1 p50 ≈ 40–44µs / p99 ≈ 55–82µs，stw2 p50 ≈ 14–17µs / p99 ≈ 15–26µs（目标 P99 < 500µs 是 Release 基准口径——此处为 Debug 数值）
+- [x] WeakRef：对象回收后 get() 为 nil；存活期非 nil；弱表不阻碍回收——`test_gc_weakref` 6 用例 + `tests/fixtures/gc/weakref.ms`
+- [x] handle：root 保活跨 full GC——`handleRootSurvivesFull`、`handleUnrootReleases`
+- [ ] 随机脚本模糊（fuzz_gc.py 生成 ≥1000 脚本）ASan 构建全量跑无崩溃（roadmap 期 7 出口）——**未完成**：`--count 1000` 运行至第 384 个种子（0 失败）时被终止，用户裁决跳过；ASan 版未验证（本机不支持 sanitizer 构建）
+- [ ] 24h 压力抽样（CI 夜跑，本任务交付脚本）——工作流已交付 `.github/workflows/mslang-cc-gc-nightly.yml`（每日抽样 2h，可手动触发），**尚未运行**：首次运行在合并后
+
+**验证口径（2026-12-01，如实记录）**
+
+- 已通过：ctest 201（conformance 80 + fixture 91 + unit 30），Debug MSVC / Windows，三配置（缺省、`MS_GC_YOUNG_KB=4`、`MS_GC_STRESS=1`）全绿；本机 clang 18.1.8（GNU 前端 + MSVC ABI，无 sanitizer）全新构建 201/201、`-Wall -Wextra -Werror -Wshadow` 零告警；MinSizeRel 全量 ×4 201，`gc_basic` 用例 10 锤打 0/2000（修复一个既存测试缺陷前为 27/1000 崩溃）；Python 单测 51 个；随机脚本：Debug 构建下 340 个种子 × 5 配置输出全部一致（另有一次被打断的运行完成 384 个种子，0 失败，不计入）。
+- **未验证**：ASan+UBSan（本机不支持 sanitizer 构建——仓库的 `asan` 预设限非 Windows；由合并触发的 CI `mslang-cc-ci.yml` `build-test` 矩阵 `asan` 预设（ubuntu）给出）；fuzz ≥1000（未完成，见 DoD 第 6 项）；Linux / macOS 构建（CI 从未运行过，首次在合并时）；Release 构建下的 STW 分位；夜跑。
 
 ## 5. 测试计划
 
@@ -74,3 +98,11 @@ print(w.get())           // nil
 
 - roadmap 期 7 的"24h 随机脚本"在 CI 以抽样夜跑形式落地（fuzz 生成器入库，全量跑按周任务）；本任务 DoD 以 ≥1000 脚本 ASan 通过为准。
 - 混合屏障正确性依赖"屏障桩全覆盖容器写路径"——T026 的桩点清单作为 checklist 逐点复核（SET_ATTR/SET_INDEX/map put/set add/upvalue 闭合/字段溢出数组写）。
+
+**遗留与须知（2026-12-01）**
+
+- (a) CI 的 `format` 作业在首次运行时几乎必然失败：基线有数千条 clang-format 违规（`src/vm/vm.c` 2715 条）。T027 的口径是"新文件零违规、既有文件不新增"（13 个新文件零违规；`vm.c` +7 为 `OPCODE` 分发区的度量伪影，已裁决接受），需要仓库级决定（仅检查改动文件 / 一次性全量格式化）。
+- (b) monorepo 里其它项目的工作流仍在子项目目录下（GitHub Actions 不发现）。
+- (c) 测试二进制对不存在的用例号也打印 `all tests passed`（套件级既有问题，未处理）。
+- (d) `MS_GC_STRESS=1` 的诊断门在 minor 后直接返回、不消费 pacer 标志——不是能锻炼并发 major 的配置。
+- (e) `WeakRef.get()` 的清理时机与浮动垃圾：见 spec §8。

@@ -53,7 +53,7 @@ T026 疏散式 full 退役，`gcCollectAll` = `gcMinor` + 同步完整周期。
 - Create: `src/gc/gc_stats.h/.c`、`tests/unit/test_gc_mark.c`
 - Modify: `CMakeLists.txt`、`tests/CMakeLists.txt`
 
-- [ ] **Step 1.1: 写失败测试**（`tests/unit/test_gc_mark.c` 新建）
+- [x] **Step 1.1: 写失败测试**（`tests/unit/test_gc_mark.c` 新建）
 
 ```c
 // T027 并发标记 major GC 单测：env/统计基座 → 屏障 → free-list → 同步 major → 并发周期
@@ -161,18 +161,18 @@ int main(int argc, char** argv) {
 }
 ```
 
-- [ ] **Step 1.2: 注册测试**（`tests/CMakeLists.txt` 末尾追加一行）
+- [x] **Step 1.2: 注册测试**（`tests/CMakeLists.txt` 末尾追加一行）
 
 ```cmake
 ms_add_test(gc_mark ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T027：并发标记 major GC
 ```
 
-- [ ] **Step 1.3: 跑测确认失败**
+- [x] **Step 1.3: 跑测确认失败**
 
 Run: `cmake --preset debug; cmake --build build 2>&1 | Select-String -Pattern "error" | Select-Object -First 5`
 Expected: 编译错误 `cannot open include file: 'gc/gc_stats.h'`
 
-- [ ] **Step 1.4: 实现——`src/gc/gc_stats.h/.c`（新建）**
+- [x] **Step 1.4: 实现——`src/gc/gc_stats.h/.c`（新建）**
 
 ```c
 // gc_stats.h — GC 统计埋点（T027，23-gc §9 / 29 §4）：耗时样本环（µs，各 64）与分位
@@ -260,7 +260,7 @@ unsigned long long gcMinorPercentile(GcHeap* heap, double pct) {  // 分位实�
 
 `src/gc/gc.h`：`int minorNsCount;` 改 `int32_t minorNsCount;`（与 `gcStatSample` 形参类型一致）。
 
-- [ ] **Step 1.5: 实现——`src/gc/gc.h`**
+- [x] **Step 1.5: 实现——`src/gc/gc.h`**
 
 (a) include 段（`#include <stdint.h>` 之后）追加 `#include "plat/plat_atomic.h"`。
 
@@ -308,7 +308,7 @@ static inline ms_u8 gcBornFlags(const GcHeap* heap) {
 }
 ```
 
-- [ ] **Step 1.6: 实现——`src/gc/gc.c` init/free、`src/plat/plat_thread.h/.c`、CMake**
+- [x] **Step 1.6: 实现——`src/gc/gc.c` init/free、`src/plat/plat_thread.h/.c`、CMake**
 
 `gcHeapInit`（`heap->gcPendingFull = false;` 之后）追加；`gcHeapFree` 末尾把 `phase/conc/partialBlocks/deadLarge`
 复位（`platAtomicInit(&heap->phase, GC_PHASE_OFF)`、三指针置 NULL、`free(heap->releasedBlocks)`、计数值清零）。
@@ -364,20 +364,20 @@ target_link_libraries(ms_gc PUBLIC ms_plat)  # T027：GC 线程/互斥/单调时
 target_sources(ms_gc PRIVATE src/gc/gc_stats.c)  # T027：统计埋点（STW 样本环/分位）
 ```
 
-- [ ] **Step 1.7: 跑测通过**
+- [x] **Step 1.7: 跑测通过**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "gc_mark|gc_young" --output-on-failure`
 Expected: `gc_mark` 4 用例 PASS（`all tests passed`）；`gc_young` PASS（`gcMinorPercentile` 委托后行为不变）。
 若 MSVC 报 `<stdatomic.h>` 相关错误：确认 `cmake/CompilerWarnings.cmake` 的 `/experimental:c11atomics` 生效后重试；
 仍失败则停下上报（勿改用非原子字段绕过）。
 
-- [ ] **Step 1.8: 全量回归 + 提交**
+- [x] **Step 1.8: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): major cycle phase, stats ring extraction and pacer floor env`
 
-- [ ] **Step 1.9: 审查后返工**（Task 1 两段审查通过的后续提交；内容已并入上方 Step 1.1/1.4/1.6 的最终代码）
+- [x] **Step 1.9: 审查后返工**（Task 1 两段审查通过的后续提交；内容已并入上方 Step 1.1/1.4/1.6 的最终代码）
 
 范围仅三项：(1) `gcRingPercentile` 入口加 `MS_ASSERT(count <= 64)`；(2) `fullFloorEnv` 补负数/尾随垃圾/溢出三个拒绝分支；
 (3) `gcMinor` 采样改走 `gcStatSample`（修 T026 环满后恒写 slot 0 的缺陷），`minorNsCount` 改 `int32_t`。
@@ -423,7 +423,7 @@ Commit: `🔧 fix(gc): minor pause sampling shares the stats ring; ring bound as
 - Test: `tests/unit/test_gc_mark.c`（+2 用例）、`tests/unit/test_gc_young.c`（3 处旧签名调用适配）、
   `tests/unit/test_obj_list.c`、`test_obj_map.c`、`test_builtins.c`（签名变更调用点加 `&vm`）
 
-- [ ] **Step 2.1: 写失败测试**（`test_gc_mark.c` 追加；头文件追加 `#include "gc/card_table.h"`、`#include "gc/gc_old.h"`、
+- [x] **Step 2.1: 写失败测试**（`test_gc_mark.c` 追加；头文件追加 `#include "gc/card_table.h"`、`#include "gc/gc_old.h"`、
   `#include "obj/obj_list.h"`、`#include "obj/obj_string.h"`；`main` 用例表追加 `barrierWritesSlotAndCards, lockStubsIdle`）
 
 ```c
@@ -467,12 +467,12 @@ TEST(lockStubsIdle) {  // 结构性变更锁桩：无并发基础设施（conc =
 }
 ```
 
-- [ ] **Step 2.2: 确认失败**
+- [x] **Step 2.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String -Pattern "error" | Select-Object -First 8`
 Expected: 编译错误（`msWriteBarrier` 形参数不符、`gcWriteBarrierLock`/`gcWriteBarrierRemove` 未声明）
 
-- [ ] **Step 2.3: 实现——`src/gc/gc.h` 屏障**（原 `msWriteBarrier` 内联，:111-124，整体替换）
+- [x] **Step 2.3: 实现——`src/gc/gc.h` 屏障**（原 `msWriteBarrier` 内联，:111-124，整体替换）
 
 ```c
 // T026 标卡规则（值屏障公共面）：newVal 为 young 且宿主非 young → 标宿主卡。
@@ -517,7 +517,7 @@ static inline void gcWriteBarrierRemove(MsVM* vm, MsValue* slot) {
 }
 ```
 
-- [ ] **Step 2.4: 实现——`src/gc/gc.c` 桩**（`gcPinRegister` 之前；Task 4/5 迁入 `gc_mark.c` 填实）
+- [x] **Step 2.4: 实现——`src/gc/gc.c` 桩**（`gcPinRegister` 之前；Task 4/5 迁入 `gc_mark.c` 填实）
 
 ```c
 // T027 屏障慢路径/结构性变更锁：本任务阶段为桩（phase 恒 OFF 不可达）——Task 4（置色）/Task 5（持锁）实装
@@ -540,7 +540,7 @@ void gcWriteBarrierUnlock(MsVM* vm) {
 }
 ```
 
-- [ ] **Step 2.5: 实现——`src/obj/obj_list.c/.h`**（下列函数整体替换；头文件声明同步签名）
+- [x] **Step 2.5: 实现——`src/obj/obj_list.c/.h`**（下列函数整体替换；头文件声明同步签名）
 
 ```c
 // 容量倍增（Push/Insert 共用；realloc 与 GC 扫描互斥）；失败 false 且列表不变。置于 msObjListPush 之前
@@ -697,7 +697,7 @@ void msObjListReverse(MsVM* vm, MsObjList* list);
 MsListSortResult msObjListSort(MsVM* vm, MsObjList* list);
 ```
 
-- [ ] **Step 2.6: 实现——`src/obj/obj_map.c/.h`、`obj_set.c/.h`**
+- [x] **Step 2.6: 实现——`src/obj/obj_map.c/.h`、`obj_set.c/.h`**
 
 `msMapRehash` 加 `vm` 首参：`calloc` 成功后 `gcWriteBarrierLock(vm);`（T027：槽数组搬迁与 seq 链走查互斥），
 `m->version++` 后 `gcWriteBarrierUnlock(vm);` 再 `return true`。`msMapEnsureRoom`（:206）与 `msObjMapPut`（:251）
@@ -770,7 +770,7 @@ MsMapOp msObjSetRemove(MsVM* vm, MsObjSet* st, const MsValue* v);
 void msObjSetClear(MsVM* vm, MsObjSet* st);
 ```
 
-- [ ] **Step 2.7: 实现——其余挂点**（均为机械替换；行号为基线）
+- [x] **Step 2.7: 实现——其余挂点**（均为机械替换；行号为基线）
 
 | 位置 | 改动 |
 |------|------|
@@ -839,7 +839,7 @@ TEST(barrierCardMark) {  // 白盒：young 伪对象 + perm 宿主 → 卡置位
 `fullKeepsCardsConsistent` 的 `msWriteBarrier(&vm, &permHost->head, msValueObj(&youngVal->head));` 改为
 `MsValue cardSlot = msValueNil(); msWriteBarrier(&vm, &permHost->head, &cardSlot, msValueObj(&youngVal->head));`。
 
-- [ ] **Step 2.8: 跑测通过**
+- [x] **Step 2.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|obj_list|obj_map|builtins" --output-on-failure`
 Expected: 全部 PASS（`gc_mark` 7 用例 = Task 1 的 5 个 + 本任务 2 个）
@@ -847,13 +847,13 @@ Expected: 全部 PASS（`gc_mark` 7 用例 = Task 1 的 5 个 + 本任务 2 个�
 （实现期修正：`msObjListSort` 内层循环须"失败即停"——上方代码已含；回归断言落在 `tests/unit/test_obj_list.c`
 的 `listSortStableAndTyped`：混型 list 排序须返回 `MS_LIST_SORT_TYPE` 且原序保持。）
 
-- [ ] **Step 2.9: 全量回归 + 提交**
+- [x] **Step 2.9: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: `100% tests passed, 0 tests failed out of 197`（行为等价重构：无新测试程序）
 Commit: `♻️ refactor(gc): barrier performs the write; deletion barrier and structural lock seams`
 
-- [ ] **Step 2.10: 审查后返工**（Task 2 两段审查通过的后续提交；`gc.h` 注释的最终措辞已并入 Step 2.3/2.4）
+- [x] **Step 2.10: 审查后返工**（Task 2 两段审查通过的后续提交；`gc.h` 注释的最终措辞已并入 Step 2.3/2.4）
 
 返工 ①（已完成，提交 `🔧 fix(gc): must-check lock acquisition; barrier contract comments and sort regression assertion`）：
 注释修正（`shape.c`、`dunder.c`、`obj_list.h` 的"T026 写屏障"标签 → "T027 混合写屏障（执行写入）"；`dunder.c` 新槽路径补
@@ -893,7 +893,7 @@ old 块获得地址有序 free-list；`gcSweepBegin/Step/Finalize` 骨架（本�
   （`gcScanRemembered` 跳过空闲节点）、`CMakeLists.txt`
 - Test: `tests/unit/test_gc_mark.c`（+2 用例）
 
-- [ ] **Step 3.1: 写失败测试**（头文件追加 `#include "gc/gc_sweep.h"`；用例表追加 `freeListReuseAfterSweep, sweepReleasesDeadLarge`）
+- [x] **Step 3.1: 写失败测试**（头文件追加 `#include "gc/gc_sweep.h"`；用例表追加 `freeListReuseAfterSweep, sweepReleasesDeadLarge`）
 
 ```c
 // old 块直构 list 载荷（白盒：绕过 young 路由，确定性落在 old 链）
@@ -960,12 +960,12 @@ TEST(sweepReleasesDeadLarge) {  // 死 large 块：清扫摘链入待释放表�
 }
 ```
 
-- [ ] **Step 3.2: 确认失败**
+- [x] **Step 3.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String -Pattern "error" | Select-Object -First 8`
 Expected: 编译错误 `cannot open include file: 'gc/gc_sweep.h'`
 
-- [ ] **Step 3.3: 实现——并发基础设施 `src/gc/gc_mark.h/.c`（新建；本任务只含锁与分配，Task 4/5 追加）**
+- [x] **Step 3.3: 实现——并发基础设施 `src/gc/gc_mark.h/.c`（新建；本任务只含锁与分配，Task 4/5 追加）**
 
 `src/obj/obj.h`（`MS_OBJ_FORWARDED` 之后）追加：
 
@@ -1110,7 +1110,7 @@ void gcConcurrentFree(GcHeap* heap) {  // gcHeapFree 首步：先停线程再释
 }
 ```
 
-- [ ] **Step 3.4: 实现——`src/gc/gc_sweep.c`（新建；本任务含 old/large 块与 finalize）**
+- [x] **Step 3.4: 实现——`src/gc/gc_sweep.c`（新建；本任务含 old/large 块与 finalize）**
 
 ```c
 // sweep 实现（T027，23-gc §4 阶段 4；spec §7）
@@ -1358,7 +1358,7 @@ void gcSealTailResidual(GcHeap* heap) {
 }
 ```
 
-- [ ] **Step 3.5: 实现——`src/gc/gc_old.h/.c`**
+- [x] **Step 3.5: 实现——`src/gc/gc_old.h/.c`**
 
 `gc_old.h`：`GcBlock` 的 `bool live;` 行删除延至 Task 4（T026 疏散代码仍引用）；在 `bool perm;` 之后追加：
 
@@ -1478,7 +1478,7 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
 `gc_old.c` 追加 `#include "gc/gc_sweep.h"`、`#include "gc/gc_mark.h"`。
 （Task 4 返工后 `gcOldAlloc` 与 `gcLargeAlloc` 在 `gcUnlockIfActive` 之前各多一行 `gcBornOldNote(vm, obj->size);`——见 Step 4.10 第 2 项。）
 
-- [ ] **Step 3.6: 实现——空闲节点跳过与生命周期**
+- [x] **Step 3.6: 实现——空闲节点跳过与生命周期**
 
 - `src/gc/gc.c`：`#include "gc/gc_mark.h"`；`blocksFreeData` 的常规块走查循环体首行加
   `if (obj->flags & MS_OBJ_FREE) { continue; }  // T027 空闲节点非对象（段首 size 覆盖整段）`；
@@ -1497,24 +1497,24 @@ MsObj* gcPermAlloc(MsVM* vm, MsObjType type, size_t size) {
 - 字段改名（Task 1 按 `deadLarge*` 落地）：`gc.h`/`gc.c` 的 `deadLarge/deadLargeCount/deadLargeCap` →
   `releasedBlocks/releasedCount/releasedCap`（语义扩展：死 large 块与整块空闲的常规块都入此表，finalize 统一释放）。
 
-- [ ] **Step 3.7: CMake**（`target_sources(ms_gc PRIVATE src/gc/gc_stats.c)` 行之后）
+- [x] **Step 3.7: CMake**（`target_sources(ms_gc PRIVATE src/gc/gc_stats.c)` 行之后）
 
 ```cmake
 target_sources(ms_gc PRIVATE src/gc/gc_mark.c)   # T027：GC 锁与并发基础设施
 target_sources(ms_gc PRIVATE src/gc/gc_sweep.c)  # T027：块清扫 / free-list / finalize
 ```
 
-- [ ] **Step 3.8: 跑测通过**
+- [x] **Step 3.8: 跑测通过**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
 Expected: `gc_mark` 9 用例 PASS（Task 1 的 5 + Task 2 的 2 + 本任务 2）；`gc_young`/`gc_basic` PASS（分配器改造后 T026 断言不变）
 
-- [ ] **Step 3.9: 全量回归 + 提交**
+- [x] **Step 3.9: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): old block free-list allocator and per-block sweep`
 
-- [ ] **Step 3.10: 审查后返工**（Task 3 两段审查后的提交；最终代码已并入上方 Step 3.3-3.6 的代码块，此处只列范围）
+- [x] **Step 3.10: 审查后返工**（Task 3 两段审查后的提交；最终代码已并入上方 Step 3.3-3.6 的代码块，此处只列范围）
 
 质量审查在仓库外做了可执行复现，证实了一个 Critical：free-list 非分裂整取留下 **16B 孤儿残隙**——段长与请求皆 16 的倍数，
 余量恰 16B，放不下 24B 的节点头；若只授予请求尺寸，这 16B 既非对象也非空闲节点，按 `obj->size` 步进的走查在此读到
@@ -1829,7 +1829,7 @@ Commit: `🐛 fix(gc): sealing a tail pending in the sweep window does not doubl
   `src/plat/plat_thread.h/.c`（`platThreadId`：GC 锁重入判定）
 - Test: `tests/unit/test_gc_mark.c`（+11：Step 4.0 的 1 + Step 4.1 的 6 + Step 4.10 的 4）、`tests/unit/test_gc_young.c`（迁移）
 
-- [ ] **Step 4.0: Task 3 审查遗留**（三项小改动，随 Step 4.1 的测试一并提交落地）
+- [x] **Step 4.0: Task 3 审查遗留**（三项小改动，随 Step 4.1 的测试一并提交落地）
 
 (a) `src/gc/gc_sweep.c` `gcSealTailResidual` 守卫注释：`sweepRegular 重建其 free-list 后会自行入链` →
     `sweepRegular 重建后（若有空闲段）自行入链`——`freeBytes == 0` 时正确地不入链，无损失
@@ -1862,7 +1862,7 @@ TEST(sealAfterSweepLinksOnce) {  // old 链已扫完、尚未 finalize：封口�
 `gcLargeAlloc` 追加之前 P 必已被封口（`bump = limit`），故 P 扫后要么有空闲段（已在链上，封口走接链尾分支）要么无余量
 （no-op）。无需用例，结论不变。）
 
-- [ ] **Step 4.1: 写失败测试**（`test_gc_mark.c`；所需头文件 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、`obj/obj_list.h`
+- [x] **Step 4.1: 写失败测试**（`test_gc_mark.c`；所需头文件 `gc/gc_mark.h`、`gc/gc_old.h`、`gc/gc_young.h`、`obj/obj_list.h`
   Task 3 已 include，无需追加；用例表追加 `tricolorInvariant, validateMarksMidCycle, youngToOldEdgeCovered, promotedCopyKeepsGrantedSize,
   bornDuringMarkNotSwept, automaticMajorViaSafepoint`）
 
@@ -2048,12 +2048,12 @@ TEST(automaticMajorViaSafepoint) {  // pacer：oldActive ≥ heapGoal → 安全
 }
 ```
 
-- [ ] **Step 4.2: 确认失败**
+- [x] **Step 4.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String -Pattern "error" | Select-Object -First 8`
 Expected: 编译错误（`gcMajorStart`/`gcMajorFinishMark`/`gcDebugValidateMarks`/`gcSetGcThreadEnabled` 未声明）
 
-- [ ] **Step 4.3: 实现——`gc_mark.h` 接口与 `src/gc/gc.c`**
+- [x] **Step 4.3: 实现——`gc_mark.h` 接口与 `src/gc/gc.c`**
 
 `gc_mark.h`（`gcConcurrentFree` 声明之后追加）：
 
@@ -2119,7 +2119,7 @@ bool msVmAllocGuard(MsVM* vm) {
 ```
   文件头 `#include "gc/gc_sweep.h"`。
 
-- [ ] **Step 4.4: 实现——`src/gc/gc_mark.c`**（Task 3 版本之上：头文件与下列函数；线程相关 `gcThreadMain` 归 Task 5）
+- [x] **Step 4.4: 实现——`src/gc/gc_mark.c`**（Task 3 版本之上：头文件与下列函数；线程相关 `gcThreadMain` 归 Task 5）
 
 追加 include：`<math.h>`、`"gc/gc_old.h"`、`"gc/gc_sweep.h"`、`"gc/gc_stats.h"`、`"obj/obj_func.h"`、`"plat/plat_time.h"`；
 追加宏 `GC_ASSIST_MAX_OBJECTS 256`（单次 assist 对象数上限）、`GC_MARK_BATCH 256`（每步对象数上限）、
@@ -2459,7 +2459,7 @@ int32_t gcDebugValidateMarks(MsVM* vm) {
 }
 ```
 
-- [ ] **Step 4.5: 实现——`src/gc/gc_young.c`**（追加 `#include "gc/gc_mark.h"`、`"gc/gc_sweep.h"`）
+- [x] **Step 4.5: 实现——`src/gc/gc_young.c`**（追加 `#include "gc/gc_mark.h"`、`"gc/gc_sweep.h"`）
 
 (a) `gcCopyOf`（:40-74；授予尺寸保留 `dest->size = granted` 已随 Task 3 返工落地，勿删）：`promote` 去掉 `heap->fullEvac ||`；入口断言改 `MS_ASSERT(gcIsYoung(heap, src));`；
 `dest->flags` 一行改为（晋升副本的诞生色：MARKING 期即黑——构造直填豁免，spec §5）：
@@ -2561,7 +2561,7 @@ void gcSafepoint(MsVM* vm) {
 }
 ```
 
-- [ ] **Step 4.6: 实现——slab 按 arena 清扫、perm/slab 清扫步、统计行、字段清理**
+- [x] **Step 4.6: 实现——slab 按 arena 清扫、perm/slab 清扫步、统计行、字段清理**
 
 `src/obj/slab.h/.c`：`msSlabSweep` 替换为按 arena（调用方持 GC 锁）：
 
@@ -2638,7 +2638,7 @@ perm 清位步会走查 perm 链：`gc_old.c` 的 `gcPermAlloc` 追加新块须�
               (unsigned long long)vm->heap->majorLiveBytes);
 ```
 
-- [ ] **Step 4.7: T026 单测迁移**（`tests/unit/test_gc_young.c`；头文件追加 `gc/gc_mark.h`、`gc/gc_sweep.h`）
+- [x] **Step 4.7: T026 单测迁移**（`tests/unit/test_gc_young.c`；头文件追加 `gc/gc_mark.h`、`gc/gc_sweep.h`）
 
 (a) `fullEvacReclaimsOldGarbage`（:369-419）整体替换，`main` 表中同名项改为 `majorSweepReclaimsOldGarbage`：
 
@@ -2762,17 +2762,17 @@ TEST(heapGoalTriggersPendingFull) {  // oldActive ≥ heapGoal：guard 置 gcPen
 (d) 注释适配（不改断言）：文件内 "full 疏散" 相关注释改为"同步 major"；`:367` 分节注释改
 `// ---- 整堆回收（T027 起：minor + 同步标记-清扫 major）----`；`test_gc_basic.c:234` 注释中"疏散式 full"改"同步 full"。
 
-- [ ] **Step 4.8: 跑测通过**
+- [x] **Step 4.8: 跑测通过**
 
 Run: `cmake --build build; ctest --test-dir build -R "gc_mark|gc_young|gc_basic" --output-on-failure`
 Expected: `gc_mark` 23 用例 PASS（Task 3 的 16 + Step 4.0 的 1 + 本任务 6）；`gc_young` 20 用例 PASS；`gc_basic` 14 用例 PASS
 
-- [ ] **Step 4.9: 全量回归 + 提交**
+- [x] **Step 4.9: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → `100% tests passed, 0 tests failed out of 197`
 Commit: `✨ feat(gc): synchronous mark-sweep major replacing evacuating full GC`
 
-- [ ] **Step 4.10: 审查后返工**（spec ✅ / 质量 With fixes；最终代码已并入上方对应代码块，此处列范围）
+- [x] **Step 4.10: 审查后返工**（spec ✅ / 质量 With fixes；最终代码已并入上方对应代码块，此处列范围）
 
 1. **`heapGoal` 初值 = `MS_GC_FULL_FLOOR`**（用户裁决）。计划在守卫里写的 `heap->conc == NULL ||` 本意是"无并发基础设施时
    视阶段为 OFF"，却写成了无条件置 pending——每个 VM 的首个安全点必跑一轮 major（空堆微秒级；Task 5 起还会在那里创建
@@ -2920,7 +2920,7 @@ Commit: `🐛 fix(gc): heap goal starts at the floor, assist debt on every old a
 自报偏离 `obj_list.c` 扩容后新槽位置 nil + 回归用例 `reservedSlotsStartNil`：独立探针实验证实旧代码在整套件里
 **恰一次**读到未初始化槽位（就在屏障用例自身），168 个脚本 fixture × 3 配置的生产路径零命中——判"越界但可接受，不应回退"。
 
-- [ ] **Step 4.11: 第二轮返工——屏障槽位契约**（质量审查主项：全部 21 处屏障调用点的"过期槽位"审计）
+- [x] **Step 4.11: 第二轮返工——屏障槽位契约**（质量审查主项：全部 21 处屏障调用点的"过期槽位"审计）
 
 **契约**：混合写屏障慢路径执行 `gcShade(heap, *slot)`（Yuasa），会**解引用**槽位里的旧值。因此传入屏障的槽位在调用时刻
 须持有 nil 或当前有效的对象引用。审计结论：暴露面不在界内/链上的槽（它们被扫描保活，不可能过期），而恰在三类
@@ -2980,7 +2980,7 @@ U1 断言中止——均经 spec 复审独立复现。复审裁定：L1/L2/U1/Re
 (4) 质量审查的 Important（既有代码）：OP_YIELD 快照写入面（栈 `realloc`+`memcpy`、`co->links`/`co->parked` 的 push）未持锁——
 即 Step 5.6，已跟踪。
 
-- [ ] **Step 4.12: 追加修复——Release-only 偶发崩溃（Task 4 引入的崩溃面 + 既存的测试缺陷）**
+- [x] **Step 4.12: 追加修复——Release-only 偶发崩溃（Task 4 引入的崩溃面 + 既存的测试缺陷）**
 
 Task 5 返工的 spec 复审员在 MinSizeRel（NDEBUG）下跑全量时遇到 `gc_basic` SEGFAULT（`permanentSurvives`），归因为"T026 遗留、
 不构成合规问题"。控制者未采信——它只回溯到 Task 4 完成，没有验证基线，"Task 5 之前就有"不等于"T027 之前就有"——派独立诊断
@@ -3028,7 +3028,7 @@ Commit: `🐛 fix(tests): register iterator markFn in every gc test using TestNo
   诞生色、绊线 `msSlabChunkInUse`）、`src/vm/vm.c`（OP_YIELD）
 - Test: `tests/unit/test_gc_mark.c`（+6：Step 5.0 的 1 + Step 5.1 的 5）
 
-- [ ] **Step 5.0: 屏障槽位绊线**（Task 4 审计遗留；先于 GC 线程接入落地——并发压测期的诊断武器）
+- [x] **Step 5.0: 屏障槽位绊线**（Task 4 审计遗留；先于 GC 线程接入落地——并发压测期的诊断武器）
 
 Task 4 审计确立的**屏障槽位契约**（spec §4）：传入屏障的槽位在调用时刻须持有 nil 或当前有效的对象引用；过期指针的唯一
 解引用入口就是屏障慢路径的 Yuasa 读。契约靠纪律维持，需要一个**免解引**的 Debug 绊线把违例钉在出事点——判断过期指针
@@ -3067,7 +3067,7 @@ Task 4 关闭时转入的三项卫生（随 Step 5.0 的提交落地）：
 - (3) 在扫描驱动 `gcMarkStepLocked` 的注释里钉住前提：`// 一次 markFn 调用（单对象完整走查）在一次持锁内完成、中途不释放——
   //  map 的 seq 链摘除与墓碑载荷清空的无锁改动（obj_map.c）依赖此前提`
 
-- [ ] **Step 5.1: 写失败测试**（用例表追加 `concurrentCycleKeepsGraph, deletionBarrierKeepsOldValue,
+- [x] **Step 5.1: 写失败测试**（用例表追加 `concurrentCycleKeepsGraph, deletionBarrierKeepsOldValue,
   mutatorAssistQuota, stwDurationsReported, bornDuringSweepNotSwept`；头文件追加 `#include "obj/obj_func.h"`、`#include "obj/slab.h"`）
 
 ```c
@@ -3223,12 +3223,12 @@ TEST(bornDuringSweepNotSwept) {  // SWEEPING 期诞生：old 对象白（清扫�
 }
 ```
 
-- [ ] **Step 5.2: 确认失败**
+- [x] **Step 5.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String -Pattern "error" | Select-Object -First 8`
 Expected: 编译错误（`GcConcurrent` 无 `threadHold` 成员）
 
-- [ ] **Step 5.3: 实现——GC 线程（`src/gc/gc_mark.c/.h`）**
+- [x] **Step 5.3: 实现——GC 线程（`src/gc/gc_mark.c/.h`）**
 
 `gc_mark.h` `GcConcurrent` 追加 `bool threadHold;  // 测试手段：置位则 GC 线程仅休眠（mutator 独自分摊/驱动清扫）`。
 `gc_mark.c`：删除 Task 4 的 `gcThreadStart` 桩，替换为：
@@ -3289,7 +3289,7 @@ static void gcThreadStart(MsVM* vm) {
 "尚待清扫的快照尾块"封口时**不**入 `partialBlocks`（先入链会被 `sweepRegular` 再次入链而成环，`gcFreeListTake` 活锁）——
 窗口内该余量暂不可分配，由清扫后的重建入链恰一次。
 
-- [ ] **Step 5.4: 实现——slab arena epoch 与分配锁**
+- [x] **Step 5.4: 实现——slab arena epoch 与分配锁**
 
 `gc.h`：`GcSlabArena` 追加 `ms_u64 seq;  // 创建序号（本周期清扫范围快照的判据）`、
 `ms_u64 sweptCycle;  // 最近清扫所属周期号（slab 诞生色判据）`；`GcHeap` 追加 `ms_u64 slabSeq;  // arena 序号发号器`、
@@ -3359,7 +3359,7 @@ MsObj* msSlabAlloc(struct MsVM* vm, MsObjType type, size_t size) {
 
 `gcBornOldNote` 的调用由 Task 4 落在 `msSlabAlloc` 内（解锁之后）；本次替换把它移到解锁之前。
 
-- [ ] **Step 5.5: 实现——slab 清扫范围快照（`gc_sweep.c`）**
+- [x] **Step 5.5: 实现——slab 清扫范围快照（`gc_sweep.c`）**
 
 `gcSweepBegin` 追加：`for (int p = 0; p < MS_SLAB_COUNT; p++) { heap->sweepArenaEnd[p] = heap->slabArenaTail[p] != NULL ?
 heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为（快照之后新建的 arena 不属本周期）：
@@ -3370,7 +3370,7 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
           heap->sweepArena->seq > heap->sweepArenaEnd[heap->sweepPool])) {
 ```
 
-- [ ] **Step 5.6: 实现——协程 YIELD 快照锁（`src/vm/vm.c` OP_YIELD，:2883-2917）**
+- [x] **Step 5.6: 实现——协程 YIELD 快照锁（`src/vm/vm.c` OP_YIELD，:2883-2917）**
 
 `MsObjCoroutine* co = ...; int32_t count = ...;` 之后、`if (count > co->stackCap) {` 之前加：
 
@@ -3391,13 +3391,13 @@ heap->slabArenaTail[p]->seq : 0; }`；`gcSweepStep` 的 slab 跳池条件改为�
 （RESUME 仅读取 `co->stack`，无需锁。锁区间内的 `MS_ARRAY_PUSH`（realloc）与 `gcCardMark` 均不取锁；即使区间内
 出现屏障调用，Task 4 的可重入 GC 锁也使其不会自死锁——Task 2 审查建议的"持锁期间调屏障"Debug 断言因此不再需要。）
 
-- [ ] **Step 5.7: 跑测通过**
+- [x] **Step 5.7: 跑测通过**
 
 Run: `cmake --build build; build\tests\test_gc_mark.exe`（直接跑 10 遍观察并发用例稳定性）;
 `ctest --test-dir build -R "gc_mark|gc_young|gc_basic|generator|exceptions" --output-on-failure`
 Expected: `gc_mark` 33 用例全部 PASS，重复 10 遍无偶发失败
 
-- [ ] **Step 5.8: 三配置回归 + 提交**
+- [x] **Step 5.8: 三配置回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → 197 全绿；
 `$env:MS_GC_YOUNG_KB='4'; ctest --test-dir build --output-on-failure; $env:MS_GC_YOUNG_KB=''` → 全绿；
@@ -3409,7 +3409,7 @@ mutator 的加/解锁把 owner 记账改写为 0，醒后 `gcUnlock` 必挂断�
 + 独立压力实验（三配置、≈25 万检查点）+ 两处 bug 注入（去掉封口守卫 → `gcFreeListTake` 活锁；去掉 slab 快照跳过 → 有根
 chunk 被回收，6/6 检出）均通过。唯一 Important 是测试债，即下项。
 
-- [ ] **Step 5.9: 审查后返工——核心交错的确定性用例**
+- [x] **Step 5.9: 审查后返工——核心交错的确定性用例**
 
 质量审查指出："GC 线程自行排空 → 握手 STW#2 → **并发清扫期间 mutator 分配**"没有被已提交用例确定性钉住，而它是本任务
 风险最高的交错。控制者的初版设计经审查员实验推翻（小堆上 GC 线程在 mutator 第一批分配内就扫完置 `SWEEP_DONE`，交错退化为
@@ -3640,7 +3640,7 @@ fixture 可声明逐键注入的环境变量（`MS_FORCE_GC`、`MS_GC_FULL_FLOOR
 - Modify: `tools/test_runner.c`、`run_tests.py`、`tests/unit/test_runner_selftest.c`、`tests/unit/test_run_tests.py`
 - Create: `tests/fixtures/gc/env_sidecar.ms` + `.out` + `.env`（端到端：注入 `MS_VM_STATS=1` 之类可见变量）
 
-- [ ] **Step 6.1: 写失败测试**
+- [x] **Step 6.1: 写失败测试**
 
 `tests/unit/test_run_tests.py` 追加（`make_case_tree` 内 `full` 用例追加 `(fx / "full.env").write_text("MS_GC_X=1\n# c\nMS_GC_Y=a b\n", encoding="utf-8")`）：
 
@@ -3693,12 +3693,12 @@ TEST(splitEnvLinesParses) {  // T027 .env 侧文件：KEY=VALUE 逐行切分；#
 }
 ```
 
-- [ ] **Step 6.2: 确认失败**
+- [x] **Step 6.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String "error" | Select-Object -First 5; python -m unittest tests.unit.test_run_tests 2>&1 | Select-Object -Last 6`
 Expected: C 编译错误（`splitEnvLines` 未定义）；Python `AttributeError: 'Case' object has no attribute 'env_vars'`
 
-- [ ] **Step 6.3: 实现——`tools/test_runner.c`**
+- [x] **Step 6.3: 实现——`tools/test_runner.c`**
 
 `splitArgs` 之后追加（纯函数，自测面）：
 
@@ -3740,7 +3740,7 @@ static int splitEnvLines(char* text, const char* namesOut[], const char* valuesO
 （`EnvSlot envSlots[RUNNER_MAX_ENV];`），`spawnCapture` 返回后逆序 `envRestore`；函数末尾 `free(envText)`。
 文件头注释追加一行契约说明（`.env`：每行 `KEY=VALUE`，跑后还原）。
 
-- [ ] **Step 6.4: 实现——`run_tests.py`**
+- [x] **Step 6.4: 实现——`run_tests.py`**
 
 ```python
 @dataclass
@@ -3767,7 +3767,7 @@ class Case:
 `run_case` 中 `if case.gc_stats: env["MS_VM_STATS"] = "1"` 之后追加 `env.update(case.env_vars)`。
 模块 docstring 用法段追加一行：`<case>.env 侧文件（KEY=VALUE 逐行）→ 子进程环境逐键注入（T027 GC fixture 用）`。
 
-- [ ] **Step 6.5: fixture `tests/fixtures/gc/env_sidecar.{ms,out,err,env}`**（端到端：`.env` 注入统计开关 → stderr 出现 vm 统计行）
+- [x] **Step 6.5: fixture `tests/fixtures/gc/env_sidecar.{ms,out,err,env}`**（端到端：`.env` 注入统计开关 → stderr 出现 vm 统计行）
 
 ```
 env_sidecar.ms:   // .env 侧文件：注入 MS_VM_STATS → stderr 出现 VM 统计行（T027 跑器契约）
@@ -3779,12 +3779,12 @@ env_sidecar.env:  MS_VM_STATS=1
 
 （四个文件均以换行结尾；`.err` 为子串针。）
 
-- [ ] **Step 6.6: 跑测通过**
+- [x] **Step 6.6: 跑测通过**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "runner_selftest|env_sidecar" --output-on-failure; python -m unittest tests.unit.test_run_tests 2>&1 | Select-Object -Last 4`
 Expected: C 自测 PASS（含新用例）；`fixture_gc_env_sidecar` PASS；Python `OK`
 
-- [ ] **Step 6.7: 全量回归 + 提交**
+- [x] **Step 6.7: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → `198` 全绿
 Commit: `🧪 test(runner): per-case .env sidecar for GC fixture environment`
@@ -3796,7 +3796,7 @@ Python 19 测试 OK）+ 卫生 `2f721ef79`（`splitEnvLines` 跳过键长 ≥ 32
 对齐——计划原文自相矛盾）、`.mscache` 提前返回分支的 `free(envText)`、`.env` 在 `.gcstats` 之后生效。已知残留分歧（与既有
 `.args` 的分歧同构，接受）：ASCII vs Unicode 空白；16 键上限；Python 侧无 32 字符键名上限。**Task 6 关闭。**
 
-- [ ] **Step 6.8: 审查后追加——`.gcstats` 阈值断言（Task 9 两段审查的 Important）**
+- [x] **Step 6.8: 审查后追加——`.gcstats` 阈值断言（Task 9 两段审查的 Important）**
 
 Task 9 的 fixture `major_cycle` 的 `.err` 针串 `gc: major=` 在 `major=0` 的统计行里也命中：去掉 `.env` 后 fixture 仍 PASS——ctest
 守护的是"统计行被打印"而非"并发 major 已触发"，失败模式是静默降级（`.env` 管路或 pacer 回归时 CI 依然绿）。纯子串无解
@@ -3841,7 +3841,7 @@ Commit: `🧪 test(runner): major-cycle threshold in .gcstats sidecar; seal majo
 - Modify: `src/gc/gc_mark.c`（STW#2 调清理）、`src/gc/gc_young.c`（minor 调修正）、`src/obj/slab.c/.h`（池类 + 遍历接口）、
   `src/vm/builtins.c`、`value.c`、`vm.c`（`methodRefLookup`）、`vm/vm.h`、`CMakeLists.txt`、`tests/CMakeLists.txt`
 
-- [ ] **Step 7.1: 写失败测试**（`tests/unit/test_gc_weakref.c` 新建；`tests/CMakeLists.txt` 追加
+- [x] **Step 7.1: 写失败测试**（`tests/unit/test_gc_weakref.c` 新建；`tests/CMakeLists.txt` 追加
   `ms_add_test(gc_weakref ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T027：WeakRef`）
 
 ```c
@@ -3964,12 +3964,12 @@ TEST(weakrefArgErrors) {  // WeakRef(非对象) → TypeError；type(w) 为 "wea
 （`main` 用例表：`weakrefAliveWhileReferenced, weakrefClearedAfterMajor, weakrefYoungTargetFollowsMinor, weakrefScript,
 weakrefArgErrors`，模式同 `test_gc_mark.c`。）
 
-- [ ] **Step 7.2: 确认失败**
+- [x] **Step 7.2: 确认失败**
 
 Run: `cmake --preset debug; cmake --build build 2>&1 | Select-String "error" | Select-Object -First 5`
 Expected: 编译错误 `cannot open include file: 'gc/weakref.h'`
 
-- [ ] **Step 7.3: 实现——`src/gc/weakref.h/.c`（新建）**
+- [x] **Step 7.3: 实现——`src/gc/weakref.h/.c`（新建）**
 
 ```c
 // WeakRef（T027，22 §8、23 §7、10 §1）：弱引用节点居 WEAKREF slab 池（不移动）；
@@ -4038,7 +4038,7 @@ void gcWeakClearDead(MsVM* vm) {
 }
 ```
 
-- [ ] **Step 7.4: 实现——接线**
+- [x] **Step 7.4: 实现——接线**
 
 `src/gc/gc.h`：`MsSlabPool` 枚举在 `MS_SLAB_LIST_ITER` 之后追加 `MS_SLAB_WEAKREF,  // sizeof(MsObjWeak)`。
 `src/obj/slab.h/.c`：声明并实现遍历接口；注册表追加 `{MS_OBJ_WEAKREF, sizeof(MsObjWeak), MS_SLAB_WEAKREF}`
@@ -4134,7 +4134,7 @@ bool msWeakrefMethodLookup(const char* name, int32_t len, MsMethodRef* out) {
 - `CMakeLists.txt`：`target_sources(ms_gc PRIVATE src/gc/weakref.c)  # T027：WeakRef（弱表走查/清理）`；
   `target_sources(ms_vm PRIVATE src/vm/weakref_methods.c)  # T027：WeakRef.get()`。
 
-- [ ] **Step 7.5: fixture `tests/fixtures/gc/weakref.{ms,out,env}`**（任务书 §5.2；`.out` 经实跑核对后落盘）
+- [x] **Step 7.5: fixture `tests/fixtures/gc/weakref.{ms,out,env}`**（任务书 §5.2；`.out` 经实跑核对后落盘）
 
 ```
 weakref.ms:   // WeakRef：存活期 get() 为原对象；断强引用 + 强制 full 后 get() 为 nil（T027 §5.2）
@@ -4149,12 +4149,12 @@ weakref.out:  true
 weakref.env:  MS_FORCE_GC=1
 ```
 
-- [ ] **Step 7.6: 跑测通过**
+- [x] **Step 7.6: 跑测通过**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "gc_weakref|weakref|env_sidecar|builtins" --output-on-failure`
 Expected: `gc_weakref` 5 用例 PASS；`fixture_gc_weakref` PASS；其余 PASS
 
-- [ ] **Step 7.7: 全量回归 + 提交**
+- [x] **Step 7.7: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → `200` 全绿（196 基线 + gc_mark + env_sidecar + gc_weakref + weakref）
 Commit: `✨ feat(gc): WeakRef builtin with minor/major weak table clearing`
@@ -4165,7 +4165,7 @@ SWEEPING 期分配、`get()` 复活）验证无误清、无悬垂：`weakClear` 
 MARK 位无清位者——"weakClear 时未清 ⇒ 整周期不回收"，`get()` 永不返回已回收对象；位置**不可**移入 SWEEPING 摊销
 （会与 `get()` 复活竞态：返回未置色的将死对象 → 无处置色 → 被扫）。200/200）。
 
-- [ ] **Step 7.8: 审查后返工——真线程弱表用例 + 注释**
+- [x] **Step 7.8: 审查后返工——真线程弱表用例 + 注释**
 
 质量审查的唯一 Important：并发交错路径（MARKING 期建的弱引用在 STW#2 清理、浮动垃圾留到下一周期、`get()` 复活、
 SWEEPING 期建弱引用）没有回归用例——现有 5 个用例里 4 个关了线程，`weakrefScript` 的 GC 线程只旁观。
@@ -4283,7 +4283,7 @@ Commit: `🧪 test(gc): real-thread weakref clearing across marking, floating ga
 - Create: `src/gc/handles.h/.c`
 - Modify: `src/gc/gc.h`（字段）、`gc.c`（init/free/roots）、`CMakeLists.txt`、`tests/unit/test_gc_mark.c`
 
-- [ ] **Step 8.1: 写失败测试**（`test_gc_mark.c` 头文件追加 `gc/handles.h`；用例表追加 `handleRootSurvivesFull, handleUnrootReleases`）
+- [x] **Step 8.1: 写失败测试**（`test_gc_mark.c` 头文件追加 `gc/handles.h`；用例表追加 `handleRootSurvivesFull, handleUnrootReleases`）
 
 ```c
 TEST(handleRootSurvivesFull) {  // 仅 handle 引用的对象跨 full GC（含 minor 移动）可达；取值恒为现址
@@ -4331,12 +4331,12 @@ TEST(handleUnrootReleases) {  // 解除后无其他引用 → 回收；空位复
 }
 ```
 
-- [ ] **Step 8.2: 确认失败**
+- [x] **Step 8.2: 确认失败**
 
 Run: `cmake --build build 2>&1 | Select-String "error" | Select-Object -First 5`
 Expected: 编译错误 `cannot open include file: 'gc/handles.h'`
 
-- [ ] **Step 8.3: 实现——`src/gc/handles.h/.c`（新建）**
+- [x] **Step 8.3: 实现——`src/gc/handles.h/.c`（新建）**
 
 ```c
 // Handle 注册表（T027，25 §4 前置）：C API 的稳定根槽——GC 扫描为 root，对象移动由 FORWARD 模式原地修正。
@@ -4397,14 +4397,14 @@ int32_t gcHandleCount(const GcHeap* heap) {
 }
 ```
 
-- [ ] **Step 8.4: 实现——接线**
+- [x] **Step 8.4: 实现——接线**
 
 `gc.h` `GcHeap` 追加：`MsValue* handles; int32_t handleCount, handleCap; int32_t* handleFree; int32_t handleFreeCount,
 handleFreeCap;  // T027 handle 注册表（槽 + 空位栈）`；`gc.c` `gcHeapInit` 置 NULL/0，`gcHeapFree` 释放两数组；
   `gcMarkRoots` 末尾加 `gcMarkValueRange(vm, heap->handles, heap->handleCount);  // T027：handle 注册表（root）`
   （`gcMarkValueRange` 对 count ≤ 0 安全）；`CMakeLists.txt` `target_sources(ms_gc PRIVATE src/gc/handles.c)`。
 
-- [ ] **Step 8.5: 跑测通过 + 全量回归 + 提交**
+- [x] **Step 8.5: 跑测通过 + 全量回归 + 提交**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R gc_mark --output-on-failure; ctest --test-dir build --output-on-failure`
 Expected: `gc_mark` 36 用例 PASS；全量 `200` 全绿
@@ -4427,7 +4427,7 @@ Commit: `✨ feat(gc): handle registry as GC root (C API prerequisite)`
 
 **Files:** Create `tests/fixtures/gc/major_cycle.{ms,out,err,env,gcstats,timeout}`
 
-- [ ] **Step 9.1: 写用例与期望**（期望值由独立 Python 模型算出：遍历同一算法统计非 nil 元素数与校验和；
+- [x] **Step 9.1: 写用例与期望**（期望值由独立 Python 模型算出：遍历同一算法统计非 nil 元素数与校验和；
   实跑输出须逐行相等，不等即实现或模型有误，须查因而非改 golden）
 
 ```
@@ -4471,13 +4471,13 @@ major_cycle.gcstats:  （空文件）
 major_cycle.timeout:  30
 ```
 
-- [ ] **Step 9.2: 实跑核对**
+- [x] **Step 9.2: 实跑核对**
 
 Run: `build\ms.exe tests\fixtures\gc\major_cycle.ms`（期望 stdout 三行同上）；`$env:MS_VM_STATS='1'; $env:MS_GC_FULL_FLOOR='65536'; build\ms.exe tests\fixtures\gc\major_cycle.ms 2>&1 | Select-String "gc:"; $env:MS_VM_STATS=''; $env:MS_GC_FULL_FLOOR=''`
 Expected: 输出逐行相等；stderr 含 `gc: minor=... major=N`（N ≥ 2）与 `gc: major=N stw1 p50=...`、`gc: major assist=...`
 （记录实测 stw1/stw2 的 p50/p99 到任务文档 DoD 证据）
 
-- [ ] **Step 9.3: 跑测通过 + 提交**
+- [x] **Step 9.3: 跑测通过 + 提交**
 
 Run: `ctest --test-dir build -R "major_cycle|gc_" --output-on-failure` → PASS
 Commit: `🧪 test(fixtures/gc): major cycle churn fixture with pacer floor env and stats needle`
@@ -4502,9 +4502,9 @@ Commit: `🧪 test(fixtures/gc): major cycle churn fixture with pacer floor env 
 且不得崩溃或出现 sanitizer 报告。生成器只产出类型安全、下标有守卫、输出确定性的脚本。
 
 **Files:**
-- Create: `tools/fuzz_gc.py`、`tests/unit/test_fuzz_gc.py`、`.github/workflows/gc-nightly.yml`
+- Create: `tools/fuzz_gc.py`、`tests/unit/test_fuzz_gc.py`、`.github/workflows/mslang-cc-gc-nightly.yml`（Step 10.7 起位于 monorepo 根）
 
-- [ ] **Step 10.1: 写失败测试**（`tests/unit/test_fuzz_gc.py` 新建）
+- [x] **Step 10.1: 写失败测试**（`tests/unit/test_fuzz_gc.py` 新建）
 
 ```python
 """tools/fuzz_gc.py 单测（标准库 unittest，零依赖）。
@@ -4587,12 +4587,12 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
-- [ ] **Step 10.2: 确认失败**
+- [x] **Step 10.2: 确认失败**
 
 Run: `python -m unittest tests.unit.test_fuzz_gc 2>&1 | Select-Object -Last 5`
 Expected: 全部用例 ERROR（`FileNotFoundError`/`NoneType`：`tools/fuzz_gc.py` 不存在）
 
-- [ ] **Step 10.3: 实现——`tools/fuzz_gc.py`**（新文件，分段给出；Python 3.14、完整类型标注、`X | None`）
+- [x] **Step 10.3: 实现——`tools/fuzz_gc.py`**（新文件，分段给出；Python 3.14、完整类型标注、`X | None`）
 
 ```python
 #!/usr/bin/env python3
@@ -4979,7 +4979,7 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-- [ ] **Step 10.4: CI 夜跑 `.github/workflows/gc-nightly.yml`**（新文件；24h 压力以 CI 抽样形式落地——任务书 §6）
+- [x] **Step 10.4: CI 夜跑 `.github/workflows/mslang-cc-gc-nightly.yml`**（新文件，Step 10.7 起位于 monorepo 根；24h 压力以 CI 抽样形式落地——任务书 §6）
 
 ```yaml
 name: mslang-gc-nightly
@@ -5015,20 +5015,20 @@ ctest 会无限期等待。最小修法：`ms_add_test` 的 `set_tests_propertie
 验证：临时在任一单测里放一条恒假的 `MS_ASSERT`，`ctest -R <该测试> -VV` 须在超时后被判失败而非永久挂起
 （跑完还原并在报告中说明）。
 
-- [ ] **Step 10.5: 跑测通过**
+- [x] **Step 10.5: 跑测通过**
 
 Run: `python -m unittest tests.unit.test_fuzz_gc -v 2>&1 | Select-Object -Last 8; python tools/fuzz_gc.py --count 40 --jobs 8`
 Expected: Python `OK`（端到端用例在已构建 ms 上实跑 3 种子 × 5 配置全一致）；fuzz 摘要 `40 scripts x 5 configs, 0 failed`。
 若出现 `generated script does not compile` / `runtime error`：属生成器模板缺陷——对照报错修正模板语句（不改判据）后重跑；
 若出现 `stdout/exit differs` 或 sanitizer 报告：这是被发现的 GC 缺陷，保留 `failures/` 脚本，按系统化调试定位修复后重跑
 
-- [ ] **Step 10.6: 全量回归 + 提交**
+- [x] **Step 10.6: 全量回归 + 提交**
 
 Run: `ctest --test-dir build --output-on-failure` → `201` 全绿（196 基线 + gc_mark + gc_weakref 两个单测程序
 + env_sidecar / weakref / major_cycle 三个 fixture；本任务不新增 ctest 项）
 Commit: `🧪 test(gc): seeded random-script GC fuzzer with multi-config oracle and nightly soak`
 
-- [ ] **Step 10.7: 工作流迁移到 monorepo 根（用户裁决，2026-12-01）**
+- [x] **Step 10.7: 工作流迁移到 monorepo 根（用户裁决，2026-12-01）**
 
 质量审查核实并经控制者复核：仓库根（`study`，monorepo，42 个顶层条目）**没有 `.github/`**；全仓库的工作流都嵌在子项目
 目录下（`aicode/mslang-cc`、`aicode/minicli`、`aicode/minicli4` 各自的 `.github/workflows/ci.yml`），而 GitHub Actions 只发现
@@ -5073,7 +5073,7 @@ ASan 下发现的不一致恰是本机不可复现的，"差异长什么样"须�
 
 **Files:** Modify `docs/tasks/T027-concurrent-mark.md`、`docs/tasks/README.md`
 
-- [ ] **Step 11.1: 第二编译器门禁——本机 clang（GNU 前端 + MSVC ABI，不开 sanitizer）**
+- [x] **Step 11.1: 第二编译器门禁——本机 clang（GNU 前端 + MSVC ABI，不开 sanitizer）**
 
 **ASan 延后（用户裁决，2026-11-30）**：仓库的 sanitizer 构建（`MS_SANITIZERS`）只支持 GCC/Clang 的非 MSVC 目标，`asan` 预设的条件是
 `hostSystemName != Windows`；`clang.exe` 以 MSVC ABI 为目标时 CMake 判其为 `MSVC`，`-DMS_SANITIZERS=ON` 直接
@@ -5095,7 +5095,7 @@ Expected: 配置成功（`MS_SANITIZERS` 保持缺省 OFF）；`100% tests passe
 如实报告并给出清单，由控制者裁定——不要为了让 clang 构建通过而放宽编译选项）。若配置阶段就失败（clang 找不到 MSVC 头/库、
 `/experimental:c11atomics` 的等价旗标缺失等）：记录失败原文，以 `NEEDS_CONTEXT` 上报，不要自行改 `CMakeLists.txt`。
 
-- [ ] **Step 11.2: fuzz ≥1000 脚本（Debug MSVC 构建）**
+- [ ] **Step 11.2: fuzz ≥1000 脚本（Debug MSVC 构建）**（未执行：用户裁决跳过）
 
 先恢复 MSVC 构建（Step 11.3 的前三行），再：
 Run: `python tools/fuzz_gc.py --count 1000 --jobs 8 --timeout 300 --out C:\Users\asmlo\AppData\Local\Temp\opencode\ms_fuzz_t027`
@@ -5104,7 +5104,7 @@ Debug，8 路）：300 脚本约 12 分钟，`forcegc` 占 91%，单线程慢尾
 模板缺陷修模板；`stdout/exit differs` / 崩溃 / sanitizer 文本 → GC 缺陷，留档最小化后上报，不改 `src/`。超时项逐个单线程复核
 （诊断开关 `MS_FORCE_GC=1` 的慢尾不是缺陷；单线程复核仍超时才算失败）。
 
-- [ ] **Step 11.3: 恢复 MSVC 构建并三配置复核**
+- [x] **Step 11.3: 恢复 MSVC 构建并三配置复核**
 
 Run:
 ```
@@ -5117,7 +5117,7 @@ python -m unittest tests.unit.test_run_tests tests.unit.test_fuzz_gc
 ```
 Expected: 三配置各 `201` 全绿；Python 两套 `OK`
 
-- [ ] **Step 11.4: 格式门禁**（CI `format` job 用 `clang-format --dry-run --Werror`；本机 `C:\Tools\LLVM\bin\clang-format.exe` 18.1.8）
+- [x] **Step 11.4: 格式门禁**（`.github/workflows/mslang-cc-ci.yml` 的 CI `format` job 用 `clang-format --dry-run --Werror`；本机 `C:\Tools\LLVM\bin\clang-format.exe` 18.1.8）
 
 **基线本身不满足该门禁**（实测 `ebee06715`：`src/vm/vm.c` 有 2721 条"code should be clang-formatted"，其余多数文件数十条，
 多为尾注释对齐）——因此**禁止对既有文件整体 `clang-format -i`**（会重排数千行无关代码，违反外科手术式改动纪律）。口径分两类：
@@ -5163,7 +5163,7 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
 另 Task 10 验证期 340 个种子 × 5 配置，0 失败；均为 Debug MSVC 构建）"。Step 11-A 的最终报告未产出，证据取自控制者的独立复量
 与实现者的中途状态。
 
-- [ ] **Step 11.5: 文档与任务状态**
+- [x] **Step 11.5: 文档与任务状态**
 
 **状态口径（控制者裁定，依 README 状态图例）**：`✅` 的定义是"DOD 全部满足、ctest 全绿、已提交"，而 DoD 第 6 项（fuzz ≥1000
 ASan）与第 7 项（CI 夜跑）在交付时无法勾选——README 与任务文档的状态**须标 `🚧`**（进行中：已开工未达 DoD），并在任务文档
@@ -5185,7 +5185,7 @@ ASan）与第 7 项（CI 夜跑）在交付时无法勾选——README 与任务
   5. handle root → `handleRootSurvivesFull`/`handleUnrootReleases`
   6. fuzz ≥1000 ASan 无崩溃 → **不勾选**。交付时未完成：Step 11.2 运行至 384 个种子（0 失败）时被终止，用户裁决跳过；
      ASan 版未验证（本机不支持 sanitizer 构建）——由合并后的首次夜跑给出
-  7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/gc-nightly.yml`
+  7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/mslang-cc-gc-nightly.yml`
   §4 末尾追加"验证口径"行，**如实写明哪些验证没做**：三配置各 201 全绿；本机 clang（GNU 前端 + MSVC ABI，无 sanitizer）全新构建
   201 全绿；MinSizeRel 下 `gc_basic` 用例 10 锤打 0/2000；fuzz 1000 脚本 × 5 配置的实测数字（Debug MSVC）；
   **"ASan+UBSan 全量与 ASan fuzz 在交付时未验证"**（本机不支持 sanitizer 构建，用户裁决延后——分别由合并触发的 CI `asan`
@@ -5209,9 +5209,9 @@ ASan）与第 7 项（CI 夜跑）在交付时无法勾选——README 与任务
 - 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 的步骤，**Step 11.2 除外**——标注"未执行（用户裁决跳过）"；
   控制者在各任务关闭时只写了落地记录，复选框未勾）。
 
-- [ ] **Step 11.6: 提交**
+- [x] **Step 11.6: 提交**
 
-Commit: `📝 docs(tasks): mark T027 complete with verification evidence`
+Commit: `📝 docs(tasks): record T027 implementation, rulings and verification scope; status in progress pending CI and soak`
 
 ---
 

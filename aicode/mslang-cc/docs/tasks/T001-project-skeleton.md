@@ -24,7 +24,7 @@
   - `plat_time.h`：单调/墙钟时间（毫秒/纳秒）
   - `plat_io.h`：仅接口占位声明，reactor 实现归 T032
 - `.clang-format`（2 空格缩进、120 建议行宽，按 28-style-c.md）、`.editorconfig`、`.gitignore`（`build/`、`__mscache__/`、`ms_packages/`）。
-- CI：`.github/workflows/ci.yml` 三平台矩阵（windows/ubuntu/macos）× Debug/Release；门禁 = 构建 + ctest + clang-format `--check`。
+- CI：`.github/workflows/ci.yml` 三平台矩阵（windows/ubuntu/macos）× Debug/Release；门禁 = 构建 + ctest + clang-format `--check`（T027 起工作流迁至 monorepo 根 `.github/workflows/mslang-cc-ci.yml`）。
 
 关键接口（plat 线程封装示例）：
 

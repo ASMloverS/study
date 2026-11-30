@@ -30,7 +30,7 @@
 ## 3. 涉及文件
 
 新增: `benchmarks/*.ms`（9+1 用例）、`benchmarks/baseline.json`、`tools/bench_gate.py`（基线比对/报告）、`docs/perf/v0.1-report.md`（评估与差距分析产物）、`examples/*`（补齐可运行示例集）
-修改: `.github/workflows/ci.yml`（PR 基准/夜跑全量矩阵）、`CMakeLists.txt`（Release 基准目标）
+修改: `.github/workflows/mslang-cc-ci.yml`（PR 基准/夜跑全量矩阵）、`CMakeLists.txt`（Release 基准目标）
 
 ## 4. 验收标准（DoD）
 

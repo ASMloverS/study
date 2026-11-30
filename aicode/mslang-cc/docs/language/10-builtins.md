@@ -35,7 +35,13 @@
 | assert | `assert(cond[, msg])` | 假则抛 AssertionError（Error 子类） |
 | all | `all(xs)` / `all(futures)` | 迭代器全真 / 并发等待全部（重载，见 08） |
 | race | `race(futures)` | 首个完成的 Future |
-| WeakRef | `WeakRef(obj)` | 弱引用构造：`.get()` 返回对象或 nil |
+| WeakRef | `WeakRef(obj)` | 弱引用构造（obj 须为对象，否则 TypeError）：`.get()` 返回对象或 nil，契约见下 |
+
+`WeakRef.get()` 契约：
+
+- 返回目标对象或 nil。nil 化发生在 GC 判定目标不可达之后——young 目标在下次 minor 收尾，old/slab 目标在下次 major 周期标记终止（STW#2）后。
+- 可能返回强引用已全部断除、但尚未被下一轮判定的对象（至多延迟一个回收周期，即并发回收的浮动垃圾），但绝不会返回已被回收的对象。
+- 返回值是普通强引用：落栈/全局/容器即保活目标（复活）——与一切 `MsValue` 同规。
 
 ## 2. string 方法
 
