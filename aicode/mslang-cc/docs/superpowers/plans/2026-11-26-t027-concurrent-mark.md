@@ -5028,6 +5028,28 @@ Run: `ctest --test-dir build --output-on-failure` → `201` 全绿（196 基线 
 + env_sidecar / weakref / major_cycle 三个 fixture；本任务不新增 ctest 项）
 Commit: `🧪 test(gc): seeded random-script GC fuzzer with multi-config oracle and nightly soak`
 
+- [ ] **Step 10.7: 工作流迁移到 monorepo 根（用户裁决，2026-12-01）**
+
+质量审查核实并经控制者复核：仓库根（`study`，monorepo，42 个顶层条目）**没有 `.github/`**；全仓库的工作流都嵌在子项目
+目录下（`aicode/mslang-cc`、`aicode/minicli`、`aicode/minicli4` 各自的 `.github/workflows/ci.yml`），而 GitHub Actions 只发现
+**仓库根** `.github/workflows/` 下的工作流——它们从未运行过。本项目的 `ci.yml` 内容本就按根级工作流写（`paths:
+["aicode/mslang-cc/**"]` 过滤器 + `working-directory: aicode/mslang-cc`），只是放错了位置。这使"ASan 延后到 CI/夜跑"
+的裁决没有渠道，DoD 第 7 项"24h 压力以 CI 抽样形式落地"亦未落地。**先于 T027 存在；处置超出本项目目录边界，由用户裁决：
+移到 monorepo 根。**
+
+1. 放宽稀疏检出以纳入根级 `.github/`（`git sparse-checkout add .github`——本 worktree 的稀疏锥只有 `aicode/mslang-cc`）
+2. 以 `git mv` 保留历史：`aicode/mslang-cc/.github/workflows/ci.yml` → `.github/workflows/mslang-cc-ci.yml`；
+   `aicode/mslang-cc/.github/workflows/gc-nightly.yml` → `.github/workflows/mslang-cc-gc-nightly.yml`。工作流 `name`
+   分别改 `mslang-cc-ci` / `mslang-cc-gc-nightly`（根级名称须区分 monorepo 的其它项目）；`paths` 过滤器与
+   `defaults.run.working-directory` 保持——它们正是为此而设。子目录下不再保留副本
+3. 顺带把 Python 单测接入 CI（质量审查建议；此前两套单测只存在于开发者手跑）：在 `mslang-cc-ci.yml` 增设 `python-unit` 作业
+   （ubuntu-latest；`actions/setup-python` 固定 3.14；`cmake --preset debug` + 构建——`test_fuzz_gc` 的端到端用例需要
+   `build/ms`；`python -m unittest tests.unit.test_run_tests tests.unit.test_fuzz_gc`；作业级 `timeout-minutes`）
+4. 验证：两个 YAML 可解析；`paths` 与 `working-directory` 指向正确；`git ls-tree` 确认根级 `.github/workflows/` 下恰有这两个
+   文件、子目录下已无；文档中对工作流路径的引用（本计划 Step 11.4 的"CI `format` job"等）随之更新。**不在本机触发 CI**
+   （不推送）——首次实际运行在合并时
+Commit: `🔧 ci(mslang-cc): host workflows at the monorepo root so GitHub Actions discovers them`
+
 ---
 
 ## Task 11: 收尾——ASan 全量、fuzz ≥1000、文档与任务状态
