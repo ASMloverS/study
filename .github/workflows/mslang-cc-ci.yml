@@ -1,4 +1,4 @@
-name: mslang-ci
+name: mslang-cc-ci
 
 on:
   push:
@@ -44,3 +44,16 @@ jobs:
         run: |
           find src tools tests \( -name '*.c' -o -name '*.h' \) -print0 |
             xargs -0 -n1 clang-format --dry-run --Werror
+  # python-unit：两套 Python 单测（run_tests.py / fuzz_gc.py）此前只存在于开发者手跑，这里接入 CI；
+  # test_fuzz_gc 的端到端用例需要 build/ms，故先按 debug 预设配置并构建
+  python-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: cmake --preset debug
+      - run: cmake --build build
+      - run: python -m unittest tests.unit.test_run_tests tests.unit.test_fuzz_gc

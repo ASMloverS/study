@@ -1,4 +1,4 @@
-name: mslang-gc-nightly
+name: mslang-cc-gc-nightly
 
 on:
   schedule:
