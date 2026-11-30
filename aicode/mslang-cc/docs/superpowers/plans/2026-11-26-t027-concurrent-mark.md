@@ -5155,9 +5155,22 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   不为指标而改。控制者起初误判为"尾注释对齐"并指示应用 hunk，实现者以可核实的证据顶回（诊断列位置 + 基线行逐行违规）——
   经独立核实成立。**格式门禁的最终口径**：13 个新文件零违规；既有文件中 35 个不高于基线，`vm.c` 的 +7 为上述伪影。
 
+**Task 11-A 落地（2026-12-01）**：`18022b697`（fuzz 失败按配置留档输出）+ `96b4428f8`（格式门禁）。本机 clang 门禁**通过**——Clang 18.1.8
+（GNU 风格命令行 + MSVC ABI），`-Wall -Wextra -Werror -Wshadow` 下全新构建零告警，201/201；无需修复任何 T027 代码的告警。
+恢复 MSVC 后 `--fresh` + `--clean-first`，三配置各 201；Python 两套单测 51 个 OK。格式门禁最终口径见上文（13 个新文件零违规；
+34 个既有文件 ≤ 基线；`vm.c` +7 为度量伪影）。**Step 11.2（fuzz ≥1000）未完成**：后台运行至第 384 个种子（6 批，0 failed，
+约 19 分钟）时用户要求结束子代理；用户裁决跳过——不补跑，任务文档如实记为"未完成（已跑 384 个种子 × 5 配置，0 失败；
+另 Task 10 验证期 340 个种子 × 5 配置，0 失败；均为 Debug MSVC 构建）"。Step 11-A 的最终报告未产出，证据取自控制者的独立复量
+与实现者的中途状态。
+
 - [ ] **Step 11.5: 文档与任务状态**
 
-- `docs/tasks/T027-concurrent-mark.md`：状态改 `已完成（2026-11-26）`；设计文档行追加
+**状态口径（控制者裁定，依 README 状态图例）**：`✅` 的定义是"DOD 全部满足、ctest 全绿、已提交"，而 DoD 第 6 项（fuzz ≥1000
+ASan）与第 7 项（CI 夜跑）在交付时无法勾选——README 与任务文档的状态**须标 `🚧`**（进行中：已开工未达 DoD），并在任务文档
+写明差的是哪两项、由什么渠道补证。不得标 `✅`。
+
+- `docs/tasks/T027-concurrent-mark.md`：状态改 `进行中（2026-12-01）`——实现已合入，DoD 第 6、7 项待 CI/夜跑验证（见"验证口径"）；
+  设计文档行追加
   `；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-11-26-t027-concurrent-mark-design.md`；标题下追加
   "实现期关键裁决" 段（疏散式 full 退役、弱表 = WEAKREF arena 走查、整栈精确扫描、全宿主无条件插入+删除屏障、
   `MS_FORCE_GC`/`MS_GC_FULL_FLOOR`/`.env` 侧文件）。**实现期新增的裁决须一并写入**（均记在本计划各任务的落地记录里）：
@@ -5170,14 +5183,14 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   3. STW 两段时长统计 → `stwDurationsReported` + `gc: major=... stw1 ... stw2 ...` 行（记录 major_cycle 实测 p50/p99）
   4. WeakRef → `test_gc_weakref` 5 用例 + `gc/weakref.ms`
   5. handle root → `handleRootSurvivesFull`/`handleUnrootReleases`
-  6. fuzz ≥1000 无崩溃 → Step 11.2 摘要行（**Debug MSVC 构建；ASan 版交付时未验证**——本机不支持 sanitizer 构建，
-     用户裁决延后：由合并后的首次夜跑给出）
+  6. fuzz ≥1000 ASan 无崩溃 → **不勾选**。交付时未完成：Step 11.2 运行至 384 个种子（0 失败）时被终止，用户裁决跳过；
+     ASan 版未验证（本机不支持 sanitizer 构建）——由合并后的首次夜跑给出
   7. 24h 压力抽样 → `tools/fuzz_gc.py --hours` + `.github/workflows/gc-nightly.yml`
   §4 末尾追加"验证口径"行，**如实写明哪些验证没做**：三配置各 201 全绿；本机 clang（GNU 前端 + MSVC ABI，无 sanitizer）全新构建
   201 全绿；MinSizeRel 下 `gc_basic` 用例 10 锤打 0/2000；fuzz 1000 脚本 × 5 配置的实测数字（Debug MSVC）；
   **"ASan+UBSan 全量与 ASan fuzz 在交付时未验证"**（本机不支持 sanitizer 构建，用户裁决延后——分别由合并触发的 CI `asan`
   作业与合并后的首次夜跑给出）。不得把未做的验证写成已通过。
-- `docs/tasks/README.md`：总表 T027 行状态 `⬜` → `✅`。
+- `docs/tasks/README.md`：总表 T027 行状态 `⬜` → `🚧`（不是 `✅`——DoD 未全部满足，见图例）。
 - **语言文档同步**（T027 改变了既有文档描述的设计或语义，须与实现对齐）：`docs/language/10-builtins.md` 的 `WeakRef.get()`
   契约；`22-object-model.md` 的弱表描述（仍写旧设计"全局弱表 `对象→weak 节点链`"——实现为 WEAKREF 池走查，无反向索引）；
   `23-gc.md` 对照实现核对（major 四阶段、触发与 `heapGoal` 初值 = `MS_GC_FULL_FLOOR`、弱引用清理时机、assist 记账入口）。
@@ -5193,7 +5206,8 @@ Expected: 新增文件零违规；既有文件违规数均不高于基线（在�
   `.github/workflows/mslang-cc-ci.yml`）"的注。
 - 任务文档"实现期关键裁决"补一条：CI 与夜跑工作流迁至 monorepo 根（子项目目录下的工作流 GitHub Actions 不发现——
   既有 `ci.yml` 从未运行过；用户裁决）。
-- 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 全部步骤；控制者在各任务关闭时只写了落地记录，复选框未勾）。
+- 本计划文件：已完成步骤的复选框 `- [ ]` → `- [x]`（Task 1-11 的步骤，**Step 11.2 除外**——标注"未执行（用户裁决跳过）"；
+  控制者在各任务关闭时只写了落地记录，复选框未勾）。
 
 - [ ] **Step 11.6: 提交**
 
