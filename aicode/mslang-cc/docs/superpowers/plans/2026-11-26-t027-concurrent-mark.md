@@ -5094,6 +5094,22 @@ Expected: 三配置各 `201` 全绿；Python 两套 `OK`
 
 Expected: 新增文件零违规；既有文件违规数均不高于基线（在任务文档"验证口径"行记录实测对比）
 
+**控制者预量（2026-11-30；HEAD 代码 `184eea5e1`）**——测量方法本身有两个坑，照此做：基线须经 **cmd 管道把 `git show` 的原始
+字节直接喂给 clang-format 标准输入**（`cmd /c "git show ebee06715:aicode/mslang-cc/<p> | clang-format --dry-run --Werror
+--assume-filename=<p>"` 后统计 `error:` 行）。**不得落盘**（本机会把输出转成 CRLF，clang-format 把每一行都计为违规），
+**不得经 PowerShell 管道**（中文注释被按 CP936 解码损坏，乱码行被计为违规）——两种错法各自给出过一份"全部改善"的假结果。
+
+- **新增文件的违规数**（须归零）：`gc_mark.c` 11、`gc_mark.h` 18、`gc_sweep.c` 7、`gc_sweep.h` 5、`gc_stats.c` 1、`weakref.c` 6、
+  `weakref.h` 1、`handles.c` 2、`handles.h` 6、`test_gc_mark.c` 68、`test_gc_weakref.c` 27（`gc_stats.h`、`weakref_methods.c`
+  已为 0）→ 对这 11 个文件执行 `clang-format -i`
+- **既有文件的回退**（基线 → 当前）：`src/gc/gc.h` 31 → 66、`src/vm/vm.c` 2715 → 2727、`tests/unit/test_runner_selftest.c`
+  0 → 10、`src/obj/slab.c` 2 → 6、`src/gc/gc_old.h` 4 → 5、`src/obj/obj.h` 21 → 22、`src/obj/shape.c` 5 → 6、
+  `src/vm/dunder.c` 19 → 20、`tests/unit/test_builtins.c` 21 → 22、`tests/unit/test_gc_basic.c` 19 → 20。
+  其余 26 个被触碰的既有文件无回退（`gc_young.c`、`obj_list.c`、`obj_map.c`、`test_gc_young.c`、`test_obj_list.c` 还略有改善）
+- **回退行的定位**：`clang-format <file> | diff - <file>` 得到 clang-format 想改的 hunk，只应用其中落在 T027 新增/改动行上的
+  那几处（`git blame -L` 的提交不在 main 上）；基线既有的违规一律不动。回退行多为尾注释对齐与折行——按 clang-format 的
+  期望形态手改，不要整文件格式化
+
 - [ ] **Step 11.5: 文档与任务状态**
 
 - `docs/tasks/T027-concurrent-mark.md`：状态改 `已完成（2026-11-26）`；设计文档行追加
