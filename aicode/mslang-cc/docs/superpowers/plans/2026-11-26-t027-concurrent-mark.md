@@ -5213,6 +5213,27 @@ ASan）与第 7 项（CI 夜跑）在交付时无法勾选——README 与任务
 
 Commit: `📝 docs(tasks): record T027 implementation, rulings and verification scope; status in progress pending CI and soak`
 
+**Task 11 落地（2026-12-01）**。11-A 见上文；11-B `9b8e9fa9e`（11 个 Markdown）→ 文档审查 **Yes**（如实性 19 项逐条对照仓库与计划
+成立，未验证项无一被写成已通过；语言文档逐句核对）。两条 Minor：`23-gc.md` 把"存活统计"写在 STW#2——实现在 finalize，且与
+同文档阶段 4 自相矛盾（承袭 spec §2 表的同样错位）；heapGoal 公式的"存活"未定义（含 perm，而同行"old 活跃"不含）→ 返工
+`6a8768328`（实现者辨明 `majorLiveBytes` 不含 perm 而 heapGoal 基数含 perm，两者分开表述；spec §1 追加一条勘误，不改写 §2
+原文）→ 聚焦复审 **Yes**，新提一条 Minor：勘误里"`gcStw2Locked` 只计 majorCount 与停顿采样"漏了排空残余灰经 `gcAssistLocked`
+的 assist 记账——控制者对照 `gc_mark.c:346`（注释自述"计入 assist 统计"）核实后自改一行；顺带澄清 `23-gc.md` gcStats 行的
+"存活字节"不含 perm。
+
+**最终整体代码审查**（`ebee06715..9b8e9fa9e` 排除 `docs/**`：71 文件、+4590 −547）：**Yes**。12 项横切关注点全部核销——屏障覆盖
+经全库 grep 逐条审计原始槽位写（剩余写点均为构造期直填、nil 初始化或 root 面 C 结构）；安全点与锁（锁区间无分配、无用户代码）、
+诞生色三入口、WeakRef 清理位置、整段授予与封口守卫、handle roots、错误路径、原子序、`.env`/`.gcstats` 跑器两端语义（各有
+镜像单测）、`src/plat` 与 `src/obj` 完整差异、跨任务接口漂移；spec §1–§12 无 MISSING / PARTIAL。**如实注明**：编排者因嵌套
+子代理深度上限无法派发，三个角色由其亲自按同等范围执行——单代理自审，而非三路独立。两条 Minor：assist 统计口径瑕疵（T027
+引入，`gc_mark.c:318-329`；正确性无虞——记入任务文档"遗留与须知"(f)，留待后续；不在合并前动代码：修它需要 TDD 与完整
+重验证，而用户已选最短路径）；统计样本环满后 memmove（已文档化，无需行动）。
+
+**合并前的控制者复核**：最终 HEAD 上 `ninja: no work to do`；三配置 ctest 各 `100% tests passed, 0 tests failed out of 201`
+（14.6 s / 14.5 s / 19.1 s）；Python 单测 51 OK；无残留 `ms.exe`。分支级卫生：提交信息 `<gitmoji> <type>(<scope>): <message>`
+全部合规、emoji 字节正确（文档提交经 PowerShell `-m` 的 47 条 `📝` 亦然）；83 个文件全部在 `aicode/mslang-cc/` 与根 `.github/`
+之内，无二进制、无构建产物、`.gitignore` 未动；`main` 与 `origin/main` 均在 `ebee06715`（merge-base）——可快进。
+
 ---
 
 ## Self-Review 记录

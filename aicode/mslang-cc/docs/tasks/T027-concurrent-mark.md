@@ -106,3 +106,4 @@ print(w.get())           // nil
 - (c) 测试二进制对不存在的用例号也打印 `all tests passed`（套件级既有问题，未处理）。
 - (d) `MS_GC_STRESS=1` 的诊断门在 minor 后直接返回、不消费 pacer 标志——不是能锻炼并发 major 的配置。
 - (e) `WeakRef.get()` 的清理时机与浮动垃圾：见 spec §8。
+- (f) assist 统计口径（T027 引入，最终审查发现）：`markTotalEst` 偏低（`markScannedBytes` 已达估计量）且欠账 > 0 时，`gcAssistLocked` 算出配额 0——欠账被清零、`assistCount` 仍 +1 而零工作（`src/gc/gc_mark.c:318-329`）。正确性无虞（assist 是优化路径，GC 线程照常排空，终止握手不依赖它），仅统计面失真；修法为配额 0 时保留欠账或以 bytes > 0 为计数门槛，留待后续。

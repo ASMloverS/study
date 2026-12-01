@@ -21,7 +21,7 @@ mutator assist、heapGoal pacer；WeakRef；handle 注册表；slab 并入 major
 - T026 的 minor 耗时采样环存在下标缺陷（`count` 封顶 64 后 `% 64` 恒 0，满 64 次后仅 slot 0 更新，统计取自陈旧样本）：
   随统计环抽出（§10）统一改走 `gcStatSample`（实现期审查发现）。
 - 存活统计与 heapGoal 重算均在 finalize（SWEEP_DONE → OFF，mutator 安全点）执行，STW#2 不做存活统计
-  （`gcStw2Locked` 只计 majorCount 与停顿采样）：`majorLiveBytes = oldBytes − oldFree + slabBytes`，heapGoal 基数另含 `permBytes`。
+  （`gcStw2Locked` 只计 majorCount 与停顿采样，排空残余灰计入 assist 既有记账）：`majorLiveBytes = oldBytes − oldFree + slabBytes`，heapGoal 基数另含 `permBytes`。
   §2 表 STW#2 行的"存活统计"为设计初稿的错位，以本条为准。
 
 明确不做: 标记并行化（多 GC 线程）、old 压缩、`runtime` 模块本身与 gcStats 对外 API（T036）、
