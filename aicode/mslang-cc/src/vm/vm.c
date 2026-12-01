@@ -24,6 +24,8 @@
 #include "obj/obj_tuple.h"
 #include "obj/shape.h"
 #include "plat/plat_math.h"
+#include "sched/sched.h"
+#include "sched/stack.h"
 #include "vm/call.h"
 #include "vm/class_ops.h"
 #include "vm/dunder.h"
@@ -132,6 +134,7 @@ void msVmInit(MsVM* vm) {
   vm->errMsg[0] = '\0';
   vm->errLine = -1;
   vm->safepointBudget = MS_SAFEPOINT_BUDGET;
+  msSchedInit(vm);  // T028：调度器 + 主 G（须在 heap/intern/错误槽初始化之后）
 #ifdef MS_VM_STATS
   vm->stats.instrs = 0;
   vm->stats.icHit = 0;
@@ -191,9 +194,7 @@ void msVmFree(MsVM* vm) {
     free(vm->intern);
     vm->intern = NULL;
   }
-  free(vm->stack);
-  free(vm->frames);
-  free(vm->tryStack);  // T023：try 记录栈（纯整数无子对象）
+  msSchedFree(vm);  // T028：活寄存器写回主 G 后释放全部 G 的缓冲（值栈/帧/try 栈）与调度器
   free(vm->entryFile);  // T024：入口绝对路径（纯 C 缓冲）
   msModuleRegistryFree(vm);  // T024：模块源/chunk/键（此后无 GC 触发——ic.h 契约）
   // globals map 归堆所有：随上方 gcHeapFree 释放（T015）

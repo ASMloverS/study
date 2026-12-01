@@ -6,6 +6,8 @@
 #include <process.h>
 #else
 #include <sched.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 typedef struct ThreadStart {
@@ -60,6 +62,14 @@ void platThreadDestroy(PlatThread* t) {
 }
 
 void platThreadYield(void) { SwitchToThread(); }
+
+int32_t platCpuCount(void) {
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  return (int32_t)si.dwNumberOfProcessors;
+}
+
+void platThreadSleepMs(uint32_t ms) { Sleep(ms); }
 
 bool platMutexInit(PlatMutex* m) {
   InitializeSRWLock(&m->lock);
@@ -134,6 +144,16 @@ void platThreadDestroy(PlatThread* t) {
 }
 
 void platThreadYield(void) { sched_yield(); }
+
+int32_t platCpuCount(void) {
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  return n > 0 ? (int32_t)n : 1;
+}
+
+void platThreadSleepMs(uint32_t ms) {
+  struct timespec ts = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
+  nanosleep(&ts, NULL);
+}
 
 bool platMutexInit(PlatMutex* m) { return pthread_mutex_init(&m->mutex, NULL) == 0; }
 

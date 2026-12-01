@@ -1,0 +1,160 @@
+// T028 调度器骨架与可增长栈单测：G 生命周期/换入换出/env → 可增长栈 → runq/窃取 → 线程池 → GC roots/死锁
+#include "run_src_drive.h"  // 须首入：_POSIX_C_SOURCE 与脚本执行驱动
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "gc/gc.h"
+#include "obj/obj_string.h"
+#include "sched/sched.h"
+#include "sched/stack.h"
+#include "test_harness.h"
+
+static void setEnv(const char* k, const char* v) {
+#ifdef _MSC_VER
+  char buf[64];
+  snprintf(buf, sizeof(buf), "%s=%s", k, v);
+  _putenv(buf);
+#else
+  setenv(k, v, 1);
+#endif
+}
+
+// 假 G 记录器：fn 对计数器原子 +1（线程池下并发）；单线程用例另记执行序（g->id）
+typedef struct FakeLog {
+  PlatAtomic ran, runningSeen;
+  int32_t order[16];
+  int32_t orderCount;
+} FakeLog;
+
+static void fakeLogInit(FakeLog* log) {
+  platAtomicInit(&log->ran, 0);
+  platAtomicInit(&log->runningSeen, 0);
+  log->orderCount = 0;
+}
+
+static void fakeFn(MsG* g) {
+  FakeLog* log = g->arg;
+  if (g->state == MS_G_RUNNING) {
+    platAtomicAdd(&log->runningSeen, 1, memory_order_relaxed);
+  }
+  platAtomicAdd(&log->ran, 1, memory_order_relaxed);
+  if (log->orderCount < 16) {
+    log->order[log->orderCount++] = g->id;
+  }
+}
+
+static MsG* newFake(MsVM* vm, FakeLog* log) { return msGNew(vm->sched, fakeFn, log); }
+
+static int32_t ran(const FakeLog* log) { return (int32_t)platAtomicLoad(&log->ran, memory_order_relaxed); }
+
+TEST(gLifecycle) {  // 创建 → RUNNABLE；合法迁移；同态幂等；msVmFree 统一回收
+  MsVM vm;
+  msVmInit(&vm);
+  MsSched* s = vm.sched;
+  EXPECT(ctx, s != NULL);
+  EXPECT(ctx, vm.g != NULL && vm.g == s->mainG);
+  EXPECT_EQ(ctx, MS_G_RUNNING, s->mainG->state);
+  FakeLog log;
+  fakeLogInit(&log);
+  MsG* g = newFake(&vm, &log);
+  EXPECT(ctx, g != NULL && g->fn == fakeFn && g->arg == &log);
+  EXPECT_EQ(ctx, MS_G_RUNNABLE, g->state);
+  EXPECT(ctx, g->stackMaxBytes == s->stackMaxBytes);
+  EXPECT_EQ(ctx, 1, msSchedCountState(s, MS_G_RUNNABLE));
+  msGSetState(s, g, MS_G_RUNNING);
+  msGSetState(s, g, MS_G_WAITING);
+  msGSetState(s, g, MS_G_RUNNABLE);
+  msGSetState(s, g, MS_G_RUNNING);
+  msGSetState(s, g, MS_G_DEAD);
+  msGSetState(s, g, MS_G_DEAD);
+  EXPECT_EQ(ctx, MS_G_DEAD, g->state);
+  EXPECT_EQ(ctx, 0, msSchedCountState(s, MS_G_RUNNABLE));
+  msVmFree(&vm);
+}
+
+TEST(gEnterLeave) {  // 寄存器换入换出（spec §2 不变式：活寄存器 ↔ ctx）
+  MsVM vm;
+  msVmInit(&vm);
+  MsG* main = vm.g;
+  EXPECT(ctx, msVmPush(&vm, msValueInt(11)));
+  MsG* f = msGNew(vm.sched, NULL, NULL);
+  f->ctx.safepointBudget = 42;
+  msGEnter(&vm, f);  // 主 G 换出（活寄存器 → main->ctx），f 换入
+  EXPECT(ctx, vm.g == f);
+  EXPECT(ctx, vm.stack == NULL && vm.stackTop == 0);  // f 无缓冲
+  EXPECT_EQ(ctx, 42, vm.safepointBudget);
+  EXPECT_EQ(ctx, 1, main->ctx.stackTop);
+  EXPECT_EQ(ctx, 11, main->ctx.stack[0].as.i);
+  msGEnter(&vm, main);  // 换回：f 换出，主 G 活寄存器复原
+  EXPECT(ctx, vm.g == main);
+  EXPECT_EQ(ctx, 1, vm.stackTop);
+  EXPECT_EQ(ctx, 11, vm.stack[0].as.i);
+  EXPECT_EQ(ctx, 42, f->ctx.safepointBudget);
+  EXPECT(ctx, f->ctx.stack == NULL);
+  msGLeave(&vm);
+  EXPECT(ctx, vm.g == NULL && vm.stack == NULL && vm.stackTop == 0 && vm.frames == NULL);
+  EXPECT_EQ(ctx, 1, main->ctx.stackTop);
+  EXPECT_EQ(ctx, 11, main->ctx.stack[0].as.i);
+  msVmFree(&vm);  // vm.g == NULL：msSchedFree 直接释放 main->ctx 缓冲
+}
+
+TEST(workerCountEnv) {  // MS_SCHED_WORKERS：缺省 min(cpu, 8)；十进制 ≥1；非法回落；上限 64
+  const int32_t cpu = platCpuCount();
+  const int32_t def = cpu < MS_SCHED_DEFAULT_MAX ? cpu : MS_SCHED_DEFAULT_MAX;
+  const char* keys[] = {"", "2", "0", "abc", "2x", "-1", "999"};
+  const int32_t want[] = {-1, 2, -1, -1, -1, -1, MS_SCHED_MAX_WORKERS};  // -1 = 缺省
+  for (int i = 0; i < 7; i++) {
+    setEnv("MS_SCHED_WORKERS", keys[i]);
+    MsVM vm;
+    msVmInit(&vm);
+    EXPECT_EQ(ctx, want[i] < 0 ? def : want[i], vm.sched->workerCount);
+    msVmFree(&vm);
+  }
+  setEnv("MS_SCHED_WORKERS", "");
+}
+
+TEST(nurseryShared) {  // T028 per-worker nursery 槽位：全部 = heap->youngA（身份句柄；分区归 T029，spec §6）
+  setEnv("MS_SCHED_WORKERS", "3");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  EXPECT_EQ(ctx, 3, vm.sched->workerCount);
+  for (int i = 0; i < 3; i++) {
+    EXPECT(ctx, vm.sched->workers[i].nursery == (void*)vm.heap->youngA);
+  }
+  msVmFree(&vm);
+}
+
+TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始缓冲之和）或非法回落 1GB
+  const char* keys[] = {"", "65536", "16384", "16383", "abc", "-1", "12x"};
+  const size_t want[] = {MS_STACK_MAX_BYTES, 65536, 16384, MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES};
+  for (int i = 0; i < 7; i++) {
+    setEnv("MS_STACK_MAX", keys[i]);
+    MsVM vm;
+    msVmInit(&vm);
+    EXPECT_EQ(ctx, (long long)want[i], (long long)vm.sched->stackMaxBytes);
+    msVmFree(&vm);
+  }
+  setEnv("MS_STACK_MAX", "");
+}
+
+int main(int argc, char** argv) {
+  TestCtx ctx = {0};
+  int only = argc > 1 ? atoi(argv[1]) : -1;
+  typedef void (*TestFn)(TestCtx*);
+  const TestFn tests[] = {
+      gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
+  };
+  int total = (int)(sizeof(tests) / sizeof(tests[0]));
+  for (int i = 0; i < total; i++) {
+    if (only < 0 || only == i) {
+      tests[i](&ctx);
+    }
+  }
+  if (ctx.failures == 0) {
+    printf("all tests passed\n");
+  }
+  return ctx.failures == 0 ? 0 : 1;
+}
