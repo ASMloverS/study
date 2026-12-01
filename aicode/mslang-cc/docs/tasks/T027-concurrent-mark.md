@@ -3,7 +3,7 @@
 - 阶段: P7 GC（roadmap 期 7）
 - 依赖: T026
 - 规模: L
-- 状态: 进行中（2026-12-01）——实现已提交；DoD 第 6、7 项未满足，见 §4
+- 状态: 已完成（2026-12-01）——已合并至 main；DoD 第 6、7 项待 CI/夜跑补证，见 §4
 - 设计文档: `docs/language/23-gc.md` §2 §4 §6-§9 §11、`22-object-model.md` §8 §9、`25-capi.md` §4（handle 注册表前置）；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-11-26-t027-concurrent-mark-design.md；实现计划：docs/superpowers/plans/2026-11-26-t027-concurrent-mark.md
 
 ## 实现期关键裁决

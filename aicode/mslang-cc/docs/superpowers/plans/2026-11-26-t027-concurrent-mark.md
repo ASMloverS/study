@@ -5234,6 +5234,10 @@ Commit: `📝 docs(tasks): record T027 implementation, rulings and verification 
 全部合规、emoji 字节正确（文档提交经 PowerShell `-m` 的 47 条 `📝` 亦然）；83 个文件全部在 `aicode/mslang-cc/` 与根 `.github/`
 之内，无二进制、无构建产物、`.gitignore` 未动；`main` 与 `origin/main` 均在 `ebee06715`（merge-base）——可快进。
 
+**合并后（2026-12-01）**：快进合并至 `main`（`42f7a1500`，76 提交），合并结果上增量构建零告警、三配置各 201、Python 51 OK；
+分支与 worktree 已删除。用户裁决：README 与任务文档状态改 `✅`——上文"须标 `🚧`"的控制者裁定由此覆盖；DoD 第 6、7 项仍待
+CI/夜跑补证，任务文档 §4 与"验证口径"如实保留。
+
 ---
 
 ## Self-Review 记录
