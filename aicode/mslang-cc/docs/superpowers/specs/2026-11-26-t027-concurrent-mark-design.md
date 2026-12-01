@@ -20,6 +20,9 @@ mutator assist、heapGoal pacer；WeakRef；handle 注册表；slab 并入 major
 - 屏障规则为"全宿主无条件 插入 + 删除"（23 §4 字面为"old 灰则 shade(new)"，见 §5 存活论证）。
 - T026 的 minor 耗时采样环存在下标缺陷（`count` 封顶 64 后 `% 64` 恒 0，满 64 次后仅 slot 0 更新，统计取自陈旧样本）：
   随统计环抽出（§10）统一改走 `gcStatSample`（实现期审查发现）。
+- 存活统计与 heapGoal 重算均在 finalize（SWEEP_DONE → OFF，mutator 安全点）执行，STW#2 不做存活统计
+  （`gcStw2Locked` 只计 majorCount 与停顿采样）：`majorLiveBytes = oldBytes − oldFree + slabBytes`，heapGoal 基数另含 `permBytes`。
+  §2 表 STW#2 行的"存活统计"为设计初稿的错位，以本条为准。
 
 明确不做: 标记并行化（多 GC 线程）、old 压缩、`runtime` 模块本身与 gcStats 对外 API（T036）、
 handle scope 栈（T033）、逐帧 frame map、old 区读屏障。

@@ -54,7 +54,7 @@
 ## 4. 验收标准（DoD）
 
 - [x] major 全阶段状态机单测通过（强制触发 + 统计断言）——`tricolorInvariant`、`validateMarksMidCycle`、`automaticMajorViaSafepoint`、`concurrentCycleKeepsGraph`、`lazySweepWithConcurrentAllocation`（并发清扫期间分配的确定性交错 + 堆结构审计）、`bornDuringSweepNotSwept`、`mutatorAssistQuota`
-- [x] 写屏障：并发期间修改 old 图，无丢失引用（压力随机对照）——`deletionBarrierKeepsOldValue`、`barrierSlowPathsShadeDuringMarking`（变异检查：删插入置色 / 删删除置色各转红）、`weakrefConcurrentMajor`（四项变异）；随机对照见下文"验证口径"
+- [x] 写屏障：并发期间修改 old 图，无丢失引用（压力随机对照）——`deletionBarrierKeepsOldValue`、`barrierSlowPathsShadeDuringMarking`（变异检查：删插入置色 / 删删除置色各转红）、`weakrefConcurrentMajor`（`tests/unit/test_gc_weakref.c`；四项变异）；随机对照见下文"验证口径"
 - [x] safepoint：STW 两段时长统计输出（P99 < 500µs 目标口径，29 §4）——`stwDurationsReported`；fixture `gc/major_cycle.ms`（Debug、Windows、下限 64 KiB）：major=3、assist=3，stw1 p50 ≈ 40–44µs / p99 ≈ 55–82µs，stw2 p50 ≈ 14–17µs / p99 ≈ 15–26µs（目标 P99 < 500µs 是 Release 基准口径——此处为 Debug 数值）
 - [x] WeakRef：对象回收后 get() 为 nil；存活期非 nil；弱表不阻碍回收——`test_gc_weakref` 6 用例 + `tests/fixtures/gc/weakref.ms`
 - [x] handle：root 保活跨 full GC——`handleRootSurvivesFull`、`handleUnrootReleases`
