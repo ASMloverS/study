@@ -26,6 +26,15 @@ void msWorkerRun(MsM* m, MsG* g) {
   }
   m->current = NULL;
   msGSetState(m->sched, g, MS_G_DEAD);
+  MsSched* s = m->sched;
+  platMutexLock(&s->mu);
+  s->completedCount++;
+  // 有等待者才唤醒。必须 broadcast 而非 signal：cond 由空闲 worker（msSchedPark，谓词不含完成数）与主循环
+  //（msSchedWaitChange）共用，单个 signal 可被先入睡的空闲 worker 吃掉——它无事可做重新 park，主循环却永远等不到
+  if (s->sleepingCount > 0) {
+    platCondBroadcast(&s->cond);
+  }
+  platMutexUnlock(&s->mu);
 }
 
 // 取 G 顺序（24 §4）：本地 runq → 全局 runq → 随机窃取 → [netpoller 非阻塞探询：桩，T032] → NULL
@@ -89,6 +98,7 @@ void msSchedMain(MsVM* vm) {
   MsM* m = &s->workers[0];
   msSchedStart(s);
   msWorkerRun(m, s->mainG);
+  int32_t seen = 0;  // 已观测的 completedCount：msSchedWaitChange 据此判定有无新完成的 G
   while (!msSchedStopping(s)) {
     if (s->mainG->state == MS_G_DEAD && (s->backgroundWaitMs <= 0 || !msSchedHasRunnable(s))) {
       break;
@@ -102,7 +112,8 @@ void msSchedMain(MsVM* vm) {
         s->deadlock = true;
         break;
       }
-      msSchedPark(m);
+      // 不可改用 msSchedPark：其谓词忽略 G 完成——后台 G 结束后主循环将睡死，退出策略 / 死锁判定不再被评估
+      seen = msSchedWaitChange(m, seen);
       continue;
     }
     msWorkerRun(m, g);

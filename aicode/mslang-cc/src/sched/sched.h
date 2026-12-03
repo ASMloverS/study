@@ -76,6 +76,7 @@ struct MsSched {
   PlatMutex mu;   // 保护 allG / 全局 runq / sleepingCount / stop / G 状态迁移
   PlatCond cond;  // 空闲 worker 休眠
   int32_t sleepingCount;
+  int32_t completedCount;  // G 进入 DEAD 时 +1：主循环等待后台 G 结束的变更信号（mu 保护）
   bool stop;
   int32_t backgroundWaitMs;  // runtime.backgroundWaitMs（24 §4；缺省 0 = 主 G 结束即退出；模块归 T036）
   int32_t eventsPending;     // 死锁判定：定时器 / IO / 就绪 channel 待办计数（T028 恒 0）
@@ -114,6 +115,7 @@ void msSchedStop(MsSched* s);      // stop + broadcast + join
 void msSchedMain(MsVM* vm);        // 主线程入口：start → 主 G 直接运行 → 退出策略循环 → stop
 MsG* msSchedFindWork(MsM* m);      // 本地 → 全局 → 窃取 → [netpoll 桩] → NULL
 void msSchedPark(MsM* m);          // 条件变量休眠直至 stop 或有 RUNNABLE
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted);  // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成；返回当前 completedCount
 // 判定 / 观测
 bool msSchedHasRunnable(MsSched* s);
 bool msSchedDeadlocked(MsSched* s);  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SLEEPING ∧ eventsPending == 0

@@ -601,6 +601,86 @@ TEST(workersConsistent) {  // 同一脚本在 1/2/4/8 worker 下输出逐字一�
   }
 }
 
+// backgroundWaitPolicy 专用前端：scan → parse → bind → compile（同 run_src_drive.h 之序），VM 由调用方接管——
+// 须在 run 前布置后台 G 与退出策略。false = 编译失败（arena 已清）
+static bool compileSrc(const char* src, Chunk* c, AstArena* arena) {
+  astArenaInit(arena);
+  MsDiagSink diags = {0};
+  Parser p;
+  parserInit(&p, src, (int32_t)strlen(src), "t.ms", arena, &diags);
+  AstNode* mod = parserParseModule(&p);
+  if (mod == NULL) {
+    astArenaDestroy(arena);
+    return false;
+  }
+  Binder b;
+  binderInit(&b, arena, "t.ms", &diags);
+  binderBind(&b, mod);
+  binderDestroy(&b);
+  if (!compilerCompile(mod, c, "t.ms", &diags)) {
+    astArenaDestroy(arena);
+    return false;
+  }
+  return true;
+}
+
+static void slowFn(MsG* g) {  // 后台 G 替身：先占住 worker 200ms 再按假 G 记账
+  platThreadSleepMs(200);
+  fakeFn(g);
+}
+
+TEST(backgroundWaitPolicy) {  // backgroundWaitMs > 0：主 G 结束后退出策略循环须跑完已入队的后台 G（≤ 0 则弃置），msVmRun 方返回
+  setEnv("MS_SCHED_WORKERS", "4");
+  AstArena arena;
+  Chunk c;
+  const bool ok = compileSrc("print(\"main\")\n", &c, &arena);
+  EXPECT(ctx, ok);
+  if (!ok) {
+    setEnv("MS_SCHED_WORKERS", "");
+    return;
+  }
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  s->backgroundWaitMs = 1;
+  FakeLog log;
+  fakeLogInit(&log);
+  msSchedEnqueue(s, msGNew(s, slowFn, &log));
+  FILE* f = tmpfile();
+  vm.out = f;
+  msVmRun(&vm, &c);
+  EXPECT(ctx, !vm.hasError);
+  char* out = slurpTmp(f);
+  EXPECT_STREQ(ctx, "main\n", out);
+  free(out);
+  EXPECT_EQ(ctx, 1, ran(&log));
+  EXPECT_EQ(ctx, 2, msSchedCountState(s, MS_G_DEAD));  // 主 G + 慢 G（经 msSchedMain：主 G 终态 DEAD）
+  msVmFree(&vm);
+  chunkFree(&c);
+  astArenaDestroy(&arena);
+}
+
+TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、空闲 worker 先于它 park：G 完成的唤醒必须到达主循环（被空闲 worker 吃掉即挂死）
+  setEnv("MS_SCHED_WORKERS", "4");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  FakeLog log;
+  fakeLogInit(&log);
+  msSchedStart(s);
+  msSchedEnqueue(s, msGNew(s, slowFn, &log));
+  EXPECT(ctx, waitCount(s, true, 2, 5000));  // 慢 G 已在某 worker 上 RUNNING，其余 2 个 worker 先于本线程入睡
+  EXPECT_EQ(ctx, 2, msSchedCountState(s, MS_G_RUNNING));  // 慢 G + 未跑的主 G
+  MsM* m0 = &s->workers[0];
+  const int32_t seen = msSchedWaitChange(m0, 0);  // 本线程扮演主循环：须睡到慢 G 完成；唤醒丢失则挂死（ctest TIMEOUT）
+  EXPECT_EQ(ctx, 1, seen);
+  EXPECT_EQ(ctx, 1, ran(&log));
+  msSchedStop(s);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -611,6 +691,7 @@ int main(int argc, char** argv) {
       stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
       runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
       startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent,
+      backgroundWaitPolicy, waitChangeWakesAmongParked,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

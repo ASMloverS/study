@@ -396,6 +396,20 @@ void msSchedPark(MsM* m) {  // 24 §4 (4)：无活则条件变量休眠；谓词
   platMutexUnlock(&s->mu);
 }
 
+// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）；返回当前 completedCount
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
+  MsSched* s = m->sched;
+  platMutexLock(&s->mu);
+  while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
+    s->sleepingCount++;
+    platCondWait(&s->cond, &s->mu);
+    s->sleepingCount--;
+  }
+  const int32_t completed = s->completedCount;
+  platMutexUnlock(&s->mu);
+  return completed;
+}
+
 void msSchedSafePoint(MsVM* vm) {  // CHECK_SAFEPOINT 统一入口：T028 无抢占——空操作（T029 预算耗尽且 runq 非空 → yield）
   (void)vm;
 }
