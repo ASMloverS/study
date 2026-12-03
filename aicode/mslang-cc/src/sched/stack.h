@@ -10,7 +10,7 @@
 #define MS_STACK_START_BYTES (8u * 1024u)                 // 首次分配（值栈 / 帧数组各自）
 #define MS_STACK_MAX_BYTES ((size_t)1024 * 1024 * 1024)   // 缺省预算上限（24 §3）
 
-// env MS_STACK_MAX（十进制字节）：< 2 × 8KB（两块初始缓冲）或非法回落缺省
+// env MS_STACK_MAX（十进制字节）：< 2 × 8KB（两块初始缓冲）、溢出、首尾空白/尾随垃圾均回落缺省
 size_t msStackMaxBytes(void);
 
 #endif  // INCLUDE_MS_SCHED_STACK_H_

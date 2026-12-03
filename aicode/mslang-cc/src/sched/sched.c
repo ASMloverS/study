@@ -24,7 +24,7 @@ static void runqFree(MsRunq* q) {
 
 int32_t msSchedDefaultWorkers(void) {
   const char* env = getenv("MS_SCHED_WORKERS");
-  if (env != NULL && env[0] != '\0') {
+  if (env != NULL && env[0] > ' ') {  // 拒前导空白（strtol 族自行跳过，须前置拦截）；尾随垃圾由 *end 判定
     char* end = NULL;
     long v = strtol(env, &end, 10);
     if (end != env && *end == '\0' && v >= 1) {
@@ -115,8 +115,8 @@ void msGSetState(MsSched* s, MsG* g, MsGState st) {
       {true, true, false, true, true},     // WAITING
       {true, true, false, true, true},     // SLEEPING
   };
-  MS_ASSERT(legal[g->state][st]);
   platMutexLock(&s->mu);
+  MS_ASSERT(legal[g->state][st]);  // 合法性与写入同在 mu 内：check-then-write 原子
   g->state = st;
   platMutexUnlock(&s->mu);
 }

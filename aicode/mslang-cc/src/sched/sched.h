@@ -88,7 +88,7 @@ struct MsSched {
 
 // ---- API ----
 // 生命周期
-int32_t msSchedDefaultWorkers(void);  // MS_SCHED_WORKERS（十进制 ≥1，上限 MS_SCHED_MAX_WORKERS）否则 min(platCpuCount, 8)
+int32_t msSchedDefaultWorkers(void);  // MS_SCHED_WORKERS：十进制 ≥1（上限 MS_SCHED_MAX_WORKERS）否则 min(platCpuCount, 8)；首尾空白/尾随垃圾均回落缺省
 void msSchedInit(MsVM* vm);           // vm->heap 就绪后调用：workers / runq / 主 G；不拉线程
 void msSchedFree(MsVM* vm);           // msGLeave 同步活寄存器后释放全部 G 与调度器（vm->sched / g 清零）
 MsG* msGNew(MsSched* s, MsGFn fn, void* arg);  // RUNNABLE，入 allG；NULL = OOM

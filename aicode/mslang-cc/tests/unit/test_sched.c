@@ -55,11 +55,13 @@ TEST(gLifecycle) {  // 创建 → RUNNABLE；合法迁移；同态幂等；msVmF
   EXPECT(ctx, s != NULL);
   EXPECT(ctx, vm.g != NULL && vm.g == s->mainG);
   EXPECT_EQ(ctx, MS_G_RUNNING, s->mainG->state);
+  EXPECT_EQ(ctx, 0, s->mainG->id);  // 主 G id 为 0
   FakeLog log;
   fakeLogInit(&log);
   MsG* g = newFake(&vm, &log);
   EXPECT(ctx, g != NULL && g->fn == fakeFn && g->arg == &log);
   EXPECT_EQ(ctx, MS_G_RUNNABLE, g->state);
+  EXPECT_EQ(ctx, 1, g->id);  // 首个新建 G 紧随主 G 编号
   EXPECT(ctx, g->stackMaxBytes == s->stackMaxBytes);
   EXPECT_EQ(ctx, 1, msSchedCountState(s, MS_G_RUNNABLE));
   msGSetState(s, g, MS_G_RUNNING);
@@ -70,6 +72,9 @@ TEST(gLifecycle) {  // 创建 → RUNNABLE；合法迁移；同态幂等；msVmF
   msGSetState(s, g, MS_G_DEAD);
   EXPECT_EQ(ctx, MS_G_DEAD, g->state);
   EXPECT_EQ(ctx, 0, msSchedCountState(s, MS_G_RUNNABLE));
+  EXPECT(ctx, !msSchedStopping(s));  // 未启动线程池：观测面全零
+  EXPECT_EQ(ctx, 0, msSchedSleepingCount(s));
+  EXPECT_EQ(ctx, 0, msSchedStealCount(s));
   msVmFree(&vm);
 }
 
@@ -96,15 +101,18 @@ TEST(gEnterLeave) {  // 寄存器换入换出（spec §2 不变式：活寄存�
   EXPECT(ctx, vm.g == NULL && vm.stack == NULL && vm.stackTop == 0 && vm.frames == NULL);
   EXPECT_EQ(ctx, 1, main->ctx.stackTop);
   EXPECT_EQ(ctx, 11, main->ctx.stack[0].as.i);
+  msGEnter(&vm, main);  // worker 实路径：vm->g == NULL 时 enter 不经内层 leave 直接换入
+  EXPECT(ctx, vm.g == main && vm.stackTop == 1);
+  msGLeave(&vm);
   msVmFree(&vm);  // vm.g == NULL：msSchedFree 直接释放 main->ctx 缓冲
 }
 
 TEST(workerCountEnv) {  // MS_SCHED_WORKERS：缺省 min(cpu, 8)；十进制 ≥1；非法回落；上限 64
   const int32_t cpu = platCpuCount();
   const int32_t def = cpu < MS_SCHED_DEFAULT_MAX ? cpu : MS_SCHED_DEFAULT_MAX;
-  const char* keys[] = {"", "2", "0", "abc", "2x", "-1", "999"};
-  const int32_t want[] = {-1, 2, -1, -1, -1, -1, MS_SCHED_MAX_WORKERS};  // -1 = 缺省
-  for (int i = 0; i < 7; i++) {
+  const char* keys[] = {"", "2", "0", "abc", "2x", "-1", "999", " 2"};
+  const int32_t want[] = {-1, 2, -1, -1, -1, -1, MS_SCHED_MAX_WORKERS, -1};  // -1 = 缺省
+  for (int i = 0; i < 8; i++) {
     setEnv("MS_SCHED_WORKERS", keys[i]);
     MsVM vm;
     msVmInit(&vm);
@@ -127,10 +135,11 @@ TEST(nurseryShared) {  // T028 per-worker nursery 槽位：全部 = heap->youngA
 }
 
 TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始缓冲之和）或非法回落 1GB
-  const char* keys[] = {"", "65536", "16384", "16383", "abc", "-1", "12x"};
+  const char* keys[] = {"", "65536", "16384", "16383", "abc", "-1", "12x", " 65536", "99999999999999999999999"};
   const size_t want[] = {MS_STACK_MAX_BYTES, 65536, 16384, MS_STACK_MAX_BYTES,
-                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES};
-  for (int i = 0; i < 7; i++) {
+                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES};
+  for (int i = 0; i < 9; i++) {
     setEnv("MS_STACK_MAX", keys[i]);
     MsVM vm;
     msVmInit(&vm);
