@@ -33,7 +33,6 @@
 #include "vm/generator.h"
 #include "vm/ic.h"
 
-#define MS_STACK_MAX (64 * 1024)  // 值栈条目上限（溢出报错；帧深上限见 call.h MS_VM_MAX_FRAMES；可增长栈归 T028）
 #define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 回边预算（NOP 递减；抢占 T029）
 
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
@@ -202,32 +201,8 @@ void msVmFree(MsVM* vm) {
 }
 
 bool msVmPush(MsVM* vm, MsValue v) {
-  if (vm->stackTop >= MS_STACK_MAX) {
-    vm->hasError = true;
-    snprintf(vm->errMsg, sizeof(vm->errMsg), "StackOverflowError: value stack exceeded %d entries",
-             MS_STACK_MAX);
-    vm->errLine = -1;
-    return false;
-  }
-  if (vm->stackTop == vm->stackCap) {  // T018：扩容可搬移缓冲——开放 upvalue 的 location 须按槽位重定基
-    // 跨缓冲指针相减为 UB（搬移增量不必为元素大小倍数）：先记录同数组槽位下标，扩容后按下标还原
-    int32_t n = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      n++;
-    }
-    int32_t* idx = malloc(sizeof(int32_t) * (size_t)(n > 0 ? n : 1));
-    MS_ASSERT(idx != NULL);
-    int32_t i = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      idx[i++] = (int32_t)(u->location - vm->stack);
-    }
-    MS_ARRAY_PUSH(vm->stack, vm->stackTop, vm->stackCap, v);
-    i = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      u->location = vm->stack + idx[i++];
-    }
-    free(idx);
-    return true;
+  if (!msGStackEnsure(vm, 1)) {  // T028：字节预算 + ×2 迁移（开放 upvalue 重定基在 stack.c）；超限 raise
+    return false;  // StackOverflowError 已 raise（调用方按错误槽处理）
   }
   vm->stack[vm->stackTop++] = v;
   return true;
@@ -645,7 +620,9 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
     }
   }
   MsFrame initFrame = {chunk, 0, 0, NULL, msIcBlockFor(vm, chunk), NULL};  // 模块帧
-  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
+  if (!msGFramePush(vm, initFrame)) {
+    return;  // StackOverflowError 已 raise；栈由 unwind 废弃
+  }
   for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区（推导式临时槽/参数区）：入帧即 GC root
     if (!msVmPush(vm, msValueNil())) {
       vm->frameCount--;
@@ -732,10 +709,15 @@ void msVmRunFrames(MsVM* vm) {
 #define MS_STATS_IC_MISS(vm) ((void)0)
 #endif
 
+// T028：错误槽已置且 curExc 非 nil = 已 raise 而未经 unwind 的异常（msVmPush 忽略返回值处栈溢出）→ 统一
+// unwind-resume（可 catch）；直写槽错误（curExc nil，如 OOM 旧路径直报）保持直接收口
 #define PRE_DISPATCH()                                          \
   do {                                                          \
     if (vm->hasError) {                                         \
-      goto dispatchExit;                                        \
+      if (msIsNil(&vm->curExc)) {                               \
+        goto dispatchExit;                                      \
+      }                                                         \
+      UNWIND_OR_EXIT();                                         \
     }                                                           \
     instrOff = ip;                                              \
     op = code[ip++];                                            \
@@ -1972,6 +1954,10 @@ void msVmRunFrames(MsVM* vm) {
             // native 方法值（物化 MsObjNative 对象）：fn 先读出（调用期间 bm/native 可能被回收，fn/recv 已在寄存器）
             MsNativeFn fn = ((MsObjNative*)bm->method.as.obj)->fn;
             vm->stack[vm->stackTop - argc - 1] = recv;  // callee 槽改写为接收者，args 原位
+            if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
             MsValue r = fn(vm, argc + 1, &vm->stack[vm->stackTop - argc - 1]);
             if (vm->hasError) {
               // T023：native 直写槽或内部 raise（可经 msVmCallValue 嵌套）→ 外层捕获可续跑
@@ -2020,6 +2006,11 @@ void msVmRunFrames(MsVM* vm) {
           RUNTIME_ERROR("TypeError: bound method is not callable");
         }
         if (callee.kind == MS_VAL_NATIVE) {
+          if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+            UNWIND_OR_EXIT();
+            NEXT();
+          }
+          args = &vm->stack[vm->stackTop - argc];  // ensure 可扩容搬移：args 重取
           // native 分派在弹栈前：callee+实参原位留栈（调用期间为 GC root，与 bound 路径同纪律）；
           // print/str/repr 内部分配触发回收，实参若先弹即成白对象（Task 11 D10）
           MsValue r = callee.as.native(vm, argc, args);
@@ -2196,6 +2187,10 @@ void msVmRunFrames(MsVM* vm) {
             // 字段/静态值命中：普通调用语义（无 this 注入；OP_CALL 同款三分支）
             if (mval.kind == MS_VAL_NATIVE) {
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值（实参原位 root）
+              if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+                UNWIND_OR_EXIT();
+                NEXT();
+              }
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
                 UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
@@ -2328,6 +2323,10 @@ void msVmRunFrames(MsVM* vm) {
             }
             if (mval.kind == MS_VAL_NATIVE) {  // 类属性持有 native 值：直调（实参原位 root）
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值
+              if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+                UNWIND_OR_EXIT();
+                NEXT();
+              }
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
                 UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
@@ -2382,6 +2381,10 @@ void msVmRunFrames(MsVM* vm) {
           }
           if (mval.kind == MS_VAL_NATIVE) {  // native 值直调（实参原位 root；类静态同款）
             vm->stack[vm->stackTop - argc - 1] = mval;
+            if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
             MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
             if (vm->hasError) {
               UNWIND_OR_EXIT();
@@ -2397,6 +2400,11 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsMethodRef ref;
         if (methodRefLookup(&args[0], consts[k].as.text.start, consts[k].as.text.len, &ref) == 0) {
+          if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+            UNWIND_OR_EXIT();
+            NEXT();
+          }
+          args = &vm->stack[vm->stackTop - argc - 1];  // ensure 可扩容搬移：args 重取
           MsValue r = ref.fn(vm, argc + 1, args);
           vm->stackTop -= argc + 1;
           if (vm->hasError) {  // 方法内置槽：统一 unwind（T023：外层捕获可续跑）

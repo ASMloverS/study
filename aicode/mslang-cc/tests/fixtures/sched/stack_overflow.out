@@ -1,0 +1,2 @@
+caught: StackOverflowError: goroutine stack exceeds 65536 bytes
+done

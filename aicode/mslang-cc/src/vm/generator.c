@@ -9,6 +9,7 @@
 #include "gc/gc.h"
 #include "obj/obj_coroutine.h"
 #include "obj/obj_func.h"
+#include "sched/stack.h"
 #include "vm/call.h"
 #include "vm/errors.h"
 #include "vm/ic.h"
@@ -87,10 +88,14 @@ bool msVmResumeGenerator(MsVM* vm, MsObjCoroutine* co, MsValue* out) {
       return false;
     }
   }
+  // T028：帧压入先于重联——帧预算溢出（可 catch）时协程须原样留 SUSPENDED（links 未耗、upvalue 仍闭合），
+  // 否则重联后失败 = 开放 upvalue 指向将被 unwind 废弃的栈区且 linkCount 已清，再次恢复即失同步
+  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk), co->defers};
+  if (!msGFramePush(vm, frame)) {
+    return false;  // StackOverflowError 已 raise；未重联、co->defers 未交接（仍由协程持有）
+  }
   relinkUpvalues(vm, co, base);
   // T023 Task 8：defer 表随帧归还（可为 NULL）——协程即清持有（帧 root 标记接管）
-  MsFrame frame = {co->chunk, co->ip, base, co->closure, msIcBlockFor(vm, co->chunk), co->defers};
-  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
   co->defers = NULL;
   // T023 Task 8：try 记录逆序还原——挂起时自顶（内层）迁出 → parked[count-1]=最外；
   // 先压最外方使最内复居栈顶（LIFO 重建），frameBase/savedStackTop 按新帧 base 重算

@@ -8,6 +8,7 @@
 #include "obj/obj_func.h"
 #include "obj/obj_list.h"
 #include "obj/slab.h"
+#include "sched/stack.h"
 #include "vm/errors.h"
 #include "vm/generator.h"
 #include "vm/ic.h"
@@ -26,10 +27,6 @@ bool msVmSetupCall(MsVM* vm, int32_t argc) {
   MsValue callee = vm->stack[vm->stackTop - argc - 1];
   const MsObjFunction* fn = msCallableFn(&callee);
   const Chunk* proto = fn->chunk;
-  if (vm->frameCount >= MS_VM_MAX_FRAMES) {
-    callErr(vm, "StackOverflowError: frame limit exceeded (%d)", MS_VM_MAX_FRAMES);
-    return false;
-  }
   int32_t nFixed = proto->paramCount - (proto->hasRest ? 1 : 0);
   int32_t nReq = nFixed - fn->defaultCount;  // 默认参个数以对象为准（defaults FAM 即 defaultCount 尺寸）
   const char* fname = proto->nameLen > 0 ? proto->name : "<anonymous>";
@@ -82,8 +79,7 @@ bool msVmSetupCall(MsVM* vm, int32_t argc) {
   MsValue calleeNow = vm->stack[base - 1];
   MsObjClosure* closure = calleeNow.as.obj->type == MS_OBJ_CLOSURE ? (MsObjClosure*)calleeNow.as.obj : NULL;
   MsFrame frame = {proto, 0, base, closure, msIcBlockFor(vm, proto), NULL};
-  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, frame);
-  return true;
+  return msGFramePush(vm, frame);
 }
 
 bool msVmFlattenSpread(MsVM* vm, int32_t* argc) {

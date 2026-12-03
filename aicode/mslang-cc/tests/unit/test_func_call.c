@@ -147,8 +147,18 @@ TEST(callArityTooMany) {  // 实参过多（无 rest）→ ArgumentError
   free(r.out);
 }
 
-TEST(callFrameLimit) {  // 无穷递归 → 帧深上限 StackOverflowError
+TEST(callFrameLimit) {  // 无穷递归 → 栈预算 StackOverflowError（T028：注入 64KB 预算——缺省 1GB 需填满方溢出）
+#if defined(_MSC_VER)
+  _putenv("MS_STACK_MAX=65536");
+#else
+  setenv("MS_STACK_MAX", "65536", 1);
+#endif
   RunResult r = runSrc("func f() { return f() }\nf()");
+#if defined(_MSC_VER)
+  _putenv("MS_STACK_MAX=");
+#else
+  unsetenv("MS_STACK_MAX");
+#endif
   EXPECT(ctx, r.compileOk);
   EXPECT(ctx, r.hasError);
   EXPECT(ctx, strstr(r.err, "StackOverflowError") != NULL);

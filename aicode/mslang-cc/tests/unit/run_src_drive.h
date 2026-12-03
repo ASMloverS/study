@@ -41,7 +41,7 @@ static inline char* slurpTmp(FILE* f) {
   return buf;
 }
 
-static inline RunResult runSrcCommon(const char* src, const char* heapCap) {
+static inline RunResult runSrcCommon(const char* src, const char* heapCap, int32_t* stackCapOut) {
   RunResult r = {NULL, false, false, "", -1};
   MsDiagSink diags = {0};
   AstArena arena;
@@ -78,6 +78,9 @@ static inline RunResult runSrcCommon(const char* src, const char* heapCap) {
       FILE* f = tmpfile();
       vm.out = f;
       msVmRun(&vm, &c);
+      if (stackCapOut != NULL) {
+        *stackCapOut = vm.stackCap;  // T028：证明确已增长（runSrc 系包装均传 NULL）
+      }
       r.hasError = vm.hasError;
       snprintf(r.err, sizeof(r.err), "%s", vm.errMsg);
       r.errLine = vm.errLine;
@@ -93,10 +96,13 @@ static inline RunResult runSrcCommon(const char* src, const char* heapCap) {
   return r;
 }
 
-static inline RunResult runSrc(const char* src) { return runSrcCommon(src, NULL); }
+static inline RunResult runSrc(const char* src) { return runSrcCommon(src, NULL, NULL); }
 
 // 分配压力触发多轮 GC：MS_GC_HEAP_MAX 于 msVmInit 前置入环境，init 后即还原（不泄入后续用例）
-static inline RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap); }
+static inline RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap, NULL); }
+
+// T028：额外回传 run 后值栈容量（槽数）
+static inline RunResult runSrcStackCap(const char* src, int32_t* stackCapOut) { return runSrcCommon(src, NULL, stackCapOut); }
 
 // T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
 // 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发
@@ -110,7 +116,7 @@ static inline RunResult runSrcGcStress(const char* src) {
   char* buf = malloc(strlen(src) + 64);
   MS_ASSERT(buf != NULL);
   snprintf(buf, strlen(src) + 64, "var sink = \"\"\nfor i in range(8000) { sink = str(i) }\n%s", src);
-  RunResult r = runSrcCommon(buf, "131072");
+  RunResult r = runSrcCommon(buf, "131072", NULL);
   free(buf);
 #if defined(_MSC_VER)
   _putenv("MS_GC_YOUNG_KB=");

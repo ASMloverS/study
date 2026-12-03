@@ -149,12 +149,66 @@ TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始�
   setEnv("MS_STACK_MAX", "");
 }
 
+TEST(stackMigration) {  // 深递归 + 开放 upvalue 跨多次 ×2 迁移后仍有效；容量证明确已增长
+  int32_t cap = 0;
+  RunResult r = runSrcStackCap(
+      "func deep(n) {\n"
+      "    if n == 0 { return 0 }\n"
+      "    return 1 + deep(n - 1)\n"
+      "}\n"
+      "func outer() {\n"
+      "    var x = 7\n"
+      "    var get = func() { return x }\n"  // x 开放捕获：location 指栈槽
+      "    var d = deep(3000)\n"              // 多次扩容 → 重定基
+      "    print(get() + d)\n"
+      "}\n"
+      "outer()\n",
+      &cap);
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT(ctx, strstr(r.out, "3007") != NULL);
+  EXPECT(ctx, (size_t)cap * sizeof(MsValue) > MS_STACK_START_BYTES);
+  free(r.out);
+}
+
+TEST(stackLimitCatchable) {  // 注入 64KB 预算 → 深递归溢出 → 真实异常可 catch，之后续跑
+  setEnv("MS_STACK_MAX", "65536");
+  RunResult r = runSrc(
+      "func deep(n) {\n"
+      "    if n == 0 { return 0 }\n"
+      "    return 1 + deep(n - 1)\n"
+      "}\n"
+      "try { deep(100000) } catch e { print(\"caught: \" + e.str()) }\n"
+      "print(\"after\")\n");
+  setEnv("MS_STACK_MAX", "");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT(ctx, strstr(r.out, "caught: StackOverflowError: goroutine stack exceeds 65536 bytes") != NULL);
+  EXPECT(ctx, strstr(r.out, "after") != NULL);
+  free(r.out);
+}
+
+TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需倍增、预算外 0
+  setEnv("MS_STACK_MAX", "16384");  // 两块初始缓冲恰为预算
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_STACK_MAX", "");
+  MsG* g = msGNew(vm.sched, NULL, NULL);
+  const int32_t start = (int32_t)(MS_STACK_START_BYTES / sizeof(MsValue));  // 首块槽数（x64 MsValue 40B：204）
+  int32_t cap = msGStackReserve(g, 4);
+  EXPECT(ctx, cap >= 4 && g->ctx.stack != NULL && g->ctx.stackCap == cap);
+  int32_t cap2 = msGStackReserve(g, start + 1);  // 越过首块 → 倍增到 2 × start 槽（2 × 8KB 恰在预算内）
+  EXPECT_EQ(ctx, start * 2, cap2);
+  EXPECT(ctx, g->ctx.stackTop == 0);  // 仅分配，不改栈顶
+  EXPECT_EQ(ctx, 0, msGStackReserve(g, start * 2 + 1));  // 4 × 8KB > 16KB 预算 → 0
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
   typedef void (*TestFn)(TestCtx*);
   const TestFn tests[] = {
       gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
+      stackMigration, stackLimitCatchable, stackReserveParked,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

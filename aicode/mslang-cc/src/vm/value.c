@@ -16,6 +16,7 @@
 #include "obj/obj_set.h"
 #include "obj/obj_string.h"
 #include "obj/obj_tuple.h"
+#include "sched/stack.h"
 #include "vm/dunder.h"
 #include "vm/errors.h"
 
@@ -1176,6 +1177,9 @@ bool msVmCallNative(MsVM* vm, const MsValue* f, const MsValue* argv, int32_t arg
     if (!msVmPush(vm, argv[i])) {
       return false;  // StackOverflow 槽已置
     }
+  }
+  if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {
+    return false;  // StackOverflowError 已 raise（错误路径不恢复 stackTop：整场 run 经 unwind 废弃）
   }
   MsValue r = f->as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
   vm->stackTop -= argc;
