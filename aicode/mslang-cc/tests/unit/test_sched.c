@@ -82,7 +82,8 @@ TEST(gEnterLeave) {  // 寄存器换入换出（spec §2 不变式：活寄存�
   MsVM vm;
   msVmInit(&vm);
   MsG* main = vm.g;
-  EXPECT(ctx, msVmPush(&vm, msValueInt(11)));
+  bool pushed = msVmPush(&vm, msValueInt(11));
+  EXPECT(ctx, pushed);
   MsG* f = msGNew(vm.sched, NULL, NULL);
   f->ctx.safepointBudget = 42;
   msGEnter(&vm, f);  // 主 G 换出（活寄存器 → main->ctx），f 换入
@@ -198,8 +199,10 @@ TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需
   int32_t cap2 = msGStackReserve(g, start + 1);  // 越过首块 → 倍增到 2 × start 槽（2 × 8KB 恰在预算内）
   EXPECT_EQ(ctx, start * 2, cap2);
   EXPECT(ctx, g->ctx.stackTop == 0);  // 仅分配，不改栈顶
-  EXPECT_EQ(ctx, 0, msGStackReserve(g, start * 2 + 1));  // 4 × 8KB > 16KB 预算 → 0
-  EXPECT_EQ(ctx, 0, msGStackReserve(g, INT32_MAX));  // 调用方可控 slots：倍增溢出守卫 → 0
+  int32_t over = msGStackReserve(g, start * 2 + 1);
+  EXPECT_EQ(ctx, 0, over);  // 4 × 8KB > 16KB 预算 → 0
+  over = msGStackReserve(g, INT32_MAX);
+  EXPECT_EQ(ctx, 0, over);  // 调用方可控 slots：倍增溢出守卫 → 0
   msVmFree(&vm);
 }
 
@@ -335,14 +338,17 @@ TEST(stealHalf) {  // 两 worker 不起线程：m0 投 4 → m1 偷得 2；余 2
   for (int i = 0; i < 4; i++) {
     msSchedRunqPush(m0, newFake(&vm, &log));
   }
-  EXPECT_EQ(ctx, 2, msSchedSteal(m1));
+  int32_t n = msSchedSteal(m1);
+  EXPECT_EQ(ctx, 2, n);
   EXPECT_EQ(ctx, 2, msSchedRunqLen(m0));
   EXPECT_EQ(ctx, 2, msSchedRunqLen(m1));
-  EXPECT_EQ(ctx, 1, msSchedSteal(m1));  // len 2 → 偷 1（≥1）
+  n = msSchedSteal(m1);
+  EXPECT_EQ(ctx, 1, n);  // len 2 → 偷 1（≥1）
   EXPECT_EQ(ctx, 1, msSchedRunqLen(m0));
   EXPECT_EQ(ctx, 2, msSchedStealCount(s));
   msSchedRunqPop(m0);
-  EXPECT_EQ(ctx, 0, msSchedSteal(m1));  // 全空
+  n = msSchedSteal(m1);
+  EXPECT_EQ(ctx, 0, n);  // 全空
   EXPECT_EQ(ctx, 2, msSchedStealCount(s));
   EXPECT_EQ(ctx, 3, msSchedRunqLen(m1));
   for (int i = 0; i < 3; i++) {
@@ -350,12 +356,14 @@ TEST(stealHalf) {  // 两 worker 不起线程：m0 投 4 → m1 偷得 2；余 2
   }
   EXPECT_EQ(ctx, 3, ran(&log));
   msSchedRunqPush(m0, newFake(&vm, &log));
-  EXPECT_EQ(ctx, 1, msSchedSteal(m1));  // len 1 → 偷 1（≥1）
+  n = msSchedSteal(m1);
+  EXPECT_EQ(ctx, 1, n);  // len 1 → 偷 1（≥1）
   EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
   for (int i = 0; i < 3; i++) {
     msSchedRunqPush(m0, newFake(&vm, &log));
   }
-  EXPECT_EQ(ctx, 1, msSchedSteal(m1));  // len 3 → 偷 1（向下取整）
+  n = msSchedSteal(m1);
+  EXPECT_EQ(ctx, 1, n);  // len 3 → 偷 1（向下取整）
   EXPECT_EQ(ctx, 2, msSchedRunqLen(m0));
   EXPECT_EQ(ctx, 2, msSchedRunqLen(m1));
   EXPECT_EQ(ctx, 4, msSchedStealCount(s));
@@ -375,17 +383,20 @@ TEST(globalFifo) {  // 全局 runq FIFO；无线程时唤醒为空操作；首�
   }
   EXPECT_EQ(ctx, 3, msSchedGlobalLen(s));
   for (int i = 0; i < 3; i++) {
-    EXPECT(ctx, msSchedGlobalPop(s) == gs[i]);
+    MsG* g = msSchedGlobalPop(s);
+    EXPECT(ctx, g == gs[i]);
   }
   EXPECT_EQ(ctx, 0, msSchedGlobalLen(s));
-  EXPECT(ctx, msSchedGlobalPop(s) == NULL);
+  MsG* none = msSchedGlobalPop(s);
+  EXPECT(ctx, none == NULL);
   MsG* fill[64];  // 首块容量 64（globalPushLocked 初值）
   for (int i = 0; i < 64; i++) {
     fill[i] = newFake(&vm, &log);
     msSchedEnqueue(s, fill[i]);
   }
   EXPECT_EQ(ctx, 64, msSchedGlobalLen(s));
-  EXPECT(ctx, msSchedGlobalPop(s) == fill[0]);
+  MsG* head = msSchedGlobalPop(s);
+  EXPECT(ctx, head == fill[0]);
   MsG* more[2];
   for (int i = 0; i < 2; i++) {
     more[i] = newFake(&vm, &log);
@@ -393,10 +404,12 @@ TEST(globalFifo) {  // 全局 runq FIFO；无线程时唤醒为空操作；首�
   }
   EXPECT_EQ(ctx, 65, msSchedGlobalLen(s));
   for (int i = 1; i < 64; i++) {
-    EXPECT(ctx, msSchedGlobalPop(s) == fill[i]);
+    MsG* g = msSchedGlobalPop(s);
+    EXPECT(ctx, g == fill[i]);
   }
   for (int i = 0; i < 2; i++) {
-    EXPECT(ctx, msSchedGlobalPop(s) == more[i]);
+    MsG* g = msSchedGlobalPop(s);
+    EXPECT(ctx, g == more[i]);
   }
   EXPECT_EQ(ctx, 0, msSchedGlobalLen(s));
   msVmFree(&vm);
@@ -416,7 +429,8 @@ TEST(runqSpill) {  // 本地 runq 满（256）再投 1 → 旧半队 128 溢入�
   }
   EXPECT_EQ(ctx, MS_RUNQ_CAP / 2 + 1, msSchedRunqLen(m0));
   EXPECT_EQ(ctx, MS_RUNQ_CAP / 2, msSchedGlobalLen(s));
-  EXPECT(ctx, msSchedGlobalPop(s) == first);  // 旧半队按序溢入：队首 = 首个创建的 G
+  MsG* g = msSchedGlobalPop(s);
+  EXPECT(ctx, g == first);  // 旧半队按序溢入：队首 = 首个创建的 G
   msVmFree(&vm);
 }
 
@@ -433,7 +447,8 @@ TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同�
   }
   EXPECT_EQ(ctx, MS_RUNQ_CAP, msSchedRunqLen(m0));
   for (int i = 0; i < MS_RUNQ_CAP; i++) {
-    EXPECT(ctx, msSchedRunqPop(m0) == gs[i]);
+    MsG* g = msSchedRunqPop(m0);
+    EXPECT(ctx, g == gs[i]);
   }
   EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
   MsG* tail[2];
@@ -443,7 +458,8 @@ TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同�
   }
   EXPECT_EQ(ctx, 2, msSchedRunqLen(m0));
   for (int i = 0; i < 2; i++) {
-    EXPECT(ctx, msSchedRunqPop(m0) == tail[i]);
+    MsG* g = msSchedRunqPop(m0);
+    EXPECT(ctx, g == tail[i]);
   }
   EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
   msVmFree(&vm);
