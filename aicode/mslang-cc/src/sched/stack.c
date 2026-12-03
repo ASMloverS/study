@@ -83,7 +83,8 @@ bool msGStackMakeRoom(MsVM* vm, int32_t needSlots) {
     stackRealloc(vm, newCap);
     return true;
   }
-  // 超预算：应急扩至栈顶 + headroom——raise 路径自身要压栈（inst/msg root），msVmPush 亦先落槽（root）后 raise
+  // 超预算：应急扩至栈顶 + headroom——raise 路径自身要压栈（inst/msg root），msVmPush 亦先落槽（root）后 raise。
+  // 已有错误在身时其后每次触顶的 push 再按 need + 64 续扩（无摊销；仅错误路径且长度有界——接受）
   stackRealloc(vm, vm->stackTop + needSlots + MS_STACK_HEADROOM_SLOTS);
   return false;
 }
@@ -117,6 +118,9 @@ bool msGFramePush(MsVM* vm, MsFrame frame) {
 }
 
 int32_t msGStackReserve(MsG* g, int32_t slots) {
+  if (slots > (1 << 30)) {  // 调用方可控 slots：再倍增即溢出 int32（且必超任何预算）——直接判超预算
+    return 0;
+  }
   int32_t cap = (int32_t)(MS_STACK_START_BYTES / sizeof(MsValue));
   while (cap < slots) {
     cap *= 2;

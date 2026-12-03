@@ -92,7 +92,6 @@ int32_t msSchedDefaultWorkers(void);  // MS_SCHED_WORKERS：十进制 ≥1（上
 void msSchedInit(MsVM* vm);           // vm->heap 就绪后调用：workers / runq / 主 G；不拉线程
 void msSchedFree(MsVM* vm);           // msGLeave 同步活寄存器后释放全部 G 与调度器（vm->sched / g 清零）
 MsG* msGNew(MsSched* s, MsGFn fn, void* arg);  // RUNNABLE，入 allG；NULL = OOM
-int32_t msGStackReserve(MsG* g, int32_t slots);  // stack.c：parked G 显式分配值栈；返回容量槽数，0 = 超预算/OOM
 void msGSetState(MsSched* s, MsG* g, MsGState st);  // 24 §2 合法迁移（MS_ASSERT 守卫；同态幂等）
 int32_t msSchedCountState(MsSched* s, MsGState st);
 // 寄存器换入换出（spec §2）：enter 时若 vm->g != g 先 leave 当前 G；leave 把活寄存器写回 vm->g->ctx

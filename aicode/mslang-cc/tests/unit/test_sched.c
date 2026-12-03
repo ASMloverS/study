@@ -199,8 +199,13 @@ TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需
   EXPECT_EQ(ctx, start * 2, cap2);
   EXPECT(ctx, g->ctx.stackTop == 0);  // 仅分配，不改栈顶
   EXPECT_EQ(ctx, 0, msGStackReserve(g, start * 2 + 1));  // 4 × 8KB > 16KB 预算 → 0
+  EXPECT_EQ(ctx, 0, msGStackReserve(g, INT32_MAX));  // 调用方可控 slots：倍增溢出守卫 → 0
   msVmFree(&vm);
 }
+
+// T028：stackOverflowInsideGenerator 的预算窗口按 x64 槽几何推算——布局漂移须编译期炸出而非空过
+_Static_assert(sizeof(MsValue) == 40 && sizeof(MsFrame) == 40,
+               "stackOverflowInsideGenerator budget window assumes x64 slot geometry");
 
 TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压入处溢出（可 catch）→ 协程原样留 SUSPENDED，再恢复 upvalue 不失同步
   // 几何相关（无法去几何化）：溢出须恰好落在恢复期 msGFramePush。帧数组首块 = 8KB / sizeof(MsFrame)（x64：204 帧）；
@@ -242,7 +247,9 @@ TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压
 TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 catch：忽略返回值（PRE_DISPATCH）与显式出口（dispatchExit）
   // 溢出恒落在每层首个被尝试的 push（栈容量 204·2^k 槽，对齐关系与预算无关）：普通 deep 落在忽略返回值的
   // LOAD_LOCAL/LOAD_CONST 上，测不到显式出口的缺口；体首为 CLOSURE 的变体（fn/cl 压栈失败即 goto dispatchExit）
-  // 则各预算均落在显式出口上——两脚本 × 各预算共同覆盖
+  // 则各预算均落在显式出口上——两脚本 × 各预算共同覆盖。
+  // 再验证义务：脚本 1 今日落在显式出口 push 上；编译器局部槽分配变更可把它挪到忽略返回值的 push 上而令该覆盖
+  // 静默丢失（用例仍过）——编译器变更后须重跑红检（临时去掉 dispatchExit 块，脚本 1 应在各预算均未捕获）
   static const char* const kScripts[] = {
       "func deep(n) {\n"
       "    if n == 0 { return 0 }\n"
