@@ -276,6 +276,20 @@ TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 c
   }
 }
 
+TEST(traceCappedOnDeepOverflow) {  // 远超上限的深溢出：trace 仅记最内 MS_EXC_TRACE_MAX_FRAMES 帧 + 1 条省略条目（caught 异常同样封顶）
+  setEnv("MS_STACK_MAX", "4194304");  // 4MB：数万帧（未封顶实测 52224 条）
+  RunResult r = runSrc(
+      "func f() { return f() }\n"
+      "try { f() } catch e { print(len(e.trace)) }\n"
+      "print(\"caught\")\n");
+  setEnv("MS_STACK_MAX", "");
+  char want[32];
+  snprintf(want, sizeof(want), "%d\ncaught\n", MS_EXC_TRACE_MAX_FRAMES + 1);
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, want, r.out);
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -283,7 +297,7 @@ int main(int argc, char** argv) {
   const TestFn tests[] = {
       gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
       stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
-      stackOverflowCaughtAtEveryBudget,
+      stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

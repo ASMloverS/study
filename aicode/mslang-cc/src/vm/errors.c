@@ -113,7 +113,8 @@ bool msExcHasTrace(MsVM* vm, const MsObjInstance* inst) {
   return has;
 }
 
-// trace 构建：frames 顶→底每帧 "file:line:fn"（模块帧 name=="main" → <module>）；
+// trace 构建：frames 顶→底每帧 "file:line:fn"（模块帧 name=="main" → <module>）；T028：仅记最内 MS_EXC_TRACE_MAX_FRAMES 帧，
+// 其余帧折为末尾单条省略条目；
 // T026 移动修正：inst/trace 经各自 root 槽下标取用（串分配是 GC 窗口，二者均可移动）
 bool msExcAttachTrace(MsVM* vm, MsObjInstance* inst) {
   if (!msVmPush(vm, msValueObj(&inst->head))) {
@@ -124,7 +125,10 @@ bool msExcAttachTrace(MsVM* vm, MsObjInstance* inst) {
   bool ok = trace != NULL && msVmPush(vm, msValueObj(&trace->head));
   if (ok) {
     const int32_t traceSlot = vm->stackTop - 1;
-    for (int32_t i = vm->frameCount - 1; i >= 0; i--) {
+    // T028：仅记最内 MS_EXC_TRACE_MAX_FRAMES 帧（逐帧建串成本随帧数线性），其余帧折为末尾一条省略条目——保序（最内在前）
+    const int32_t innermost = vm->frameCount - 1;
+    const int32_t omitted = innermost + 1 > MS_EXC_TRACE_MAX_FRAMES ? innermost + 1 - MS_EXC_TRACE_MAX_FRAMES : 0;
+    for (int32_t i = innermost; i >= omitted; i--) {
       const MsFrame* f = &vm->frames[i];
       const Chunk* c = f->chunk;
       int32_t line = chunkLineAt(c, f->ip > 0 ? f->ip - 1 : 0);  // ip 后退一字节 = 挂起指令偏移
@@ -146,6 +150,14 @@ bool msExcAttachTrace(MsVM* vm, MsObjInstance* inst) {
       if (s == NULL || !msObjListPush(vm, (MsObjList*)vm->stack[traceSlot].as.obj, msValueObj(&s->head))) {
         ok = false;  // push 非 GC 点（obj_list.c）：s 刚建未历窗口
         break;
+      }
+    }
+    if (ok && omitted > 0) {
+      char buf[64];  // C 局部过分配窗口：inst/trace 已栈 root
+      int n = snprintf(buf, sizeof(buf), "\xE2\x80\xA6 (+%d frames)", omitted);  // U+2026 HORIZONTAL ELLIPSIS
+      MsObjString* s = n > 0 && n < (int)sizeof(buf) ? msObjStringNew(vm, buf, n) : NULL;  // GC 窗口
+      if (s == NULL || !msObjListPush(vm, (MsObjList*)vm->stack[traceSlot].as.obj, msValueObj(&s->head))) {
+        ok = false;
       }
     }
     if (ok) {
