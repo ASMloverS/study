@@ -1081,7 +1081,7 @@ git commit -m "✨ feat(sched): growable goroutine stack with byte budget and ca
 - Create: `src/sched/worker.c`（本任务仅 `msWorkerRun`）
 - Modify: `src/sched/sched.c`（runq push/pop/len、全局 runq、`msSchedEnqueue`、`msSchedSteal`）、`CMakeLists.txt`（`worker.c` 入库）、`tests/unit/test_sched.c`
 
-- [ ] **Step 3.1: 写失败测试**（`test_sched.c` 追加四用例；用例表末尾追加 `runqFifo, stealHalf, globalFifo, runqSpill`）
+- [x] **Step 3.1: 写失败测试**（`test_sched.c` 追加四用例；用例表末尾追加 `runqFifo, stealHalf, globalFifo, runqSpill`）
 
 ```c
 TEST(runqFifo) {  // 投 3 假 G → 执行序 = 入队序；执行后 DEAD、owner = 运行它的 worker
@@ -1175,12 +1175,12 @@ TEST(runqSpill) {  // 本地 runq 满（256）再投 1 → 旧半队 128 溢入�
 }
 ```
 
-- [ ] **Step 3.2: 构建并确认失败**
+- [x] **Step 3.2: 构建并确认失败**
 
 Run: `cmake --build build`
 Expected: 链接失败——`msSchedRunqPush/msSchedRunqPop/msSchedRunqLen/msSchedSteal/msSchedStealCount(已存在)/msSchedEnqueue/msSchedGlobalPop/msSchedGlobalLen/msWorkerRun` 未解析。
 
-- [ ] **Step 3.3: sched.c 实装 runq / 全局队列 / 窃取**（在 `runqFree` 之后追加 runq 操作；文件末尾追加全局队列与窃取）
+- [x] **Step 3.3: sched.c 实装 runq / 全局队列 / 窃取**（在 `runqFree` 之后追加 runq 操作；文件末尾追加全局队列与窃取）
 
 ```c
 // ---- 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）----
@@ -1350,7 +1350,7 @@ int32_t msSchedSteal(MsM* m) {
 
 （`globalPushLocked` 须位于 `msSchedRunqPush` 之前——放在 runq 基座之后、`msSchedRunqPush` 之前。）
 
-- [ ] **Step 3.4: `src/sched/worker.c`——执行一个 G**
+- [x] **Step 3.4: `src/sched/worker.c`——执行一个 G**
 
 ```c
 // worker 循环（T028）：执行 G / 取 G / park / 线程池启停 / 主线程入口（spec §3）
@@ -1387,7 +1387,7 @@ void msWorkerRun(MsM* m, MsG* g) {
 `CMakeLists.txt`: `target_sources(ms_sched PRIVATE src/sched/stack.c)` 改为 `target_sources(ms_sched PRIVATE src/sched/stack.c src/sched/worker.c)`，
 Run: `cmake --preset debug`
 
-- [ ] **Step 3.5: 构建并验证**
+- [x] **Step 3.5: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（12 用例）
@@ -1395,7 +1395,7 @@ Expected: PASS（12 用例）
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 203/203
 
-- [ ] **Step 3.6: Commit**
+- [x] **Step 3.6: Commit**
 
 ```bash
 git add src/sched/sched.c src/sched/worker.c CMakeLists.txt tests/unit/test_sched.c
