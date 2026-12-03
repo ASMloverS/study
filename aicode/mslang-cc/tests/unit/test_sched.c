@@ -6,6 +6,7 @@
 
 #include "gc/gc.h"
 #include "obj/obj_string.h"
+#include "plat/plat_time.h"
 #include "sched/sched.h"
 #include "sched/stack.h"
 #include "test_harness.h"
@@ -20,17 +21,17 @@ static void setEnv(const char* k, const char* v) {
 #endif
 }
 
-// 假 G 记录器：fn 对计数器原子 +1（线程池下并发）；单线程用例另记执行序（g->id）
+// 假 G 记录器：fn 对计数器原子 +1（线程池下并发）；另记执行序（g->id）：槽位号经原子取号，并发下各写各槽、互不重叠
 typedef struct FakeLog {
   PlatAtomic ran, runningSeen;
   int32_t order[16];
-  int32_t orderCount;
+  PlatAtomic orderCount;
 } FakeLog;
 
 static void fakeLogInit(FakeLog* log) {
   platAtomicInit(&log->ran, 0);
   platAtomicInit(&log->runningSeen, 0);
-  log->orderCount = 0;
+  platAtomicInit(&log->orderCount, 0);
 }
 
 static void fakeFn(MsG* g) {
@@ -39,8 +40,9 @@ static void fakeFn(MsG* g) {
     platAtomicAdd(&log->runningSeen, 1, memory_order_relaxed);
   }
   platAtomicAdd(&log->ran, 1, memory_order_relaxed);
-  if (log->orderCount < 16) {
-    log->order[log->orderCount++] = g->id;
+  const int32_t idx = (int32_t)platAtomicAdd(&log->orderCount, 1, memory_order_relaxed);  // 返回旧值 = 本次槽位
+  if (idx < 16) {
+    log->order[idx] = g->id;
   }
 }
 
@@ -465,16 +467,19 @@ TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同�
   msVmFree(&vm);
 }
 
-// 等待调度器计数达标（最多 maxMs 毫秒；单测等线程就位）
+// 等待调度器计数达标（墙钟上限 maxMs 毫秒；单测等线程就位。Sleep(1) 的真实粒度由平台决定，超时不可按迭代数折算）
 static bool waitCount(MsSched* s, bool sleeping, int32_t target, int32_t maxMs) {
-  for (int32_t t = 0; t < maxMs; t++) {
+  const ms_i64 deadline = platTimeMonotonicMs() + maxMs;
+  for (;;) {
     const int32_t n = sleeping ? msSchedSleepingCount(s) : msSchedCountState(s, MS_G_DEAD);
     if (n >= target) {
       return true;
     }
+    if (platTimeMonotonicMs() >= deadline) {
+      return false;
+    }
     platThreadSleepMs(1);
   }
-  return false;
 }
 
 TEST(startStopIdle) {  // Start → N-1 个 worker 全部 park → Stop 干净 join；重复 3 轮
