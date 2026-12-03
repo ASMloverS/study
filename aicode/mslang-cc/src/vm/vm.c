@@ -630,7 +630,7 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
       return;  // StackOverflow 槽已置；栈由 unwind 废弃（不恢复 stackTop）
     }
   }
-  msVmRunFrames(vm);
+  msSchedMain(vm);  // T028：主 G 在调度器骨架上运行（worker 0 = 主线程）
 }
 
 // T023：raise + unwind 单点封装（RUNTIME_ERROR 宏体共用）：true = 已 resume（outIp/outStackTop 有效）
@@ -3214,6 +3214,7 @@ void msVmRunFrames(MsVM* vm) {
       if (--vm->safepointBudget <= 0) {
         vm->safepointBudget = MS_SAFEPOINT_BUDGET;
       }
+      msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）
       NEXT();
 
       OPCODE(OP_FORMAT_STRING) {  // <const k-interp>：表达式值已在栈顶区；逐段 str 形态拼接（D10）

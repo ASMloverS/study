@@ -465,6 +465,142 @@ TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同�
   msVmFree(&vm);
 }
 
+// 等待调度器计数达标（最多 maxMs 毫秒；单测等线程就位）
+static bool waitCount(MsSched* s, bool sleeping, int32_t target, int32_t maxMs) {
+  for (int32_t t = 0; t < maxMs; t++) {
+    const int32_t n = sleeping ? msSchedSleepingCount(s) : msSchedCountState(s, MS_G_DEAD);
+    if (n >= target) {
+      return true;
+    }
+    platThreadSleepMs(1);
+  }
+  return false;
+}
+
+TEST(startStopIdle) {  // Start → N-1 个 worker 全部 park → Stop 干净 join；重复 3 轮
+  setEnv("MS_SCHED_WORKERS", "4");
+  for (int round = 0; round < 3; round++) {
+    MsVM vm;
+    msVmInit(&vm);
+    MsSched* s = vm.sched;
+    EXPECT_EQ(ctx, 4, s->workerCount);
+    EXPECT_EQ(ctx, 0, s->started);
+    msSchedStart(s);
+    EXPECT_EQ(ctx, 4, s->started);
+    EXPECT(ctx, waitCount(s, true, 3, 5000));  // 3 个线程 worker 全部 park
+    EXPECT_EQ(ctx, 3, msSchedSleepingCount(s));
+    msSchedStop(s);
+    EXPECT(ctx, msSchedStopping(s));
+    for (int i = 1; i < 4; i++) {
+      EXPECT(ctx, s->workers[i].thread == NULL);
+    }
+    msVmFree(&vm);
+  }
+  setEnv("MS_SCHED_WORKERS", "");
+}
+
+TEST(poolRunsFakeGs) {  // 线程池真跑：4 worker（3 线程）从全局 runq 取 16 个假 G 执行至 DEAD
+  setEnv("MS_SCHED_WORKERS", "4");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  FakeLog log;
+  fakeLogInit(&log);
+  msSchedStart(s);
+  EXPECT(ctx, waitCount(s, true, 3, 5000));  // 先等 3 个线程 worker 全部 park：后续入队须经 signal 唤醒（丢唤醒可检出）
+  for (int i = 0; i < 16; i++) {
+    msSchedEnqueue(s, newFake(&vm, &log));
+  }
+  EXPECT(ctx, waitCount(s, false, 16, 10000));
+  EXPECT_EQ(ctx, 16, msSchedCountState(s, MS_G_DEAD));  // 主 G 仍 RUNNING，不计入
+  EXPECT_EQ(ctx, 16, ran(&log));
+  EXPECT_EQ(ctx, 16, (int32_t)platAtomicLoad(&log.runningSeen, memory_order_relaxed));
+  msSchedStop(s);
+  msVmFree(&vm);
+}
+
+TEST(findWorkOrder) {  // 本地 → 全局 → 窃取；全空 → NULL
+  setEnv("MS_SCHED_WORKERS", "2");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  MsM* m0 = &s->workers[0];
+  MsM* m1 = &s->workers[1];
+  FakeLog log;
+  fakeLogInit(&log);
+  MsG* local = newFake(&vm, &log);
+  MsG* glob = newFake(&vm, &log);
+  msSchedRunqPush(m0, local);
+  msSchedEnqueue(s, glob);
+  MsG* g = msSchedFindWork(m0);
+  EXPECT(ctx, g == local);  // 本地优先
+  g = msSchedFindWork(m0);
+  EXPECT(ctx, g == glob);  // 其次全局
+  g = msSchedFindWork(m0);
+  EXPECT(ctx, g == NULL);  // 全空
+  MsG* victim = newFake(&vm, &log);
+  msSchedRunqPush(m0, victim);
+  g = msSchedFindWork(m1);
+  EXPECT(ctx, g == victim);  // m1 本地/全局皆空 → 窃取 m0
+  g = msSchedFindWork(m1);
+  EXPECT(ctx, g == NULL);
+  msVmFree(&vm);
+}
+
+TEST(deadlockDetect) {  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SLEEPING ∧ eventsPending == 0
+  MsVM vm;
+  msVmInit(&vm);
+  MsSched* s = vm.sched;
+  MsG* g1 = msGNew(s, NULL, NULL);
+  MsG* g2 = msGNew(s, NULL, NULL);
+  EXPECT(ctx, !msSchedDeadlocked(s));  // 主 G RUNNING + 两 RUNNABLE
+  msGSetState(s, g1, MS_G_RUNNING);
+  msGSetState(s, g1, MS_G_WAITING);
+  msGSetState(s, g2, MS_G_RUNNING);
+  msGSetState(s, g2, MS_G_SLEEPING);
+  EXPECT(ctx, !msSchedDeadlocked(s));  // 主 G 仍 RUNNING
+  msGSetState(s, s->mainG, MS_G_WAITING);
+  EXPECT(ctx, msSchedDeadlocked(s));   // 全员等待且无事件源
+  s->eventsPending = 1;
+  EXPECT(ctx, !msSchedDeadlocked(s));  // 有待办事件（定时器/IO）：非死锁
+  s->eventsPending = 0;
+  msGSetState(s, g2, MS_G_RUNNABLE);
+  EXPECT(ctx, !msSchedDeadlocked(s));  // 有就绪 G
+  msVmFree(&vm);
+}
+
+TEST(workersConsistent) {  // 同一脚本在 1/2/4/8 worker 下输出逐字一致（真线程启停，经 msVmRun → msSchedMain）
+  static const char* kSrc =
+      "func counter() {\n"
+      "    var n = 0\n"
+      "    return func() { n += 1; return n }\n"
+      "}\n"
+      "var c = counter()\n"
+      "var total = 0\n"
+      "for i in range(50) { total += c() }\n"
+      "print(total, c())\n"
+      "var xs = [3, 1, 2]\n"
+      "xs.sort()\n"
+      "print(xs)\n";
+  const char* ks[] = {"1", "2", "4", "8"};
+  char* outs[4] = {NULL, NULL, NULL, NULL};
+  for (int i = 0; i < 4; i++) {
+    setEnv("MS_SCHED_WORKERS", ks[i]);
+    RunResult r = runSrc(kSrc);
+    outs[i] = r.out;
+    EXPECT(ctx, r.compileOk && !r.hasError);
+  }
+  setEnv("MS_SCHED_WORKERS", "");
+  for (int i = 1; i < 4; i++) {
+    EXPECT_STREQ(ctx, outs[0], outs[i]);
+  }
+  for (int i = 0; i < 4; i++) {
+    free(outs[i]);
+  }
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -474,6 +610,7 @@ int main(int argc, char** argv) {
       stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
       stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
       runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
+      startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
