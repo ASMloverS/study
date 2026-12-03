@@ -1173,6 +1173,10 @@ MsValue msVmCollectStackToList(MsVM* vm, int32_t n) {
 // argv 值拷贝逐个压栈（调用窗口 GC root；首压前无分配窗口，C 局部实参安全）后调用并弹净实参；
 // 错误槽已置返回 false
 bool msVmCallNative(MsVM* vm, const MsValue* f, const MsValue* argv, int32_t argc, MsValue* out) {
+  // T028：f 可别名值栈（调用方多传 &vm->stack[base + 1]）——入口即按值取 fn（首压前无分配窗口）：下方 ensure 可扩容
+  // 搬移栈缓冲，其后再解引用 f 即悬垂。argv 按契约为 C 局部 / 堆列表元素（dunder.c 同款纪律）不别名栈，且压栈循环须
+  // 先于 ensure：若先行 ensure，别名栈的 argv 在首迭代前即悬垂
+  const MsValue fn = *f;
   for (int32_t i = 0; i < argc; i++) {
     if (!msVmPush(vm, argv[i])) {
       return false;  // StackOverflow 槽已置
@@ -1181,7 +1185,7 @@ bool msVmCallNative(MsVM* vm, const MsValue* f, const MsValue* argv, int32_t arg
   if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {
     return false;  // StackOverflowError 已 raise（错误路径不恢复 stackTop：整场 run 经 unwind 废弃）
   }
-  MsValue r = f->as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
+  MsValue r = fn.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
   vm->stackTop -= argc;
   if (vm->hasError) {
     return false;  // 错误槽已置（整栈由 unwind 废弃）

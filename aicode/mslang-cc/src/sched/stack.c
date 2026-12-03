@@ -70,7 +70,7 @@ static size_t ctxBytes(int32_t stackCap, int32_t frameCap) {
   return (size_t)stackCap * sizeof(MsValue) + (size_t)frameCap * sizeof(MsFrame);
 }
 
-bool msGStackEnsure(MsVM* vm, int32_t needSlots) {
+bool msGStackMakeRoom(MsVM* vm, int32_t needSlots) {
   MS_ASSERT(vm->g != NULL);
   if (vm->stackTop + needSlots <= vm->stackCap) {
     return true;
@@ -83,14 +83,21 @@ bool msGStackEnsure(MsVM* vm, int32_t needSlots) {
     stackRealloc(vm, newCap);
     return true;
   }
-  // 超预算：应急扩至栈顶 + headroom（raise 路径自身要压栈：inst/msg root）→ 首个溢出 raise 后返回 false；
-  // 已有错误在身（raise 路径压栈触顶）则放行
-  const bool erroring = vm->hasError;
+  // 超预算：应急扩至栈顶 + headroom——raise 路径自身要压栈（inst/msg root），msVmPush 亦先落槽（root）后 raise
   stackRealloc(vm, vm->stackTop + needSlots + MS_STACK_HEADROOM_SLOTS);
+  return false;
+}
+
+bool msGStackRaiseOverflow(MsVM* vm) {
+  const bool erroring = vm->hasError;  // 首个溢出 raise 后 false；已有错误在身（raise 路径压栈触顶）则放行
   if (!erroring) {
     stackOverflow(vm);
   }
   return erroring;
+}
+
+bool msGStackEnsure(MsVM* vm, int32_t needSlots) {
+  return msGStackMakeRoom(vm, needSlots) || msGStackRaiseOverflow(vm);
 }
 
 bool msGFramePush(MsVM* vm, MsFrame frame) {

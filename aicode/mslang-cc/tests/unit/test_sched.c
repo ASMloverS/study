@@ -202,13 +202,50 @@ TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需
   msVmFree(&vm);
 }
 
+TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压入处溢出（可 catch）→ 协程原样留 SUSPENDED，再恢复 upvalue 不失同步
+  // 几何相关（无法去几何化）：溢出须恰好落在恢复期 msGFramePush。帧数组首块 = 8KB / sizeof(MsFrame)（x64：204 帧）；
+  // dive(D) 共 D+1 帧，模块帧 + D+1 = 首块 恰满 → 生成器帧压入即首个需扩容者。预算 40960 须落在
+  // [值栈 816 槽 + 帧 204, 值栈 816 槽 + 帧 408) = [40800, 48960)：递归峰值（2×203 + 模块局部）迫使值栈长到 816 槽，
+  // 帧数组倍增到 408 却放不下。深度过大（如 100000）则在到达 next(g) 前即溢出、生成器未被恢复——测不到本缺陷
+  const int32_t depth = (int32_t)(MS_STACK_START_BYTES / sizeof(MsFrame)) - 2;  // x64：202
+  char src[512];
+  snprintf(src, sizeof(src),
+           "func gen() {\n"
+           "    var x = 1\n"
+           "    var inc = func() { x = x + 10 }\n"  // x：生成器帧局部，被闭包捕获（挂起闭合 / 恢复重联）
+           "    yield inc\n"
+           "    yield x\n"
+           "}\n"
+           "func dive(n) {\n"
+           "    if n == 0 { return next(g) }\n"
+           "    return dive(n - 1)\n"
+           "}\n"
+           "var g = gen()\n"
+           "var inc = next(g)\n"
+           "try {\n"
+           "    var d = dive(%d)\n"
+           "    print(d)\n"
+           "} catch e {\n"
+           "    print(\"caught\")\n"
+           "}\n"
+           "inc()\n"
+           "print(next(g))\n",
+           depth);
+  setEnv("MS_STACK_MAX", "40960");
+  RunResult r = runSrc(src);
+  setEnv("MS_STACK_MAX", "");
+  EXPECT(ctx, r.compileOk && !r.hasError);
+  EXPECT_STREQ(ctx, "caught\n11\n", r.out);  // 重联后压帧失败（旧序）为 "caught\n1\n"：x 槽与闭包失同步
+  free(r.out);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
   typedef void (*TestFn)(TestCtx*);
   const TestFn tests[] = {
       gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
-      stackMigration, stackLimitCatchable, stackReserveParked,
+      stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

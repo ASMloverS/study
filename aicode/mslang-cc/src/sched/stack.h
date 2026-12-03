@@ -14,7 +14,13 @@
 // env MS_STACK_MAX（十进制字节）：< 2 × 8KB（两块初始缓冲）、溢出、首尾空白/尾随垃圾均回落缺省
 size_t msStackMaxBytes(void);
 
-// 值栈容量保证（当前 G 预算内，×2 复制迁移 + 开放 upvalue 重定基）；false = StackOverflowError 已 raise
+// 值栈容量保证，不 raise：true = 容量已足（预算内 ×2 复制迁移 + 开放 upvalue 重定基）；false = 超预算，
+// 已应急扩至栈顶 + need + headroom（落槽容量已备）——调用方自行落槽后以 msGStackRaiseOverflow 收口（msVmPush 先 root 后 raise）
+bool msGStackMakeRoom(MsVM* vm, int32_t needSlots);
+// 超预算收口（msGStackMakeRoom 返回 false 后调用）：物化 StackOverflowError 返回 false；
+// 已有错误在身（raise 路径压栈触顶）则放行返回 true
+bool msGStackRaiseOverflow(MsVM* vm);
+// 值栈容量保证（当前 G 预算内，×2 复制迁移 + 开放 upvalue 重定基）：MakeRoom，超预算则 RaiseOverflow；false = StackOverflowError 已 raise
 bool msGStackEnsure(MsVM* vm, int32_t needSlots);
 // 帧数组 +1（同一字节预算）；语义同上
 bool msGFramePush(MsVM* vm, MsFrame frame);

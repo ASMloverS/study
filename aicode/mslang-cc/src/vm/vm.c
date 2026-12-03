@@ -201,11 +201,12 @@ void msVmFree(MsVM* vm) {
 }
 
 bool msVmPush(MsVM* vm, MsValue v) {
-  if (!msGStackEnsure(vm, 1)) {  // T028：字节预算 + ×2 迁移（开放 upvalue 重定基在 stack.c）；超限 raise
-    return false;  // StackOverflowError 已 raise（调用方按错误槽处理）
-  }
+  // T028：字节预算 + ×2 迁移（开放 upvalue 重定基在 stack.c）。超预算时应急余量已保证落槽容量——先落槽后 raise：
+  // 值在 raise 的分配窗口（异常实例 / trace 串）居栈 root 面而非仅存 C 局部；忽略返回值的调用方续跑至指令边界
+  //（PRE_DISPATCH 统一 unwind）期间栈形平衡。检查返回值的调用方不受影响（其 unwind 截断 stackTop）
+  const bool ok = msGStackMakeRoom(vm, 1);
   vm->stack[vm->stackTop++] = v;
-  return true;
+  return ok || msGStackRaiseOverflow(vm);  // false = StackOverflowError 已 raise（调用方按错误槽处理）
 }
 
 static MsValue pop(MsVM* vm) {
