@@ -51,7 +51,7 @@ spec: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 �
 - Create: `src/sched/sched.h`、`src/sched/sched.c`（覆盖占位）、`src/sched/stack.h`、`src/sched/stack.c`（本任务仅 `msStackMaxBytes`）、`tests/unit/test_sched.c`
 - Modify: `src/plat/plat_thread.h/.c`（`platCpuCount`、`platThreadSleepMs`）、`src/vm/vm.h`（前向声明 + `sched`/`g` 字段）、`src/vm/vm.c`（include、`msVmInit` 尾钩、`msVmFree` 改经调度器释放）、`CMakeLists.txt`、`tests/CMakeLists.txt`
 
-- [ ] **Step 1.1: 写失败测试**（`tests/unit/test_sched.c` 新建；分两次写入：前 60 行 / 余下）
+- [x] **Step 1.1: 写失败测试**（`tests/unit/test_sched.c` 新建；分两次写入：前 60 行 / 余下）
 
 ```c
 // T028 调度器骨架与可增长栈单测：G 生命周期/换入换出/env → 可增长栈 → runq/窃取 → 线程池 → GC roots/死锁
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
 }
 ```
 
-- [ ] **Step 1.2: 注册测试并确认失败**
+- [x] **Step 1.2: 注册测试并确认失败**
 
 `tests/CMakeLists.txt` 末尾追加:
 
@@ -241,7 +241,7 @@ Expected: 链接失败——`test_sched.exe` 未解析符号 `msSchedInit/msGNew
 （若 configure 报 `ms_sched ↔ ms_vm/ms_gc` 循环依赖：CMake 对静态库循环以重复链接行处理，正常不报；万一报错，把
 `target_link_libraries(ms_sched PUBLIC ms_vm ms_gc ms_obj ms_plat)` 改为 `PRIVATE` 并在 `tests/CMakeLists.txt` 的 sched 行保持显式列出——语义不变。）
 
-- [ ] **Step 1.3: plat 新增 `platCpuCount` / `platThreadSleepMs`**
+- [x] **Step 1.3: plat 新增 `platCpuCount` / `platThreadSleepMs`**
 
 `src/plat/plat_thread.h` 在 `platThreadYield` 声明（`:27`）之后追加:
 
@@ -277,7 +277,7 @@ void platThreadSleepMs(uint32_t ms) {
 }
 ```
 
-- [ ] **Step 1.4: `src/sched/stack.h` / `stack.c`（本任务仅常量与 env 解析；Task 2 补齐增长逻辑）**
+- [x] **Step 1.4: `src/sched/stack.h` / `stack.c`（本任务仅常量与 env 解析；Task 2 补齐增长逻辑）**
 
 ```c
 // src/sched/stack.h
@@ -319,7 +319,7 @@ size_t msStackMaxBytes(void) {
 }
 ```
 
-- [ ] **Step 1.5: `src/sched/sched.h`**（覆盖占位库的头文件——头文件无占位，新建；完整 API 一次写就，Task 3/4/5 依次实装其余声明）
+- [x] **Step 1.5: `src/sched/sched.h`**（覆盖占位库的头文件——头文件无占位，新建；完整 API 一次写就，Task 3/4/5 依次实装其余声明）
 
 ```c
 // 调度器骨架（T028，24 §1-§4 §8 §9）：G（执行上下文 + 状态）/ M（worker + 本地 runq）/ 全局 runq / 窃取 / park；
@@ -452,7 +452,7 @@ void msSchedMarkRoots(MsVM* vm);   // gcMarkRoots 尾接：parked G 的 ctx（Ta
 #endif  // INCLUDE_MS_SCHED_SCHED_H_
 ```
 
-- [ ] **Step 1.6: `src/sched/sched.c`**（覆盖占位；本任务实装生命周期 / 状态 / 换入换出 / 观测，其余 Task 3-5 追加；分两次写入）
+- [x] **Step 1.6: `src/sched/sched.c`**（覆盖占位；本任务实装生命周期 / 状态 / 换入换出 / 观测，其余 Task 3-5 追加；分两次写入）
 
 ```c
 // 调度器骨架实现（T028）：G/M 结构、生命周期、状态机、寄存器换入换出、runq/窃取、判定
@@ -662,7 +662,7 @@ int32_t msSchedStealCount(MsSched* s) {
 }
 ```
 
-- [ ] **Step 1.7: VM 接线**
+- [x] **Step 1.7: VM 接线**
 
 `src/vm/vm.h`：`:18`（`typedef struct MsTryRecord MsTryRecord;`）之后追加两行前向声明；`MsVM` 的 `int32_t safepointBudget;`（`:96`）之后追加两字段:
 
@@ -684,7 +684,7 @@ typedef struct MsG MsG;          // G 执行上下文（sched/sched.h，T028；�
   msSchedFree(vm);  // T028：活寄存器写回主 G 后释放全部 G 的缓冲（值栈/帧/try 栈）与调度器
 ```
 
-- [ ] **Step 1.8: 构建并验证**
+- [x] **Step 1.8: 构建并验证**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（5 用例：gLifecycle / gEnterLeave / workerCountEnv / nurseryShared / stackMaxEnv）
@@ -692,7 +692,7 @@ Expected: PASS（5 用例：gLifecycle / gEnterLeave / workerCountEnv / nurseryS
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 202/202（基线 201 + sched；既有测试经 `msVmInit/msVmFree` 钩子零行为变化）
 
-- [ ] **Step 1.9: Commit**
+- [x] **Step 1.9: Commit**
 
 ```bash
 git add src/sched src/plat/plat_thread.h src/plat/plat_thread.c src/vm/vm.h src/vm/vm.c CMakeLists.txt tests/CMakeLists.txt tests/unit/test_sched.c
