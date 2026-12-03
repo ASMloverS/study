@@ -710,15 +710,10 @@ void msVmRunFrames(MsVM* vm) {
 #define MS_STATS_IC_MISS(vm) ((void)0)
 #endif
 
-// T028：错误槽已置且 curExc 非 nil = 已 raise 而未经 unwind 的异常（msVmPush 忽略返回值处栈溢出）→ 统一
-// unwind-resume（可 catch）；直写槽错误（curExc nil，如 OOM 旧路径直报）保持直接收口
 #define PRE_DISPATCH()                                          \
   do {                                                          \
     if (vm->hasError) {                                         \
-      if (msIsNil(&vm->curExc)) {                               \
-        goto dispatchExit;                                      \
-      }                                                         \
-      UNWIND_OR_EXIT();                                         \
+      goto dispatchExit;                                        \
     }                                                           \
     instrOff = ip;                                              \
     op = code[ip++];                                            \
@@ -3421,7 +3416,7 @@ void msVmRunFrames(MsVM* vm) {
 #endif
 
 dispatchExit:
-  // T028：显式出口（push 失败等直落此处的 goto）若携已 raise 而未搜 catch 的异常，补做 unwind-resume——溢出
+  // T028：显式出口（push 失败等直落此处的 goto，含忽略返回值的 push 经 PRE_DISPATCH 到此）若携已 raise 而未搜 catch 的异常，补做 unwind-resume——溢出
   // 可否捕获不取决于落在哪个 opcode。已 unwind 为 uncaught 者再调 msVmUnwind 为空操作（frameCount < entry）；
   // nil-curExc 直写槽错误（如 OOM 旧路径直报）仍直退
   if (vm->hasError && !msIsNil(&vm->curExc)) {
