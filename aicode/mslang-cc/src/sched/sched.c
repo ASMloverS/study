@@ -22,6 +22,87 @@ static void runqFree(MsRunq* q) {
   q->items = NULL;
 }
 
+// ---- 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）----
+static int32_t runqLen(const MsRunq* q) { return q->tail - q->head; }
+
+static bool runqPushLocked(MsRunq* q, MsG* g) {
+  if (runqLen(q) >= q->cap) {
+    return false;
+  }
+  q->items[q->tail % q->cap] = g;
+  q->tail++;
+  return true;
+}
+
+static MsG* runqPopLocked(MsRunq* q) {
+  if (runqLen(q) == 0) {
+    return NULL;
+  }
+  MsG* g = q->items[q->head % q->cap];
+  q->head++;
+  if (q->head >= q->cap) {  // 同步回绕：head/tail 保持 [0, 2cap)，int32 永不溢出
+    q->head -= q->cap;
+    q->tail -= q->cap;
+  }
+  return g;
+}
+
+// 全局 runq 尾进（持 mu）；须先于首个调用方 msSchedRunqPush 定义（溢出路径）
+static void globalPushLocked(MsSched* s, MsG* g) {
+  if (s->globalTail == s->globalCap) {
+    if (s->globalHead > 0) {  // 先压缩
+      memmove(s->globalRunq, s->globalRunq + s->globalHead, sizeof(MsG*) * (size_t)(s->globalTail - s->globalHead));
+      s->globalTail -= s->globalHead;
+      s->globalHead = 0;
+    } else {
+      const int32_t newCap = s->globalCap == 0 ? 64 : s->globalCap * 2;
+      MsG** p = realloc(s->globalRunq, sizeof(MsG*) * (size_t)newCap);
+      MS_ASSERT(p != NULL);
+      s->globalRunq = p;
+      s->globalCap = newCap;
+    }
+  }
+  s->globalRunq[s->globalTail++] = g;
+}
+
+void msSchedRunqPush(MsM* m, MsG* g) {
+  MsSched* s = m->sched;
+  platMutexLock(&m->runq.lock);
+  if (runqPushLocked(&m->runq, g)) {
+    platMutexUnlock(&m->runq.lock);
+    return;
+  }
+  MsG* spill[MS_RUNQ_CAP / 2];  // 满：旧半队（头侧）溢入全局 runq，再尾进新 G
+  int32_t n = 0;
+  for (; n < MS_RUNQ_CAP / 2; n++) {
+    spill[n] = runqPopLocked(&m->runq);
+  }
+  (void)runqPushLocked(&m->runq, g);
+  platMutexUnlock(&m->runq.lock);
+  platMutexLock(&s->mu);
+  for (int32_t i = 0; i < n; i++) {
+    globalPushLocked(s, spill[i]);
+  }
+  if (s->sleepingCount > 0) {
+    platCondSignal(&s->cond);
+  }
+  platMutexUnlock(&s->mu);
+}
+
+MsG* msSchedRunqPop(MsM* m) {
+  platMutexLock(&m->runq.lock);
+  MsG* g = runqPopLocked(&m->runq);
+  platMutexUnlock(&m->runq.lock);
+  return g;
+}
+
+int32_t msSchedRunqLen(MsM* m) {
+  platMutexLock(&m->runq.lock);
+  const int32_t n = runqLen(&m->runq);
+  platMutexUnlock(&m->runq.lock);
+  return n;
+}
+
 int32_t msSchedDefaultWorkers(void) {
   const char* env = getenv("MS_SCHED_WORKERS");
   if (env != NULL && env[0] > ' ') {  // 拒前导空白（strtol 族自行跳过，须前置拦截）；尾随垃圾由 *end 判定
@@ -197,4 +278,88 @@ int32_t msSchedSleepingCount(MsSched* s) {
 
 int32_t msSchedStealCount(MsSched* s) {
   return (int32_t)platAtomicLoad(&s->stealCount, memory_order_relaxed);
+}
+
+// ---- 全局 runq（简单 FIFO；mu 保护）----
+void msSchedEnqueue(MsSched* s, MsG* g) {
+  platMutexLock(&s->mu);
+  globalPushLocked(s, g);
+  if (s->sleepingCount > 0) {
+    platCondSignal(&s->cond);
+  }
+  platMutexUnlock(&s->mu);
+}
+
+MsG* msSchedGlobalPop(MsSched* s) {
+  platMutexLock(&s->mu);
+  MsG* g = NULL;
+  if (s->globalHead < s->globalTail) {
+    g = s->globalRunq[s->globalHead++];
+    if (s->globalHead == s->globalTail) {
+      s->globalHead = s->globalTail = 0;
+    }
+  }
+  platMutexUnlock(&s->mu);
+  return g;
+}
+
+int32_t msSchedGlobalLen(MsSched* s) {
+  platMutexLock(&s->mu);
+  const int32_t n = s->globalTail - s->globalHead;
+  platMutexUnlock(&s->mu);
+  return n;
+}
+
+// ---- 窃取：随机起点轮询其他 M，首个非空受害者取 len/2（≥1）；返回偷得数 ----
+static int32_t stealHalf(MsM* v, MsM* t) {
+  MsG* got[MS_RUNQ_CAP / 2];
+  platMutexLock(&v->runq.lock);
+  const int32_t len = runqLen(&v->runq);
+  const int32_t n = len > 1 ? len / 2 : len;
+  for (int32_t i = 0; i < n; i++) {
+    got[i] = runqPopLocked(&v->runq);
+  }
+  platMutexUnlock(&v->runq.lock);
+  if (n == 0) {
+    return 0;
+  }
+  platMutexLock(&t->runq.lock);
+  int32_t pushed = 0;
+  for (; pushed < n; pushed++) {
+    if (!runqPushLocked(&t->runq, got[pushed])) {
+      break;
+    }
+  }
+  platMutexUnlock(&t->runq.lock);
+  if (pushed < n) {  // thief 本地非空且已满：余量入全局
+    platMutexLock(&t->sched->mu);
+    for (int32_t i = pushed; i < n; i++) {
+      globalPushLocked(t->sched, got[i]);
+    }
+    platMutexUnlock(&t->sched->mu);
+  }
+  return n;
+}
+
+int32_t msSchedSteal(MsM* m) {
+  MsSched* s = m->sched;
+  const int32_t n = s->workerCount;
+  if (n <= 1) {
+    return 0;
+  }
+  m->rng ^= m->rng << 13;  // xorshift32
+  m->rng ^= m->rng >> 17;
+  m->rng ^= m->rng << 5;
+  const int32_t start = (int32_t)(m->rng % (uint32_t)n);
+  int32_t total = 0;
+  for (int32_t i = 0; i < n && total == 0; i++) {
+    MsM* v = &s->workers[(start + i) % n];
+    if (v != m) {
+      total = stealHalf(v, m);
+    }
+  }
+  if (total > 0) {
+    platAtomicAdd(&s->stealCount, 1, memory_order_relaxed);
+  }
+  return total;
 }

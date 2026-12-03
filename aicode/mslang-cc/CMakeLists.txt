@@ -127,7 +127,7 @@ target_sources(ms_gc PRIVATE src/gc/weakref.c)  # T027：WeakRef（弱表走查/
 target_sources(ms_gc PRIVATE src/gc/handles.c)  # T027：Handle 注册表（C API 稳定根槽）
 # T028：调度器骨架（G/M/runq/窃取）与可增长栈。以下 target_link_libraries 构成刻意的静态库循环依赖
 # （ms_sched ↔ ms_vm 现即存在；ms_sched ↔ ms_gc 自 Task 5 msSchedMarkRoots 起），符号在最终链接统一解析
-target_sources(ms_sched PRIVATE src/sched/stack.c)
+target_sources(ms_sched PRIVATE src/sched/stack.c src/sched/worker.c)
 target_link_libraries(ms_sched PUBLIC ms_vm ms_gc ms_obj ms_plat)
 target_link_libraries(ms_vm PUBLIC ms_sched)
 target_link_libraries(ms_gc PUBLIC ms_sched)
