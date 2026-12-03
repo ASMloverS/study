@@ -239,6 +239,43 @@ TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压
   free(r.out);
 }
 
+TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 catch：忽略返回值（PRE_DISPATCH）与显式出口（dispatchExit）
+  // 溢出恒落在每层首个被尝试的 push（栈容量 204·2^k 槽，对齐关系与预算无关）：普通 deep 落在忽略返回值的
+  // LOAD_LOCAL/LOAD_CONST 上，测不到显式出口的缺口；体首为 CLOSURE 的变体（fn/cl 压栈失败即 goto dispatchExit）
+  // 则各预算均落在显式出口上——两脚本 × 各预算共同覆盖
+  static const char* const kScripts[] = {
+      "func deep(n) {\n"
+      "    if n == 0 { return 0 }\n"
+      "    return 1 + deep(n - 1)\n"
+      "}\n",
+      "func deep(n) {\n"
+      "    var f = func() { return n }\n"  // 体首 CLOSURE：显式出口
+      "    if n == 0 { return 0 }\n"
+      "    return deep(n - 1) + 1\n"
+      "}\n",
+  };
+  static const char* const kTail =
+      "try { deep(100000) } catch e { print(\"caught: \" + e.str()) }\nprint(\"after\")\n";
+  static const char* const kBudgets[] = {"16384", "24576", "32768", "49152", "65536", "98304", "131072"};
+  char src[512];
+  for (size_t s = 0; s < sizeof(kScripts) / sizeof(kScripts[0]); s++) {
+    snprintf(src, sizeof(src), "%s%s", kScripts[s], kTail);
+    for (size_t b = 0; b < sizeof(kBudgets) / sizeof(kBudgets[0]); b++) {
+      setEnv("MS_STACK_MAX", kBudgets[b]);
+      RunResult r = runSrc(src);
+      setEnv("MS_STACK_MAX", "");
+      if (r.hasError || strstr(r.out, "caught") == NULL) {  // 失败定位（EXPECT 仅报行号）
+        fprintf(stderr, "  [script %u, MS_STACK_MAX=%s] hasError=%d out=[%s]\n", (unsigned)s, kBudgets[b],
+                (int)r.hasError, r.out);
+      }
+      EXPECT(ctx, r.compileOk && !r.hasError);
+      EXPECT(ctx, strstr(r.out, "caught: StackOverflowError") != NULL);
+      EXPECT(ctx, strstr(r.out, "after") != NULL);
+      free(r.out);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -246,6 +283,7 @@ int main(int argc, char** argv) {
   const TestFn tests[] = {
       gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
       stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
+      stackOverflowCaughtAtEveryBudget,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

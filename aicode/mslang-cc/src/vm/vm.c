@@ -826,6 +826,7 @@ void msVmRunFrames(MsVM* vm) {
     goto *dispatchTable[op]; \
   } while (0)
 #define ERROR_RESUME_NEXT() NEXT()  // T023：NEXT 尾即真 goto——宏 do-while 内不落穿
+#define RESUME_DISPATCH() NEXT()    // T028：dispatchExit 续跑点（catch 命中后重入 dispatch；同上真 goto）
 #define TRAP_DEFAULT() L_TRAP:
   PRE_DISPATCH();
   goto *dispatchTable[op];
@@ -835,6 +836,7 @@ void msVmRunFrames(MsVM* vm) {
 // T023：RUNTIME_ERROR 宏尾续跑专用——NEXT=break 会绑住宏体 do-while 落穿处理体尾，故标签直跳
 // 回循环顶重走 PRE_DISPATCH 于新 ip（continue 同病：亦绑 do-while）
 #define ERROR_RESUME_NEXT() goto dispatchResume_
+#define RESUME_DISPATCH() goto dispatchResume_  // T028：dispatchExit 续跑——自循环外跳回循环顶标签（同上）
 #define TRAP_DEFAULT() default:
   for (;;) {
   dispatchResume_:  // T023：resume 续跑点（RUNTIME_ERROR 宏尾跳入）
@@ -3419,5 +3421,20 @@ void msVmRunFrames(MsVM* vm) {
 #endif
 
 dispatchExit:
+  // T028：显式出口（push 失败等直落此处的 goto）若携已 raise 而未搜 catch 的异常，补做 unwind-resume——溢出
+  // 可否捕获不取决于落在哪个 opcode。已 unwind 为 uncaught 者再调 msVmUnwind 为空操作（frameCount < entry）；
+  // nil-curExc 直写槽错误（如 OOM 旧路径直报）仍直退
+  if (vm->hasError && !msIsNil(&vm->curExc)) {
+    msVmUnwind(vm, entry, &unwResumed_, &unwIp_, &unwTop_);
+    if (unwResumed_) {
+      vm->stackTop = unwTop_;
+      frame = &vm->frames[vm->frameCount - 1];
+      chunk = frame->chunk;
+      code = chunk->code;
+      consts = chunk->consts;
+      ip = unwIp_;
+      RESUME_DISPATCH();
+    }
+  }
   return;
 }
