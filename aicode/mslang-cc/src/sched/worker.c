@@ -1,8 +1,6 @@
 // worker 循环（T028）：执行 G / 取 G / park / 线程池启停 / 主线程入口（spec §3）
 #include "sched/sched.h"
 
-#include <stdio.h>
-
 #include "vm/call.h"
 
 // 执行一个 G 至结束：C 入口直调；字节码 G 换入 → msVmRunFrames → 换出。T028 无 yield → 终态恒 DEAD

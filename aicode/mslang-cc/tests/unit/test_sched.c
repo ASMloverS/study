@@ -322,7 +322,7 @@ TEST(runqFifo) {  // 投 3 假 G → 执行序 = 入队序；执行后 DEAD、ow
   msVmFree(&vm);
 }
 
-TEST(stealHalf) {  // 两 worker 不起线程：m0 投 4 → m1 偷得 2；余 2 再偷得 1；全空偷 0
+TEST(stealHalf) {  // 两 worker 不起线程：m0 投 4 → m1 偷得 2；余 2 再偷得 1；全空偷 0；len 1 / 3 各偷 1（≥1、向下取整）
   setEnv("MS_SCHED_WORKERS", "2");
   MsVM vm;
   msVmInit(&vm);
@@ -349,10 +349,20 @@ TEST(stealHalf) {  // 两 worker 不起线程：m0 投 4 → m1 偷得 2；余 2
     msWorkerRun(m1, msSchedRunqPop(m1));
   }
   EXPECT_EQ(ctx, 3, ran(&log));
+  msSchedRunqPush(m0, newFake(&vm, &log));
+  EXPECT_EQ(ctx, 1, msSchedSteal(m1));  // len 1 → 偷 1（≥1）
+  EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
+  for (int i = 0; i < 3; i++) {
+    msSchedRunqPush(m0, newFake(&vm, &log));
+  }
+  EXPECT_EQ(ctx, 1, msSchedSteal(m1));  // len 3 → 偷 1（向下取整）
+  EXPECT_EQ(ctx, 2, msSchedRunqLen(m0));
+  EXPECT_EQ(ctx, 2, msSchedRunqLen(m1));
+  EXPECT_EQ(ctx, 4, msSchedStealCount(s));
   msVmFree(&vm);
 }
 
-TEST(globalFifo) {  // 全局 runq FIFO；无线程时唤醒为空操作
+TEST(globalFifo) {  // 全局 runq FIFO；无线程时唤醒为空操作；首块满后压缩 / 倍增仍保序
   MsVM vm;
   msVmInit(&vm);
   MsSched* s = vm.sched;
@@ -369,6 +379,26 @@ TEST(globalFifo) {  // 全局 runq FIFO；无线程时唤醒为空操作
   }
   EXPECT_EQ(ctx, 0, msSchedGlobalLen(s));
   EXPECT(ctx, msSchedGlobalPop(s) == NULL);
+  MsG* fill[64];  // 首块容量 64（globalPushLocked 初值）
+  for (int i = 0; i < 64; i++) {
+    fill[i] = newFake(&vm, &log);
+    msSchedEnqueue(s, fill[i]);
+  }
+  EXPECT_EQ(ctx, 64, msSchedGlobalLen(s));
+  EXPECT(ctx, msSchedGlobalPop(s) == fill[0]);
+  MsG* more[2];
+  for (int i = 0; i < 2; i++) {
+    more[i] = newFake(&vm, &log);
+    msSchedEnqueue(s, more[i]);  // 首投：tail == cap 且 head > 0 → memmove 压缩；次投：head == 0 → 倍增
+  }
+  EXPECT_EQ(ctx, 65, msSchedGlobalLen(s));
+  for (int i = 1; i < 64; i++) {
+    EXPECT(ctx, msSchedGlobalPop(s) == fill[i]);
+  }
+  for (int i = 0; i < 2; i++) {
+    EXPECT(ctx, msSchedGlobalPop(s) == more[i]);
+  }
+  EXPECT_EQ(ctx, 0, msSchedGlobalLen(s));
   msVmFree(&vm);
 }
 
@@ -379,11 +409,43 @@ TEST(runqSpill) {  // 本地 runq 满（256）再投 1 → 旧半队 128 溢入�
   MsM* m0 = &s->workers[0];
   FakeLog log;
   fakeLogInit(&log);
-  for (int i = 0; i < MS_RUNQ_CAP + 1; i++) {
+  MsG* first = newFake(&vm, &log);
+  msSchedRunqPush(m0, first);
+  for (int i = 1; i < MS_RUNQ_CAP + 1; i++) {
     msSchedRunqPush(m0, newFake(&vm, &log));
   }
   EXPECT_EQ(ctx, MS_RUNQ_CAP / 2 + 1, msSchedRunqLen(m0));
   EXPECT_EQ(ctx, MS_RUNQ_CAP / 2, msSchedGlobalLen(s));
+  EXPECT(ctx, msSchedGlobalPop(s) == first);  // 旧半队按序溢入：队首 = 首个创建的 G
+  msVmFree(&vm);
+}
+
+TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同步回绕（head / tail 同减 cap）；回绕后再投 2 仍 FIFO
+  MsVM vm;
+  msVmInit(&vm);
+  MsM* m0 = &vm.sched->workers[0];
+  FakeLog log;
+  fakeLogInit(&log);
+  MsG* gs[MS_RUNQ_CAP];
+  for (int i = 0; i < MS_RUNQ_CAP; i++) {
+    gs[i] = newFake(&vm, &log);
+    msSchedRunqPush(m0, gs[i]);
+  }
+  EXPECT_EQ(ctx, MS_RUNQ_CAP, msSchedRunqLen(m0));
+  for (int i = 0; i < MS_RUNQ_CAP; i++) {
+    EXPECT(ctx, msSchedRunqPop(m0) == gs[i]);
+  }
+  EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
+  MsG* tail[2];
+  for (int i = 0; i < 2; i++) {
+    tail[i] = newFake(&vm, &log);
+    msSchedRunqPush(m0, tail[i]);
+  }
+  EXPECT_EQ(ctx, 2, msSchedRunqLen(m0));
+  for (int i = 0; i < 2; i++) {
+    EXPECT(ctx, msSchedRunqPop(m0) == tail[i]);
+  }
+  EXPECT_EQ(ctx, 0, msSchedRunqLen(m0));
   msVmFree(&vm);
 }
 
@@ -395,7 +457,7 @@ int main(int argc, char** argv) {
       gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
       stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
       stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
-      runqFifo, stealHalf, globalFifo, runqSpill,
+      runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

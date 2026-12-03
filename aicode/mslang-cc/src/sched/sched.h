@@ -43,7 +43,7 @@ struct MsG {
   MsGCtx ctx;   // RUNNING 期间全零（活寄存器在 MsVM）
   size_t stackMaxBytes;  // 栈字节预算（sched->stackMaxBytes 快照）
   int32_t id;
-  MsM* owner;   // 最近运行的 worker（NULL = 未运行过）
+  MsM* owner;   // 最近运行的 worker（NULL = 未运行过）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经 safepoint 同步
   MsG* nextAll; // allG 链
 };
 
@@ -59,7 +59,7 @@ struct MsM {
   int32_t idx;
   PlatThread* thread;  // worker 0 恒 NULL（主线程）
   MsRunq runq;
-  MsG* current;        // 正在运行的 G（NULL = 空闲）
+  MsG* current;        // 正在运行的 G（NULL = 空闲）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经 safepoint 同步
   void* nursery;       // 该 worker 的 nursery 身份句柄（T028 全部 = heap->youngA；分区见 spec §6）
   uint32_t rng;        // 窃取受害者随机起点（xorshift32）
 };
@@ -101,6 +101,7 @@ void msGLeave(MsVM* vm);
 void msSchedRunqPush(MsM* m, MsG* g);  // owner 本地尾进（满则旧半队溢入全局 runq + 唤醒）
 MsG* msSchedRunqPop(MsM* m);           // owner 本地头出
 int32_t msSchedRunqLen(MsM* m);
+// 唤醒设计所依赖的不变式：G 自创建即 RUNNABLE，直至 worker 弹出并置 RUNNING——状态谓词（hasRunnable）对已入队与在途 G 一视同仁；禁止在入队时改状态，或把谓词改为按队列长度判定
 void msSchedEnqueue(MsSched* s, MsG* g);  // 全局 runq 尾进 + 唤醒一个休眠 worker
 MsG* msSchedGlobalPop(MsSched* s);
 int32_t msSchedGlobalLen(MsSched* s);

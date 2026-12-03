@@ -47,23 +47,7 @@ static MsG* runqPopLocked(MsRunq* q) {
   return g;
 }
 
-// 全局 runq 尾进（持 mu）；须先于首个调用方 msSchedRunqPush 定义（溢出路径）
-static void globalPushLocked(MsSched* s, MsG* g) {
-  if (s->globalTail == s->globalCap) {
-    if (s->globalHead > 0) {  // 先压缩
-      memmove(s->globalRunq, s->globalRunq + s->globalHead, sizeof(MsG*) * (size_t)(s->globalTail - s->globalHead));
-      s->globalTail -= s->globalHead;
-      s->globalHead = 0;
-    } else {
-      const int32_t newCap = s->globalCap == 0 ? 64 : s->globalCap * 2;
-      MsG** p = realloc(s->globalRunq, sizeof(MsG*) * (size_t)newCap);
-      MS_ASSERT(p != NULL);
-      s->globalRunq = p;
-      s->globalCap = newCap;
-    }
-  }
-  s->globalRunq[s->globalTail++] = g;
-}
+static void globalPushLocked(MsSched* s, MsG* g);
 
 void msSchedRunqPush(MsM* m, MsG* g) {
   MsSched* s = m->sched;
@@ -281,6 +265,23 @@ int32_t msSchedStealCount(MsSched* s) {
 }
 
 // ---- 全局 runq（简单 FIFO；mu 保护）----
+static void globalPushLocked(MsSched* s, MsG* g) {
+  if (s->globalTail == s->globalCap) {
+    if (s->globalHead > 0) {  // 先压缩
+      memmove(s->globalRunq, s->globalRunq + s->globalHead, sizeof(MsG*) * (size_t)(s->globalTail - s->globalHead));
+      s->globalTail -= s->globalHead;
+      s->globalHead = 0;
+    } else {
+      const int32_t newCap = s->globalCap == 0 ? 64 : s->globalCap * 2;
+      MsG** p = realloc(s->globalRunq, sizeof(MsG*) * (size_t)newCap);
+      MS_ASSERT(p != NULL);
+      s->globalRunq = p;
+      s->globalCap = newCap;
+    }
+  }
+  s->globalRunq[s->globalTail++] = g;
+}
+
 void msSchedEnqueue(MsSched* s, MsG* g) {
   platMutexLock(&s->mu);
   globalPushLocked(s, g);
@@ -331,7 +332,10 @@ static int32_t stealHalf(MsM* v, MsM* t) {
     }
   }
   platMutexUnlock(&t->runq.lock);
-  if (pushed < n) {  // thief 本地非空且已满：余量入全局
+  // 防御路径——thief 本地非空且已满，余量入全局。今日自 msSchedFindWork 不可达：窃取仅在本地 runq 空时发起，推入的
+  // ≤ MS_RUNQ_CAP / 2 个 G 填不满本地 runq；仅直接调用 API 或将来跨 M 投递可达。无须唤醒（signal）：park 谓词基于
+  // 状态（入队 G 皆 RUNNABLE），余量入全局不改变 RUNNABLE 集合
+  if (pushed < n) {
     platMutexLock(&t->sched->mu);
     for (int32_t i = pushed; i < n; i++) {
       globalPushLocked(t->sched, got[i]);
