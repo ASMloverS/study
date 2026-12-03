@@ -710,7 +710,7 @@ git commit -m "✨ feat(sched): add G/M scheduler skeleton with register swap an
 **设计要点（spec §4 + 实现期补充）**: `msVmRaiseFromSlot` 自身要压栈（inst/msg root），而溢出时栈恰好是满的——故超预算时**仍 realloc 到 `stackTop + need + 64` 槽**（应急余量）再 raise；
 首个溢出返回 false（调用方 unwind → catch），已在错误中的压栈（raise 路径）放行。64 槽同一常量兼作原生调用点余量（`args` 别名栈）。
 
-- [ ] **Step 2.1: 写失败测试 + fixtures**
+- [x] **Step 2.1: 写失败测试 + fixtures**
 
 `tests/unit/run_src_drive.h`: `runSrcCommon` 增第三参 `int32_t* stackCapOut`（NULL = 不关心），`msVmRun` 后、`msVmFree` 前回传 `vm.stackCap`；既有包装补 NULL:
 
@@ -847,13 +847,13 @@ caught: StackOverflowError: goroutine stack exceeds 65536 bytes
 done
 ```
 
-- [ ] **Step 2.2: 构建并确认失败**
+- [x] **Step 2.2: 构建并确认失败**
 
 Run: `cmake --build build; ctest --test-dir build -R "sched|func_call" --output-on-failure`
 Expected: `stackMigration`/`stackLimitCatchable`/`stackReserveParked` FAIL（`deep(3000)` 触发 `frame limit exceeded (2048)`、溢出不可 catch、`msGStackReserve` 链接失败→ 整体为链接红）；
 `fixture_sched_*` 新增 2 项 FAIL（frame limit）。
 
-- [ ] **Step 2.3: `stack.h` 补齐声明、`stack.c` 实装**
+- [x] **Step 2.3: `stack.h` 补齐声明、`stack.c` 实装**
 
 `src/sched/stack.h` 在 `msStackMaxBytes` 声明之前追加常量，之后追加三个声明:
 
@@ -1004,7 +1004,7 @@ int32_t msGStackReserve(MsG* g, int32_t slots) {
 }
 ```
 
-- [ ] **Step 2.4: VM 接线——`msVmPush` 重写、帧上限 → 预算**
+- [x] **Step 2.4: VM 接线——`msVmPush` 重写、帧上限 → 预算**
 
 `src/vm/vm.c`:
 - 删除 `:34` `#define MS_STACK_MAX ...` 整行。
@@ -1035,7 +1035,7 @@ bool msVmPush(MsVM* vm, MsValue v) {
 `src/vm/generator.c`: 追加 `#include "sched/stack.h"`；`:93` 改为 `if (!msGFramePush(vm, frame)) { return false; }`（`co->defers` 交接在其后，失败即不交接）。
 `src/module/module.c`: 追加 `#include "sched/stack.h"`；`:461` 改为 `if (!msGFramePush(vm, initFrame)) { return false; }`。
 
-- [ ] **Step 2.5: 原生调用点余量（6 处，`args` 别名值栈）**
+- [x] **Step 2.5: 原生调用点余量（6 处，`args` 别名值栈）**
 
 统一的守卫块（dispatch 循环内 5 处）:
 
@@ -1058,7 +1058,7 @@ bool msVmPush(MsVM* vm, MsValue v) {
   }
 ```
 
-- [ ] **Step 2.6: 构建并验证**
+- [x] **Step 2.6: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "sched|func_call" --output-on-failure`
 Expected: PASS（sched 8 用例；func_call `callFrameLimit` 经注入预算 PASS）
@@ -1066,7 +1066,7 @@ Expected: PASS（sched 8 用例；func_call `callFrameLimit` 经注入预算 PAS
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 203/203（含 `fixture_sched_deep_recursion`、`fixture_sched_stack_overflow`）
 
-- [ ] **Step 2.7: Commit**
+- [x] **Step 2.7: Commit**
 
 ```bash
 git add src/sched/stack.h src/sched/stack.c src/vm/vm.c src/vm/call.h src/vm/call.c src/vm/generator.c src/vm/value.c src/module/module.c tests/unit/run_src_drive.h tests/unit/test_func_call.c tests/unit/test_sched.c tests/fixtures/sched
