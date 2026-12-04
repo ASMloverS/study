@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "obj/obj_func.h"
 #include "sched/stack.h"
 
 // ---- runq 基座 ----
@@ -435,4 +436,25 @@ bool msSchedDeadlocked(MsSched* s) {
   const bool r = isDeadlockedLocked(s);
   platMutexUnlock(&s->mu);
   return r;
+}
+
+// gcMarkRoots 尾接（24 §8：parked G 的栈由调度器持有作 root）。活 G（vm->g）的栈已由 gcMarkRoots 既有循环扫描；
+// 其余 G 扫 ctx：栈段（FORWARD 模式原地修正）+ 各帧 closure/defers（同 msErrorsMarkRoots）+ 开放 upvalue 链
+// allG 无锁遍历：T028 单 mutator——链唯一写者 msGNew 与 GC 同在主线程；T029 多 mutator 须经 safepoint 停稳后枚举
+void msSchedMarkRoots(MsVM* vm) {
+  for (MsG* g = vm->sched->allG; g != NULL; g = g->nextAll) {
+    if (g == vm->g) {
+      continue;
+    }
+    MsGCtx* c = &g->ctx;
+    gcMarkValueRange(vm, c->stack, c->stackTop);
+    for (int32_t i = 0; i < c->frameCount; i++) {
+      gcMarkObjField(vm, &c->frames[i].closure);
+      gcMarkObjField(vm, &c->frames[i].defers);
+    }
+    for (MsObjUpvalue** link = &c->openUpvalues; *link != NULL;) {
+      gcMarkObjField(vm, link);
+      link = &(*link)->next;
+    }
+  }
 }

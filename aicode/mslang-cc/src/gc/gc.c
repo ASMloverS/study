@@ -21,6 +21,7 @@
 #include "obj/obj_map.h"
 #include "obj/obj_string.h"
 #include "obj/slab.h"
+#include "sched/sched.h"
 #include "vm/errors.h"
 #include "vm/ic.h"
 
@@ -337,6 +338,7 @@ void gcMarkRoots(MsVM* vm) {
   msModuleRegistryMarkRoots(vm);  // T024：模块注册表（module/module.h 同款跨库；ns 经 markFn 展开）
   msInternMarkRoots(vm);  // T026：intern 表（动态 intern 的 young 串经 root 覆盖；perm 串天然不移动）
   gcMarkValueRange(vm, vm->heap->handles, vm->heap->handleCount);  // T027：handle 注册表（root）
+  msSchedMarkRoots(vm);  // T028：parked G 的栈 / 帧 defers / 开放 upvalue 链（sched/sched.h 同款跨库）
 }
 
 // 类型 markFn 分发（gc_young.c 扫描驱动与 gcCollectAll drain 共用）：未注册 = 无 children

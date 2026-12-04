@@ -14,6 +14,7 @@
 #include "parser/parser.h"
 #include "plat/plat_term.h"
 #include "scanner/scanner.h"
+#include "sched/sched.h"
 #include "vm/vm.h"
 
 static void printUsage(const char* program) {
@@ -292,6 +293,10 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
     int32_t fnLen;
     int32_t line;
     if (!splitTraceEntry(es->bytes, (int32_t)es->byteLen, &file, &fileLen, &line, &fn, &fnLen)) {
+      // T028：trace 封顶的省略条目——非 file:line:fn 形态（errors.c msExcAttachTrace：U+2026 起头 "… (+N frames)"）
+      if (es->byteLen > 0 && (ms_u8)es->bytes[0] == 0xE2) {
+        fprintf(stderr, "  %.*s\n", (int)es->byteLen, es->bytes);
+      }
       continue;
     }
     fprintf(stderr, "  at %.*s (%.*s:%d)\n", (int)fnLen, fn, (int)fileLen, file, line);
@@ -335,7 +340,8 @@ static int runScript(const char* path, bool trace) {
           fprintf(stderr, "%s:%d: %s\n", path, vm.errLine > 0 ? vm.errLine : 0, vm.errMsg);
         }
         // T020：模块体执行期的编译期等价错误（MRO 冲突等）按编译错退出码路由（27 §10）
-        exitCode = strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1;
+        // T028：调度器判定死锁 → 退出码 2（08 §9）；curExc 为 nil，上方走 errMsg 直报路径
+        exitCode = vm.sched->deadlock ? 2 : (strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1);
       }
       msVmFree(&vm);
     } else {

@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gc/gc.h"
+#include "gc/gc_young.h"
 #include "obj/obj_string.h"
 #include "plat/plat_time.h"
 #include "sched/sched.h"
@@ -690,6 +691,33 @@ TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、�
   msVmFree(&vm);
 }
 
+TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地修正）+ full GC 后均保活；MS_GC_STRESS 投毒使漏扫必红
+  setEnv("MS_GC_STRESS", "1");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_GC_STRESS", "");
+  MsG* g1 = msGNew(vm.sched, NULL, NULL);
+  MsG* g2 = msGNew(vm.sched, NULL, NULL);
+  int32_t cap1 = msGStackReserve(g1, 4);
+  EXPECT(ctx, cap1 >= 4);
+  int32_t cap2 = msGStackReserve(g2, 4);
+  EXPECT(ctx, cap2 >= 4);
+  MsObjString* a = msObjStringNew(&vm, "alpha", 5);
+  MsObjString* b = msObjStringNew(&vm, "beta", 4);
+  EXPECT(ctx, a != NULL && b != NULL);
+  g1->ctx.stack[0] = msValueObj(&a->head);
+  g1->ctx.stackTop = 1;
+  g2->ctx.stack[0] = msValueObj(&b->head);
+  g2->ctx.stackTop = 1;
+  gcMinor(&vm);
+  EXPECT(ctx, msIsString(&g1->ctx.stack[0]) && memcmp(((MsObjString*)g1->ctx.stack[0].as.obj)->bytes, "alpha", 5) == 0);
+  EXPECT(ctx, msIsString(&g2->ctx.stack[0]) && memcmp(((MsObjString*)g2->ctx.stack[0].as.obj)->bytes, "beta", 4) == 0);
+  gcCollectAll(&vm);
+  EXPECT(ctx, msIsString(&g1->ctx.stack[0]) && memcmp(((MsObjString*)g1->ctx.stack[0].as.obj)->bytes, "alpha", 5) == 0);
+  EXPECT(ctx, msIsString(&g2->ctx.stack[0]) && memcmp(((MsObjString*)g2->ctx.stack[0].as.obj)->bytes, "beta", 4) == 0);
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -700,7 +728,7 @@ int main(int argc, char** argv) {
       stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
       runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
       startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent,
-      backgroundWaitPolicy, waitChangeWakesAmongParked,
+      backgroundWaitPolicy, waitChangeWakesAmongParked, multiGRoots,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
