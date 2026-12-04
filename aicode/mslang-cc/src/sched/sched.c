@@ -388,7 +388,7 @@ bool msSchedHasRunnable(MsSched* s) {
 void msSchedPark(MsM* m) {  // 24 §4 (4)：无活则条件变量休眠；谓词循环（存在虚假唤醒）
   MsSched* s = m->sched;
   platMutexLock(&s->mu);
-  s->sleepingCount++;
+  s->sleepingCount++;  // 先于谓词求值计数（宁可多算：只驱动入队者的 signal 决策）；判定与计数须同在 mu 内，否则丢唤醒
   while (!s->stop && !hasRunnableLocked(s)) {
     platCondWait(&s->cond, &s->mu);
   }
@@ -401,7 +401,7 @@ int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
   MsSched* s = m->sched;
   platMutexLock(&s->mu);
   while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
-    s->sleepingCount++;
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出 mu
     platCondWait(&s->cond, &s->mu);
     s->sleepingCount--;
   }
@@ -416,7 +416,7 @@ void msSchedSafePoint(MsVM* vm) {  // CHECK_SAFEPOINT 统一入口：T028 无抢
 
 // 死锁判定（08 §9 框架）：无 RUNNABLE/RUNNING ∧ 至少一个 WAITING/SLEEPING ∧ eventsPending == 0。
 // 全 DEAD / 无 G 非死锁；eventsPending = 定时器 / netpoller / bpool / 就绪 channel 待办（T028 恒 0）
-static bool deadlockedLocked(const MsSched* s) {
+static bool isDeadlockedLocked(const MsSched* s) {
   if (s->eventsPending > 0) {
     return false;
   }
@@ -432,7 +432,7 @@ static bool deadlockedLocked(const MsSched* s) {
 
 bool msSchedDeadlocked(MsSched* s) {
   platMutexLock(&s->mu);
-  const bool r = deadlockedLocked(s);
+  const bool r = isDeadlockedLocked(s);
   platMutexUnlock(&s->mu);
   return r;
 }

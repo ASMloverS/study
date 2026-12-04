@@ -68,7 +68,7 @@ typedef struct MsSched MsSched;
 struct MsSched {
   MsVM* vm;
   int32_t workerCount;  // workers 数组长度（env / 缺省决定）
-  int32_t started;      // msSchedStart 实际拉起数 + 1（0 = 未启动）
+  int32_t started;      // msSchedStart 实际拉起数 + 1（0 = 未启动）；主线程专用，无锁
   MsM* workers;
   MsG* mainG;  // 主 G（msVmInit 创建；活于 VM）
   MsG* allG;   // 全部 G（GC root 枚举面；mu 保护）

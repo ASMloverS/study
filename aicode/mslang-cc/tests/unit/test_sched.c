@@ -467,11 +467,14 @@ TEST(runqWrap) {  // 满 256 逐个弹出：第 256 次触发 head ≥ cap 同�
   msVmFree(&vm);
 }
 
-// 等待调度器计数达标（墙钟上限 maxMs 毫秒；单测等线程就位。Sleep(1) 的真实粒度由平台决定，超时不可按迭代数折算）
-static bool waitCount(MsSched* s, bool sleeping, int32_t target, int32_t maxMs) {
+enum { WAIT_SLEEPING = -1 };  // waitCount 的 st 实参：统计休眠 worker 数（非 G 状态计数）
+
+// 等待调度器计数达标（墙钟上限 maxMs 毫秒；单测等线程就位。Sleep(1) 的真实粒度由平台决定，超时不可按迭代数折算）。
+// st = G 状态 → 处于该状态的 G 数；WAIT_SLEEPING → 休眠 worker 数
+static bool waitCount(MsSched* s, int32_t st, int32_t target, int32_t maxMs) {
   const ms_i64 deadline = platTimeMonotonicMs() + maxMs;
   for (;;) {
-    const int32_t n = sleeping ? msSchedSleepingCount(s) : msSchedCountState(s, MS_G_DEAD);
+    const int32_t n = st < 0 ? msSchedSleepingCount(s) : msSchedCountState(s, (MsGState)st);
     if (n >= target) {
       return true;
     }
@@ -492,7 +495,7 @@ TEST(startStopIdle) {  // Start → N-1 个 worker 全部 park → Stop 干净 j
     EXPECT_EQ(ctx, 0, s->started);
     msSchedStart(s);
     EXPECT_EQ(ctx, 4, s->started);
-    EXPECT(ctx, waitCount(s, true, 3, 5000));  // 3 个线程 worker 全部 park
+    EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 3, 5000));  // 3 个线程 worker 全部 park
     EXPECT_EQ(ctx, 3, msSchedSleepingCount(s));
     msSchedStop(s);
     EXPECT(ctx, msSchedStopping(s));
@@ -513,11 +516,11 @@ TEST(poolRunsFakeGs) {  // 线程池真跑：4 worker（3 线程）从全局 run
   FakeLog log;
   fakeLogInit(&log);
   msSchedStart(s);
-  EXPECT(ctx, waitCount(s, true, 3, 5000));  // 先等 3 个线程 worker 全部 park：后续入队须经 signal 唤醒（丢唤醒可检出）
+  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 3, 5000));  // 先等 3 个线程 worker 全部 park：后续入队须经 signal 唤醒（丢唤醒可检出）
   for (int i = 0; i < 16; i++) {
     msSchedEnqueue(s, newFake(&vm, &log));
   }
-  EXPECT(ctx, waitCount(s, false, 16, 10000));
+  EXPECT(ctx, waitCount(s, MS_G_DEAD, 16, 10000));
   EXPECT_EQ(ctx, 16, msSchedCountState(s, MS_G_DEAD));  // 主 G 仍 RUNNING，不计入
   EXPECT_EQ(ctx, 16, ran(&log));
   EXPECT_EQ(ctx, 16, (int32_t)platAtomicLoad(&log.runningSeen, memory_order_relaxed));
@@ -676,8 +679,9 @@ TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、�
   fakeLogInit(&log);
   msSchedStart(s);
   msSchedEnqueue(s, msGNew(s, slowFn, &log));
-  EXPECT(ctx, waitCount(s, true, 2, 5000));  // 慢 G 已在某 worker 上 RUNNING，其余 2 个 worker 先于本线程入睡
-  EXPECT_EQ(ctx, 2, msSchedCountState(s, MS_G_RUNNING));  // 慢 G + 未跑的主 G
+  // 先等稳定事实再等 park：若 worker 在出队至置 RUNNING 之间被抢占，其余 worker 已入睡而 G 尚非 RUNNING——此时 sleeping 可先达标
+  EXPECT(ctx, waitCount(s, MS_G_RUNNING, 2, 5000));    // 慢 G 已在某 worker 上 RUNNING（约 200ms 不变）+ 未跑的主 G
+  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 2, 5000));   // 其余 2 个 worker 先于本线程入睡
   MsM* m0 = &s->workers[0];
   const int32_t seen = msSchedWaitChange(m0, 0);  // 本线程扮演主循环：须睡到慢 G 完成；唤醒丢失则挂死（ctest TIMEOUT）
   EXPECT_EQ(ctx, 1, seen);

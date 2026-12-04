@@ -91,7 +91,7 @@ void msSchedStop(MsSched* s) {
 }
 
 // 主线程入口（worker 0）：start → 主 G 直接运行（不入 runq：其它 worker 无从窃取）→ 退出策略循环 → stop。
-// 退出策略（24 §4）：主 G DEAD 且 backgroundWaitMs == 0 → 立即退出；否则等后台 G 跑完 / 死锁 / stop
+// 退出策略（24 §4）：主 G DEAD 且 backgroundWaitMs <= 0 → 立即退出；否则等后台 G 跑完 / 死锁 / stop
 //（T028 无后台 G 可产生：循环仅结构就位）。主 G 活于 VM 不换出——宿主 run 后仍用 VM 栈（traceback 形态）
 void msSchedMain(MsVM* vm) {
   MsSched* s = vm->sched;
