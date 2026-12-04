@@ -1410,7 +1410,7 @@ git commit -m "✨ feat(sched): local runq with FIFO, global queue and half-queu
 - Modify: `src/sched/sched.c`（`msSchedPark`、`msSchedHasRunnable`、`hasRunnableLocked`）、`src/sched/worker.c`（`msWorkerLoop`/`msSchedStart`/`msSchedStop`/`msSchedMain`/`msSchedFindWork`）、`src/sched/sched.c`（`msSchedSafePoint`）、`src/vm/vm.c`（`msVmRun` 末尾 → `msSchedMain`；`OP_CHECK_SAFEPOINT`）、`tests/unit/test_sched.c`
 - Create: `tests/fixtures/sched/workers_4.{ms,out,env}`
 
-- [ ] **Step 4.1: 写失败测试 + fixture**（`test_sched.c` 追加五用例；用例表末尾追加 `startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent`）
+- [x] **Step 4.1: 写失败测试 + fixture**（`test_sched.c` 追加五用例；用例表末尾追加 `startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent`）
 
 ```c
 // 等待调度器计数达标（最多 maxMs 毫秒；单测等线程就位）
@@ -1565,12 +1565,12 @@ print(fib(15))
 610
 ```
 
-- [ ] **Step 4.2: 构建并确认失败**
+- [x] **Step 4.2: 构建并确认失败**
 
 Run: `cmake --build build`
 Expected: 链接失败——`msSchedStart/msSchedStop/msSchedFindWork/msSchedMain/msSchedDeadlocked` 未解析；`fixture_sched_workers_4` 已注册。
 
-- [ ] **Step 4.3: sched.c 追加判定 / park / safepoint 入口**（文件末尾）
+- [x] **Step 4.3: sched.c 追加判定 / park / safepoint 入口**（文件末尾）
 
 ```c
 // ---- 判定 / park / safepoint ----
@@ -1629,7 +1629,7 @@ bool msSchedDeadlocked(MsSched* s) {
 }
 ```
 
-- [ ] **Step 4.4: worker.c 追加循环 / 线程池 / 主入口**
+- [x] **Step 4.4: worker.c 追加循环 / 线程池 / 主入口**
 
 ```c
 // 取 G 顺序（24 §4）：本地 runq → 全局 runq → 随机窃取 → [netpoller 非阻塞探询：桩，T032] → NULL
@@ -1717,12 +1717,12 @@ void msSchedMain(MsVM* vm) {
 
 （`msSchedMain` 引用 `msSchedDeadlocked`——已随 Step 4.3 落地；`msSchedMarkRoots` 归 Task 5。）
 
-- [ ] **Step 4.5: VM 接线**
+- [x] **Step 4.5: VM 接线**
 
 `src/vm/vm.c`: `msVmRun` 末行 `msVmRunFrames(vm);`（`:654`）改为 `msSchedMain(vm);  // T028：主 G 在调度器骨架上运行（worker 0 = 主线程）`；
 `OP_CHECK_SAFEPOINT` 处理体（`:3206-3210`）在 `if` 块之后、`NEXT()` 之前追加 `msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）`。
 
-- [ ] **Step 4.6: 构建并验证**
+- [x] **Step 4.6: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（17 用例；`startStopIdle` ×3 轮、`poolRunsFakeGs` 真 3 线程、`deadlockDetect`）
@@ -1730,7 +1730,7 @@ Expected: PASS（17 用例；`startStopIdle` ×3 轮、`poolRunsFakeGs` 真 3 �
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 204/204（含 `fixture_sched_workers_4`；既有用例经 `msSchedMain` 运行——输出零变化）
 
-- [ ] **Step 4.7: Commit**
+- [x] **Step 4.7: Commit**
 
 ```bash
 git add src/sched/sched.c src/sched/worker.c src/vm/vm.c tests/unit/test_sched.c tests/fixtures/sched/workers_4.ms tests/fixtures/sched/workers_4.out tests/fixtures/sched/workers_4.env
