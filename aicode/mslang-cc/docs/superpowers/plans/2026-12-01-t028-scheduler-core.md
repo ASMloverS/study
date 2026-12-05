@@ -14,7 +14,7 @@ spec: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 �
 
 - 首次配置（WorkTree 无 `build/`）: `cmake --preset debug`（Ninja Debug + MSVC；Task 1 改 CMakeLists 后再跑一次）
 - 构建: `cmake --build build`
-- 全量: `ctest --test-dir build --output-on-failure`（基线 201/201；Task 2 后 203、Task 4 后 204、Task 5 后 205）
+- 全量: `ctest --test-dir build --output-on-failure`（基线 201/201；实际序列: Task 1 后 202、Task 2 后 204、Task 3 后 204、Task 4 后 205、Task 5 后 206，Task 5 复审补入 `fixture_sched_trace_elision` 后 207 = 最终；下文各 Task 的 Expected 数字为计划期估值）
 - 单测程序: `ctest --test-dir build -R "^sched$" --output-on-failure`；单用例 `build\tests\test_sched.exe <序号>`（无参跑全部；序号 = 用例表中下标，自 0 起）
 - clang 门禁（本机 `C:\Tools\LLVM\bin\clang.exe` 18.x，GNU 前端 + MSVC ABI，无 sanitizer；与 T027 口径一致）: 复用同一 `build/`
   （不新建构建目录）——`Remove-Item build\CMakeCache.txt` 后 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang`，
@@ -1890,7 +1890,7 @@ git commit -m "✨ feat(sched): scan parked G stacks as GC roots and route deadl
 **Files:**
 - Modify: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 裁决 8、§3 主循环、§4 应急余量）、`docs/tasks/T028-scheduler-core.md`（状态/裁决/DoD/验证口径）
 
-- [ ] **Step 6.1: 全新构建三配置 + clang 门禁**
+- [x] **Step 6.1: 全新构建三配置 + clang 门禁**
 
 Run: `cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: 205/205
@@ -1907,7 +1907,7 @@ Expected: 无输出（`-Wall -Wextra -Werror -Wshadow` 零告警；有告警即�
 Run（切回 MSVC）: `Remove-Item build\CMakeCache.txt; cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=cl; cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: 205/205
 
-- [ ] **Step 6.2: spec 同步（实现期修订，三处）**
+- [x] **Step 6.2: spec 同步（实现期修订，三处）**
 
 - §1 裁决 8: `5 处原生调用点（value.c msVmCallNative 1 处 + vm.c OP_CALL/方法调用 4 处）` → `6 处原生调用点（value.c msVmCallNative 1 处 + vm.c 5 处：bound native / OP_CALL / CALL_METHOD 三分支）`；
   `msGStackEnsure(vm, 64)` → `msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)`（64）。
@@ -1919,7 +1919,7 @@ Expected: 205/205
   trace 截断归 T040。既有单测 callFrameLimit 以 MS_STACK_MAX=65536 注入规避。`
 - §2 不变式 `msGLeave` 条目: `仅切换与 msVmFree 调用` → `仅切换（msGEnter 内 / msWorkerRun 换出）与 msSchedFree 调用；主 G 不换出`。
 
-- [ ] **Step 6.3: 任务文档 T028 更新**（`docs/tasks/T028-scheduler-core.md`）
+- [x] **Step 6.3: 任务文档 T028 更新**（`docs/tasks/T028-scheduler-core.md`）
 
 - 头部: `- 状态: 已完成（<合并日期>）——已合并至 main；DoD 全部满足，见 §4`；`- 设计文档:` 行末追加
   `；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md；实现计划：docs/superpowers/plans/2026-12-01-t028-scheduler-core.md`
@@ -1931,7 +1931,7 @@ Expected: 205/205
 - 末尾追加 `**验证口径（<日期>，如实记录）**`: 三配置 ctest 结果、clang 门禁结果、ASan 未在本机验证（CI `asan` 预设给出）、
   死锁退出码 2 的 ms.c 接线无 .ms 用例可触达（仅 C 单测覆盖判定函数）。
 
-- [ ] **Step 6.4: Commit**
+- [x] **Step 6.4: Commit**
 
 ```bash
 git add docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md docs/tasks/T028-scheduler-core.md

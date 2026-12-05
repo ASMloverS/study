@@ -33,6 +33,8 @@ await/chan阻塞/net IO   sleep/timer
 - 初始 8KB 连续栈；满则 ×2 复制迁移（帧指针重定向：栈图 + 返回地址修正）；上限 1GB（StackOverflowError）。
 - 栈扫描（GC root）：frame map 逐帧精确枚举 MsValue 槽。
 - async 函数与生成器**不用独立栈**：编译为状态机 chunk（RESUME 重入），栈需求归并进宿主 G——async fn 调用廉价，v1 即高并发友好。
+- 实现注记（T028，实现 spec §1 裁决 3）：栈内唯一的内指针是开放 upvalue 的 `location`，迁移时按槽位下标重定基；帧 `base`、try 记录各字段、`ip` 皆为下标或 chunk 偏移——迁移无需 frame map，栈扫描沿用 T026/T027"整栈皆 MsValue"的精确扫描。
+- 实现注记（T028）：未捕获异常的 trace 封顶 2048 帧（`MS_EXC_TRACE_MAX_FRAMES`），其余帧折为末尾单条省略条目 `… (+N frames)`。
 
 ## 4. 调度策略
 
@@ -82,6 +84,7 @@ typedef struct MsObjChannel {
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `MS_SCHED_WORKERS` | CPU 核数 | worker 数 |
+| `MS_STACK_MAX` | 1GB | 单 G 栈字节预算（值栈 + 帧数组；`< 16KB` 或非法回落缺省） |
 | `MS_BPOOL_MAX` | 4 | blocking pool 上限 |
 | `runtime.backgroundWaitMs` | 0 | 主 G 退出后等待后台时间 |
 
