@@ -242,3 +242,6 @@ ASan 由 CI `asan` 预设给出（本机 Windows 不支持，与 T027 口径一�
   `vm.c` 2583 → 2623（+40）为 `OPCODE` 分发区的度量伪影——clang-format 看不穿 `OPCODE(x) {` 宏，要求整个分发区（连带其后的
   `dispatchExit` 块）多缩进 2 格。被判违规的 42 行 T028 新增行与 clang-format 输出 `diff -w` 无差异（仅缩进不同），不为指标而改
   （同 T027 裁决）。基线本身有数千条违规，CI `format` 作业仍必然失败，需仓库级决定（T027 遗留 (a)）。
+- **`shape_ic` 间歇崩溃（未解决）**: `tests/unit/test_shape_ic.c` 的 `runSrcKeep` 按值返回含活 `MsVM` 的 `VmRun`，GC 线程持有的 `vm` 指针随帧失效
+  （缺陷自 T022 存在、T027 起可达，与 main 逐字节相同）；T028 线程池改变收尾时序后，缺省 8 worker 下约 0.9%/次触发 `0xC0000005`
+  （1 / 2 worker 下 0 / 2900 未复现）。修法在测试侧（调用方持有 VM），见任务记录遗留 (i)。
