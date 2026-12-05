@@ -15,7 +15,10 @@ size_t msStackMaxBytes(void) {
     errno = 0;  // 溢出时 strtoull 饱和至 ULLONG_MAX 并置 ERANGE：须以 errno 识别，否则等同无上限预算
     char* end = NULL;
     unsigned long long v = strtoull(env, &end, 10);
-    if (errno == 0 && end != env && *end == '\0' && env[0] != '-' && (size_t)v >= 2 * MS_STACK_START_BYTES) {
+    // 槽数上限 INT32_MAX/4：容量倍增（stackCap * 2）与 +need+余量 不得溢出 int32；超出视同非法回落缺省
+    const size_t slotCeil = (size_t)(INT32_MAX / 4) * sizeof(MsValue);
+    if (errno == 0 && end != env && *end == '\0' && env[0] != '-' && (size_t)v >= 2 * MS_STACK_START_BYTES &&
+        (size_t)v <= slotCeil) {
       return (size_t)v;
     }
   }
@@ -106,6 +109,9 @@ bool msGFramePush(MsVM* vm, MsFrame frame) {
   if (vm->frameCount >= vm->frameCap) {
     int32_t newCap = vm->frameCap == 0 ? (int32_t)(MS_STACK_START_BYTES / sizeof(MsFrame)) : vm->frameCap * 2;
     if (ctxBytes(vm->stackCap, newCap) > vm->g->stackMaxBytes) {
+      if (vm->hasError) {  // 已有错误在身：不覆盖待处理 errMsg（与值侧 erroring 放行对称）
+        return false;
+      }
       stackOverflow(vm);  // raise 路径不压帧；值栈侧由 msGStackEnsure 应急余量保障
       return false;
     }

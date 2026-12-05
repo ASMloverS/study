@@ -141,8 +141,11 @@ TEST(nurseryShared) {  // T028 per-worker nursery 槽位：全部 = heap->youngA
   msVmFree(&vm);
 }
 
-TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始缓冲之和）或非法回落 1GB
-  const char* keys[] = {"", "65536", "16384", "16383", "abc", "-1", "12x", " 65536", "99999999999999999999999"};
+TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始缓冲之和）、超槽容量上限或非法回落 1GB
+  // 槽上限 = INT32_MAX/4 槽（536870911）× sizeof(MsValue)：恰在上限接受，上限 +1 回落
+  const char* keys[] = {
+      "",           "65536", "16384", "16383", "abc", "-1", "12x", " 65536", "99999999999999999999999", "21474836440",
+      "21474836441"};
   const size_t want[] = {MS_STACK_MAX_BYTES,
                          65536,
                          16384,
@@ -151,8 +154,10 @@ TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始�
                          MS_STACK_MAX_BYTES,
                          MS_STACK_MAX_BYTES,
                          MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES,
+                         21474836440ULL,
                          MS_STACK_MAX_BYTES};
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 11; i++) {
     setEnv("MS_STACK_MAX", keys[i]);
     MsVM vm;
     msVmInit(&vm);
