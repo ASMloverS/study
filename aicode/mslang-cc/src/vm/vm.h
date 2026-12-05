@@ -108,6 +108,7 @@ struct MsVM {
 #endif
 };
 
+// 契约：初始化后 MsVM 不得按值拷贝/移动——GC 线程（T027）与调度器（T028）持有其地址；释放须对同一地址调用 msVmFree
 void msVmInit(MsVM* vm);
 // 释放全部资源后 VM 处于零态（不再隐式重建堆）；复用须重新 msVmInit
 void msVmFree(MsVM* vm);
