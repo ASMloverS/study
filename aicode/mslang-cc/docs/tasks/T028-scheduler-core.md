@@ -3,7 +3,7 @@
 - 阶段: P8 调度器（roadmap 期 8）
 - 依赖: T027
 - 规模: L
-- 状态: 已完成（2026-12-06）——DoD 六项证据见 §4；**收尾门禁捕获 1 例未解决的间歇崩溃**（`shape_ic` 单测，缺省 worker 下约 0.9%/次；先于 T028 存在的测试缺陷，见验证口径与遗留 (i)），待裁决；合并状态见索引
+- 状态: 已完成（2026-12-06）——DoD 六项证据见 §4；收尾门禁捕获的 `shape_ic` 间歇崩溃已在分支修复（测试侧修复 + `MsVM` 契约注，见验证口径与遗留 (i)）；合并状态见索引
 - 设计文档: `docs/language/24-scheduler.md` §1-§4、`23-gc.md` §6 §10（多 worker 分区）；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md；实现计划：docs/superpowers/plans/2026-12-01-t028-scheduler-core.md
 
 ## 实现期关键裁决
@@ -56,7 +56,7 @@
 
 ## 4. 验收标准（DoD）
 
-- [x] 主 G 在新骨架上全量既有 fixtures 通过（语义零回归）——基线 201 项全部保持通过，最终 ctest 207/207（三配置 + clang 门禁，见下文验证口径；收尾另捕获 `shape_ic` 单测的间歇崩溃，同见验证口径）；`fixture_sched_main_g` 抽样闭包 / 类 / 生成器 / 异常 / 容器
+- [x] 主 G 在新骨架上全量既有 fixtures 通过（语义零回归）——基线 201 项全部保持通过，最终 ctest 207/207（三配置 + clang 门禁，见下文验证口径；收尾捕获的 `shape_ic` 单测间歇崩溃已修复，同见验证口径）；`fixture_sched_main_g` 抽样闭包 / 类 / 生成器 / 异常 / 容器
 - [x] 栈增长：深递归（>8KB 帧）正确迁移，1MB 默认协程栈下 fib 递归 / 万级深调用通过——"1MB" 为陈旧文字（spec 裁决 4：缺省 1GB）；`stackMigration`（开放 upvalue 跨多次 ×2 迁移后仍有效）、`fixture_sched_deep_recursion`（`depth(100000)` → `100000`，栈多次倍增）、`fixture_sched_workers_4`（`fib(15)` → `610`）
 - [x] StackOverflowError：构造 1GB 逼近用例（栈上限可注入小值加速）捕获成功——`stackLimitCatchable`、`stackOverflowCaughtAtEveryBudget`（两脚本 × 7 档预算，忽略返回值的 push 与显式出口均可 catch）、`stackOverflowInsideGenerator`、`fixture_sched_stack_overflow`（`MS_STACK_MAX=65536`）
 - [x] 多 worker 空转启停、runq 窃取单测（C 层直接投递假 G）——`startStopIdle`、`poolRunsFakeGs`、`runqFifo`、`stealHalf`、`globalFifo`、`runqSpill`、`runqWrap`、`findWorkOrder`；另 `backgroundWaitPolicy`、`waitChangeWakesAmongParked`、`deadlockDetect`
@@ -67,13 +67,14 @@
 
 - 已通过（本机 Debug / Windows，i9-14900HX、32 逻辑处理器）: `cl` 全新构建（`--clean-first`）零告警；全量 ctest 207/207（conformance 80 + fixture 96 + unit 31）三配置——缺省 14.8s、`MS_SCHED_WORKERS=1` 13.3s、`MS_SCHED_WORKERS=2` + `MS_GC_YOUNG_KB=4` 14.5s。
 - clang 门禁: 本机 clang 18.1.8（GNU 风格命令行 + MSVC ABI，无 sanitizer）复用同一 `build/` 全新构建，`-Wall -Wextra -Werror -Wshadow` 零告警，207/207（14.3s）——该构建走 computed-goto 分发形态（MSVC 走 switch 形态），两条 dispatch 路径均已覆盖；切回 `cl` 后全新构建零告警、207/207（14.2s），树留在该状态。
-- 格式门禁（CI `format` 作业口径，基线 `f0e51cdf0`）: 6 个新文件归零（格式化前 `sched.h` 18 / `sched.c` 5 / `stack.h` 4 / `stack.c` 0 / `worker.c` 3 / `test_sched.c` 43）；18 个既有文件均不高于基线——其中 8 个曾回退（`vm.c` +46、`vm.h` +4、`errors.c` +6、`call.h` / `errors.h` / `plat_thread.h` / `gc.h` / `obj_coroutine.h` 各 +1、`run_src_drive.h` +2；`vm.c` 为严格诊断数，T027 口径 +45），手工应用落在 T028 新增 / 改动行上的 hunk 后回到基线；`vm.c` 保留 +40（2583 → 2623；T027 口径 2722 → 2761，+39）为 `OPCODE` 分发区度量伪影——被判违规的 42 行 T028 新增行与 clang-format 输出 `diff -w` 无差异（仅缩进）。格式化仅动注释与空白（去注释去空白后与前一提交逐字节一致）。度量须避三个坑: 基线落盘（CRLF 致行行违规）、经 PowerShell 管道喂 clang-format（中文被按 CP936 损坏）、经 PowerShell 管道统计 `error:` 行（部分 UTF-8 序列后的换行被吞，行数少计）——一律 cmd 管道 + 输出落临时文件后按 UTF-8 解码统计。
+- 格式门禁（CI `format` 作业口径，基线 `f0e51cdf0`）: 6 个新文件归零（格式化前 `sched.h` 18 / `sched.c` 5 / `stack.h` 4 / `stack.c` 0 / `worker.c` 3 / `test_sched.c` 43）；18 个既有文件均不高于基线——其中 8 个曾回退（`vm.c` +46、`vm.h` +4、`errors.c` +6、`call.h` / `errors.h` / `plat_thread.h` / `gc.h` / `obj_coroutine.h` 各 +1、`run_src_drive.h` +2；`vm.c` 为严格诊断数，T027 口径 +45），手工应用落在 T028 新增 / 改动行上的 hunk 后回到基线；`vm.c` 保留 +40（2583 → 2623；T027 口径 2722 → 2761，+39）为 `OPCODE` 分发区度量伪影——被判违规的 42 行 T028 新增行与 clang-format 输出 `diff -w` 无差异（仅缩进）。格式化仅动注释与空白（去注释去空白后与前一提交逐字节一致）。度量方法见下条。
+- **格式度量三坑**（下次格式门禁照此做）: (1) 基线不得落盘再喂 clang-format——本机会把输出转成 CRLF，每一行都被判违规；(2) 不得经 PowerShell 管道把 `git show` 的输出喂给 clang-format——中文被按 CP936 解码损坏；(3) **不得经 PowerShell 管道逐行统计 `error:`**（T028 收尾新发现）——PowerShell 5.1 按 CP936 解码时，部分 UTF-8 多字节序列后的换行被吞，相邻两行并作一行，计数少计（解析 `git diff` 输出时 hunk 头同样会丢）。正确做法: 基线经 **cmd 管道**直接喂 clang-format（`cmd /c "git show <基线>:<路径> | clang-format --dry-run --Werror --assume-filename=<路径>"`），诊断输出以 cmd 重定向落到临时文件，再按 UTF-8 解码后逐行统计。
 - 稳定性: `sched`（含全部线程用例）、`fixture_sched_workers_4`、`fixture_sched_main_g`、`fixture_gc_major_cycle` 各 50 轮（`ctest --repeat until-fail:50`）0 失败 0 挂死；`major_cycle` 压 E-core（亲和性 `0xFFFF0000`，逐次回读确认）缺省 worker 150 轮 `major` 最小 4、单 worker 150 轮最小 3（阈值 2），0 失败。Task 4/5 期间的同类锤打（线程用例各 40–50 轮、E-core `major_cycle` 1200+ 轮）亦 0 失败（控制者会话记录）。
 - 缺省预算递归深度: `func f() { return f() }` 在缺省 1GB 预算下 unwind 13,369,344 帧（省略条目 `… (+13367296 frames)`、trace 打印 2048 行），1.7s。
 - 套件时长 A/B（8 worker 对 1 worker）: Task 4 实测 +0.96s（≈7%）；收尾复测两批——与其它活动交错时缺省 4 轮中位 14.5s 对单 worker 5 轮中位 13.6s（+0.9s），安静时背靠背各 5 轮中位 12.8s 对 12.6s（+0.2s）——差异在噪声量级内。
 - **未验证**: ASan + UBSan（本机不支持 sanitizer 构建——仓库 `asan` 预设限非 Windows；由 CI `mslang-cc-ci.yml` 的 `asan` 预设（ubuntu）给出）；Linux / macOS 构建；Release 构建下的时长；死锁退出码 2 的端到端（T028 无 .ms 用例可触达，仅 C 单测 `deadlockDetect` 覆盖判定函数）。
 - **离群值（未定位）**: `MS_SCHED_WORKERS=1` 的一次全量运行耗时 52.0s（常态 ≈13s），207/207 通过；其后 18 轮全量运行（缺省 8、单 worker 10）全部通过、最大 15.6s，未复现。该轮未留存逐用例耗时，无法归因（疑为系统噪声）。
-- **未解决——`shape_ic` 间歇崩溃（0xC0000005）**: 收尾最后一次全量 ctest 因此失败 1/207（无任何输出、0.10s）。单跑 `test_shape_ic.exe`: 缺省 8 worker 下 10 / ≤1400 次（约 0.9%），`MS_SCHED_WORKERS=1` 下 0 / 1900、`=2` 下 0 / 1000。调试器捕获的故障线程为 GC 线程（`gcThreadMain` → `gcThreadWait`，`gc_mark.c:254` 读 `vm->heap->conc`；另一次经 Windows 事件日志的故障偏移定位在 `gcUnlock` `gc_mark.c:39`），其 `vm` 实参指向主线程 rsp 之下 0x5b8 字节——`runSrcKeep` 已返回、已被覆盖的帧。成因: 该辅助函数把含活 `MsVM` 的 `VmRun` 按值返回（MSVC C 构建不消除该拷贝，实测调用方与被调方地址不同），`gcThreadStart` 交给 GC 线程的 `vm`（及 `sched->vm`）随帧失效；GC 线程在周期收尾 / 退出路径解引用旧帧，其 `heap` 字段一旦被主线程后续调用覆盖即崩溃。`tests/unit/test_shape_ic.c` 与 main 逐字节相同（自 T022 起未改）——缺陷先于 T028；T028 的线程池改变了主线程收尾时的调度时序，使其在缺省 worker 数下以约 1% 显形（main 上的发生率未验证：本分支不允许另建构建目录）。未修复（超出 Task 6 授权: 仅格式门禁允许改代码）。
+- **已修复——`shape_ic` 间歇崩溃（0xC0000005）**: 收尾最后一次全量 ctest 因此失败 1/207（无任何输出、0.10s）。修复前单跑 `test_shape_ic.exe`: 缺省 8 worker 下 10 / ≤1400 次（约 0.9%），`MS_SCHED_WORKERS=1` 下 0 / 1900、`=2` 下 0 / 1000。调试器捕获的故障线程为 GC 线程（`gcThreadMain` → `gcThreadWait`，`gc_mark.c:254` 读 `vm->heap->conc`；另一次经 Windows 事件日志的故障偏移定位在 `gcUnlock` `gc_mark.c:39`），其 `vm` 实参指向主线程 rsp 之下 0x5b8 字节——`runSrcKeep` 已返回、已被覆盖的帧。成因: 该辅助函数把含活 `MsVM` 的 `VmRun` 按值返回（MSVC C 构建不消除该拷贝，实测调用方与被调方地址不同），`gcThreadStart` 交给 GC 线程的 `vm`（及 `sched->vm`）随帧失效；GC 线程在周期收尾 / 退出路径解引用旧帧，其 `heap` 字段一旦被主线程后续调用覆盖即崩溃——缺陷自 T022 存在（`runSrcKeep` 按值返回已初始化的 `MsVM`）、自 T027 起可达（GC 线程捕获 `vm`），T028 的线程池改变了主线程收尾时的调度时序，使其在缺省 worker 数下以约 0.9% 显形（main 上的发生率未验证: 本分支不允许另建构建目录）。**修复**（控制者裁决，产品代码零改动）: `runSrcKeep` 改为写入调用方持有的 `VmRun*`（VM 居调用方帧直至 `msVmFree`；14 处调用点机械改写，断言与期望值不变），`vm.h` 的 `msVmInit` 注明契约——初始化后的 `MsVM` 不得按值拷贝/移动（GC 线程与调度器持有其地址），释放须对同一地址。证据: 修复后 `test_shape_ic.exe` 缺省 8 worker 3000 次、单 worker 1000 次全部退出码 0（修复前约 0.9%/次，3000 次全属偶然的概率 ≈ 1e-12）；`ctest -R "^shape_ic$"` 通过；全量 ctest ×3 均 207/207（14.8s / 14.1s / 13.9s）。最终树（含修复）复跑门禁: clang 全新构建零告警、207/207（16.7s）；切回 `cl` 全新构建零告警、207/207（15.7s），树留在该状态。格式: `test_shape_ic.c` 违规 7 → 6（改写行零违规，顺带消除一条既有违规），`vm.h` 22 → 22。
 
 ## 5. 测试计划
 
@@ -132,4 +133,4 @@
 - (f) **每 VM 恰一次 `msVmRun`**: 调度器随首次 run 启动（`msSchedStart` 断言 `started == 0`），主 G 终态 DEAD 后不可再跑；复用 VM 须重新 `msVmInit`。
 - (g) **`usage error` 退出码偏差**: `ms.c` 的用法错误仍退出 1，`27-toolchain.md` §10 表为 4（既有偏差，T028 未动）。
 - (h) **会话临时目录曾删除一个草稿文件** `t028_task1_diff.txt`——几乎可以肯定是某复审子代理倾倒的 diff；对仓库无影响，仅如实记录。
-- (i) **`test_shape_ic` 间歇崩溃（未解决）**: `runSrcKeep` 按值返回含活 `MsVM` 的结构体，VM 地址被 GC 线程实参（T027）与 `sched->vm`（T028）记录后在函数返回时悬垂；GC 线程解引用旧帧，旧帧被覆盖即 `0xC0000005`（缺省 8 worker 下约 0.9%/次；1 / 2 worker 下 0 / 2900 未复现）。建议修法: `runSrcKeep` 改为写入调用方持有的 `VmRun*`——根因在测试侧，产品代码无需改动；另可明文约定 `MsVM` 初始化后不得按值拷贝 / 移动（嵌入宿主结构体时同理）。修前本机全量 ctest 有约 1% 概率变红。
+- (i) **`test_shape_ic` 间歇崩溃（已修复）**: 根因——`runSrcKeep` 按值返回含活 `MsVM` 的结构体（自 T022），T027 起 GC 线程以 `vm` 为线程实参，T028 的收尾时序下缺省 worker 约 0.9%/次触发 `0xC0000005`（1 / 2 worker 下 0 / 2900 未复现）。已改为写入调用方持有的 `VmRun*`（修复后 3000 + 1000 次运行 0 崩溃），并在 `vm.h` 立 `MsVM` 契约。**遗留约束**: 初始化后的 `MsVM` 不得按值拷贝 / 移动（嵌入宿主结构体同理），释放须对同一地址——无编译期强制，靠契约注与评审。
