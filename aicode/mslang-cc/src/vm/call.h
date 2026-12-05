@@ -4,7 +4,8 @@
 
 #include "vm/vm.h"
 
-// C 层重入上限（T018；Debug MSVC 实测 ~18KB/层、1MB 原生栈约 56 层溢出，留余量）；帧深上限自 T028 改为 G 栈字节预算（sched/stack.h）
+// C 层重入上限（T018；Debug MSVC 实测 ~18KB/层、1MB 原生栈约 56 层溢出，留余量）；帧深上限自 T028 改为 G
+// 栈字节预算（sched/stack.h）
 #define MS_VM_MAX_CALL_DEPTH 32
 
 // 帧装配（栈形 [callee, a1..argc]，callee 为 FUNCTION/CLOSURE 对象）：

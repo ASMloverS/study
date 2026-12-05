@@ -38,13 +38,14 @@ typedef struct MsM MsM;
 
 struct MsG {
   MsGState state;
-  MsGFn fn;     // 非 NULL = C 入口 G（不进入 VM）
+  MsGFn fn;  // 非 NULL = C 入口 G（不进入 VM）
   void* arg;
-  MsGCtx ctx;   // RUNNING 期间全零（活寄存器在 MsVM）
+  MsGCtx ctx;            // RUNNING 期间全零（活寄存器在 MsVM）
   size_t stackMaxBytes;  // 栈字节预算（sched->stackMaxBytes 快照）
   int32_t id;
-  MsM* owner;   // 最近运行的 worker（NULL = 未运行过）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经 safepoint 同步
-  MsG* nextAll; // allG 链
+  MsM* owner;  // 最近运行的 worker（NULL = 未运行过）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经
+               // safepoint 同步
+  MsG* nextAll;  // allG 链
 };
 
 // 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）
@@ -59,9 +60,10 @@ struct MsM {
   int32_t idx;
   PlatThread* thread;  // worker 0 恒 NULL（主线程）
   MsRunq runq;
-  MsG* current;        // 正在运行的 G（NULL = 空闲）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经 safepoint 同步
-  void* nursery;       // 该 worker 的 nursery 身份句柄（T028 全部 = heap->youngA；分区见 spec §6）
-  uint32_t rng;        // 窃取受害者随机起点（xorshift32）
+  MsG* current;  // 正在运行的 G（NULL = 空闲）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经
+                 // safepoint 同步
+  void* nursery;  // 该 worker 的 nursery 身份句柄（T028 全部 = heap->youngA；分区见 spec §6）
+  uint32_t rng;   // 窃取受害者随机起点（xorshift32）
 };
 
 typedef struct MsSched MsSched;
@@ -91,10 +93,11 @@ struct MsSched {
 
 // ---- API ----
 // 生命周期
-int32_t msSchedDefaultWorkers(void);  // MS_SCHED_WORKERS：十进制 ≥1（上限 MS_SCHED_MAX_WORKERS）否则 min(platCpuCount, 8)；首尾空白/尾随垃圾均回落缺省
-void msSchedInit(MsVM* vm);           // vm->heap 就绪后调用：workers / runq / 主 G；不拉线程
-void msSchedFree(MsVM* vm);           // msGLeave 同步活寄存器后释放全部 G 与调度器（vm->sched / g 清零）
-MsG* msGNew(MsSched* s, MsGFn fn, void* arg);  // RUNNABLE，入 allG；NULL = OOM
+int32_t msSchedDefaultWorkers(void);  // MS_SCHED_WORKERS：十进制 ≥1（上限 MS_SCHED_MAX_WORKERS）否则 min(platCpuCount,
+                                      // 8)；首尾空白/尾随垃圾均回落缺省
+void msSchedInit(MsVM* vm);  // vm->heap 就绪后调用：workers / runq / 主 G；不拉线程
+void msSchedFree(MsVM* vm);  // msGLeave 同步活寄存器后释放全部 G 与调度器（vm->sched / g 清零）
+MsG* msGNew(MsSched* s, MsGFn fn, void* arg);       // RUNNABLE，入 allG；NULL = OOM
 void msGSetState(MsSched* s, MsG* g, MsGState st);  // 24 §2 合法迁移（MS_ASSERT 守卫；同态幂等）
 int32_t msSchedCountState(MsSched* s, MsGState st);
 // 寄存器换入换出（spec §2）：enter 时若 vm->g != g 先 leave 当前 G；leave 把活寄存器写回 vm->g->ctx
@@ -104,11 +107,12 @@ void msGLeave(MsVM* vm);
 void msSchedRunqPush(MsM* m, MsG* g);  // owner 本地尾进（满则旧半队溢入全局 runq + 唤醒）
 MsG* msSchedRunqPop(MsM* m);           // owner 本地头出
 int32_t msSchedRunqLen(MsM* m);
-// 唤醒设计所依赖的不变式：G 自创建即 RUNNABLE，直至 worker 弹出并置 RUNNING——状态谓词（hasRunnable）对已入队与在途 G 一视同仁；禁止在入队时改状态，或把谓词改为按队列长度判定
+// 唤醒设计所依赖的不变式：G 自创建即 RUNNABLE，直至 worker 弹出并置 RUNNING——状态谓词（hasRunnable）对已入队与在途 G
+// 一视同仁；禁止在入队时改状态，或把谓词改为按队列长度判定
 void msSchedEnqueue(MsSched* s, MsG* g);  // 全局 runq 尾进 + 唤醒一个休眠 worker
 MsG* msSchedGlobalPop(MsSched* s);
 int32_t msSchedGlobalLen(MsSched* s);
-int32_t msSchedSteal(MsM* m);            // 随机受害者偷半队入本地；返回偷得数（0 = 无）
+int32_t msSchedSteal(MsM* m);  // 随机受害者偷半队入本地；返回偷得数（0 = 无）
 // worker（Task 4）
 void msWorkerRun(MsM* m, MsG* g);  // 执行一个 G 至结束（fn 直调 / 换入 runFrames 换出）；终态 DEAD
 void msWorkerLoop(MsM* m);         // 取 G → 运行；无活 → park；直到 stop
@@ -117,14 +121,15 @@ void msSchedStop(MsSched* s);      // stop + broadcast + join
 void msSchedMain(MsVM* vm);        // 主线程入口：start → 主 G 直接运行 → 退出策略循环 → stop
 MsG* msSchedFindWork(MsM* m);      // 本地 → 全局 → 窃取 → [netpoll 桩] → NULL
 void msSchedPark(MsM* m);          // 条件变量休眠直至 stop 或有 RUNNABLE
-int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted);  // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成；返回当前 completedCount
+int32_t msSchedWaitChange(
+    MsM* m, int32_t seenCompleted);  // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成；返回当前 completedCount
 // 判定 / 观测
 bool msSchedHasRunnable(MsSched* s);
 bool msSchedDeadlocked(MsSched* s);  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SLEEPING ∧ eventsPending == 0
 bool msSchedStopping(MsSched* s);
 int32_t msSchedSleepingCount(MsSched* s);
 int32_t msSchedStealCount(MsSched* s);
-void msSchedSafePoint(MsVM* vm);   // CHECK_SAFEPOINT 统一入口（T028 空钩子；T029 抢占决策）
-void msSchedMarkRoots(MsVM* vm);   // gcMarkRoots 尾接：parked G 的 ctx（Task 5）
+void msSchedSafePoint(MsVM* vm);  // CHECK_SAFEPOINT 统一入口（T028 空钩子；T029 抢占决策）
+void msSchedMarkRoots(MsVM* vm);  // gcMarkRoots 尾接：parked G 的 ctx（Task 5）
 
 #endif  // INCLUDE_MS_SCHED_SCHED_H_

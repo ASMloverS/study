@@ -102,7 +102,9 @@ static inline RunResult runSrc(const char* src) { return runSrcCommon(src, NULL,
 static inline RunResult runSrcHeapCap(const char* src, const char* cap) { return runSrcCommon(src, cap, NULL); }
 
 // T028：额外回传 run 后值栈容量（槽数）
-static inline RunResult runSrcStackCap(const char* src, int32_t* stackCapOut) { return runSrcCommon(src, NULL, stackCapOut); }
+static inline RunResult runSrcStackCap(const char* src, int32_t* stackCapOut) {
+  return runSrcCommon(src, NULL, stackCapOut);
+}
 
 // T026 语义迁移：微阈（1B/1KB）→ full 后仍超即 OOM（新 guard 语义）。等价压测 = 大阈（131072，
 // 活集约 17KB 主要为 perm 异常树）+ 死串搅动跨阈多次 full + 最小 young（4KB：分配窗口高频触发

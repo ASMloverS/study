@@ -6,7 +6,7 @@
 #include "vm/call.h"
 
 // 执行一个 G 至结束：C 入口直调；字节码 G 换入 → msVmRunFrames → 换出。T028 无 yield → 终态恒 DEAD
-//（T029：RUNNABLE 让出时改为重入队）。主 G 自 init 活于 VM：不换入换出（宿主 run 后仍用 VM 栈）
+// （T029：RUNNABLE 让出时改为重入队）。主 G 自 init 活于 VM：不换入换出（宿主 run 后仍用 VM 栈）
 void msWorkerRun(MsM* m, MsG* g) {
   MsVM* vm = m->sched->vm;
   msGSetState(m->sched, g, MS_G_RUNNING);
@@ -30,7 +30,7 @@ void msWorkerRun(MsM* m, MsG* g) {
   platMutexLock(&s->mu);
   s->completedCount++;
   // 有等待者才唤醒。必须 broadcast 而非 signal：cond 由空闲 worker（msSchedPark，谓词不含完成数）与主循环
-  //（msSchedWaitChange）共用，单个 signal 可被先入睡的空闲 worker 吃掉——它无事可做重新 park，主循环却永远等不到
+  // （msSchedWaitChange）共用，单个 signal 可被先入睡的空闲 worker 吃掉——它无事可做重新 park，主循环却永远等不到
   if (s->sleepingCount > 0) {
     platCondBroadcast(&s->cond);
   }
@@ -92,7 +92,7 @@ void msSchedStop(MsSched* s) {
 
 // 主线程入口（worker 0）：start → 主 G 直接运行（不入 runq：其它 worker 无从窃取）→ 退出策略循环 → stop。
 // 退出策略（24 §4）：主 G DEAD 且 backgroundWaitMs <= 0 → 立即退出；否则等后台 G 跑完 / 死锁 / stop
-//（T028 无后台 G 可产生：循环仅结构就位）。主 G 活于 VM 不换出——宿主 run 后仍用 VM 栈（traceback 形态）
+// （T028 无后台 G 可产生：循环仅结构就位）。主 G 活于 VM 不换出——宿主 run 后仍用 VM 栈（traceback 形态）
 void msSchedMain(MsVM* vm) {
   MsSched* s = vm->sched;
   MsM* m = &s->workers[0];

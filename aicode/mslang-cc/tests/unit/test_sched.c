@@ -143,9 +143,15 @@ TEST(nurseryShared) {  // T028 per-worker nursery 槽位：全部 = heap->youngA
 
 TEST(stackMaxEnv) {  // MS_STACK_MAX：十进制字节；< 16KB（两块初始缓冲之和）或非法回落 1GB
   const char* keys[] = {"", "65536", "16384", "16383", "abc", "-1", "12x", " 65536", "99999999999999999999999"};
-  const size_t want[] = {MS_STACK_MAX_BYTES, 65536, 16384, MS_STACK_MAX_BYTES,
-                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES,
-                         MS_STACK_MAX_BYTES, MS_STACK_MAX_BYTES};
+  const size_t want[] = {MS_STACK_MAX_BYTES,
+                         65536,
+                         16384,
+                         MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES,
+                         MS_STACK_MAX_BYTES};
   for (int i = 0; i < 9; i++) {
     setEnv("MS_STACK_MAX", keys[i]);
     MsVM vm;
@@ -166,7 +172,7 @@ TEST(stackMigration) {  // 深递归 + 开放 upvalue 跨多次 ×2 迁移后仍
       "func outer() {\n"
       "    var x = 7\n"
       "    var get = func() { return x }\n"  // x 开放捕获：location 指栈槽
-      "    var d = deep(3000)\n"              // 多次扩容 → 重定基
+      "    var d = deep(3000)\n"             // 多次扩容 → 重定基
       "    print(get() + d)\n"
       "}\n"
       "outer()\n",
@@ -193,7 +199,7 @@ TEST(stackLimitCatchable) {  // 注入 64KB 预算 → 深递归溢出 → 真�
   free(r.out);
 }
 
-TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需倍增、预算外 0
+TEST(stackReserveParked) {          // parked G 显式分配值栈：8KB 起步、按需倍增、预算外 0
   setEnv("MS_STACK_MAX", "16384");  // 两块初始缓冲恰为预算
   MsVM vm;
   msVmInit(&vm);
@@ -216,7 +222,8 @@ TEST(stackReserveParked) {  // parked G 显式分配值栈：8KB 起步、按需
 _Static_assert(sizeof(MsValue) == 40 && sizeof(MsFrame) == 40,
                "stackOverflowInsideGenerator budget window assumes x64 slot geometry");
 
-TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压入处溢出（可 catch）→ 协程原样留 SUSPENDED，再恢复 upvalue 不失同步
+TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压入处溢出（可 catch）→ 协程原样留 SUSPENDED，再恢复
+                                      // upvalue 不失同步
   // 几何相关（无法去几何化）：溢出须恰好落在恢复期 msGFramePush。帧数组首块 = 8KB / sizeof(MsFrame)（x64：204 帧）；
   // dive(D) 共 D+1 帧，模块帧 + D+1 = 首块 恰满 → 生成器帧压入即首个需扩容者。预算 40960 须落在
   // [值栈 816 槽 + 帧 204, 值栈 816 槽 + 帧 408) = [40800, 48960)：递归峰值（2×203 + 模块局部）迫使值栈长到 816 槽，
@@ -253,7 +260,8 @@ TEST(stackOverflowInsideGenerator) {  // 帧预算恰在生成器恢复的帧压
   free(r.out);
 }
 
-TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 catch：忽略返回值（PRE_DISPATCH）与显式出口（dispatchExit）
+TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可
+                                          // catch：忽略返回值（PRE_DISPATCH）与显式出口（dispatchExit）
   // 溢出恒落在每层首个被尝试的 push（栈容量 204·2^k 槽，对齐关系与预算无关）：普通 deep 落在忽略返回值的
   // LOAD_LOCAL/LOAD_CONST 上，测不到显式出口的缺口；体首为 CLOSURE 的变体（fn/cl 压栈失败即 goto dispatchExit）
   // 则各预算均落在显式出口上——两脚本 × 各预算共同覆盖。
@@ -270,8 +278,7 @@ TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 c
       "    return deep(n - 1) + 1\n"
       "}\n",
   };
-  static const char* const kTail =
-      "try { deep(100000) } catch e { print(\"caught: \" + e.str()) }\nprint(\"after\")\n";
+  static const char* const kTail = "try { deep(100000) } catch e { print(\"caught: \" + e.str()) }\nprint(\"after\")\n";
   static const char* const kBudgets[] = {"16384", "24576", "32768", "49152", "65536", "98304", "131072"};
   char src[512];
   for (size_t s = 0; s < sizeof(kScripts) / sizeof(kScripts[0]); s++) {
@@ -292,7 +299,8 @@ TEST(stackOverflowCaughtAtEveryBudget) {  // 溢出点落在哪类 push 均可 c
   }
 }
 
-TEST(traceCappedOnDeepOverflow) {  // 远超上限的深溢出：trace 仅记最内 MS_EXC_TRACE_MAX_FRAMES 帧 + 1 条省略条目（caught 异常同样封顶）
+TEST(traceCappedOnDeepOverflow) {  // 远超上限的深溢出：trace 仅记最内 MS_EXC_TRACE_MAX_FRAMES 帧 + 1 条省略条目（caught
+                                   // 异常同样封顶）
   setEnv("MS_STACK_MAX", "4194304");  // 4MB：数万帧（未封顶实测 52224 条）
   RunResult r = runSrc(
       "func f() { return f() }\n"
@@ -520,7 +528,8 @@ TEST(poolRunsFakeGs) {  // 线程池真跑：4 worker（3 线程）从全局 run
   FakeLog log;
   fakeLogInit(&log);
   msSchedStart(s);
-  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 3, 5000));  // 先等 3 个线程 worker 全部 park：后续入队须经 signal 唤醒（丢唤醒可检出）
+  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 3,
+                        5000));  // 先等 3 个线程 worker 全部 park：后续入队须经 signal 唤醒（丢唤醒可检出）
   for (int i = 0; i < 16; i++) {
     msSchedEnqueue(s, newFake(&vm, &log));
   }
@@ -574,7 +583,7 @@ TEST(deadlockDetect) {  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SL
   msGSetState(s, g2, MS_G_SLEEPING);
   EXPECT(ctx, !msSchedDeadlocked(s));  // 主 G 仍 RUNNING
   msGSetState(s, s->mainG, MS_G_WAITING);
-  EXPECT(ctx, msSchedDeadlocked(s));   // 全员等待且无事件源
+  EXPECT(ctx, msSchedDeadlocked(s));  // 全员等待且无事件源
   s->eventsPending = 1;
   EXPECT(ctx, !msSchedDeadlocked(s));  // 有待办事件（定时器/IO）：非死锁
   s->eventsPending = 0;
@@ -641,7 +650,8 @@ static void slowFn(MsG* g) {  // 后台 G 替身：先占住 worker 200ms 再按
   fakeFn(g);
 }
 
-TEST(backgroundWaitPolicy) {  // backgroundWaitMs > 0：主 G 结束后退出策略循环须跑完已入队的后台 G（≤ 0 则弃置），msVmRun 方返回
+TEST(backgroundWaitPolicy) {  // backgroundWaitMs > 0：主 G 结束后退出策略循环须跑完已入队的后台 G（≤ 0
+                              // 则弃置），msVmRun 方返回
   setEnv("MS_SCHED_WORKERS", "4");
   AstArena arena;
   Chunk c;
@@ -673,7 +683,8 @@ TEST(backgroundWaitPolicy) {  // backgroundWaitMs > 0：主 G 结束后退出策
   astArenaDestroy(&arena);
 }
 
-TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、空闲 worker 先于它 park：G 完成的唤醒必须到达主循环（被空闲 worker 吃掉即挂死）
+TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、空闲 worker 先于它 park：G
+                                    // 完成的唤醒必须到达主循环（被空闲 worker 吃掉即挂死）
   setEnv("MS_SCHED_WORKERS", "4");
   MsVM vm;
   msVmInit(&vm);
@@ -683,9 +694,10 @@ TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、�
   fakeLogInit(&log);
   msSchedStart(s);
   msSchedEnqueue(s, msGNew(s, slowFn, &log));
-  // 先等稳定事实再等 park：若 worker 在出队至置 RUNNING 之间被抢占，其余 worker 已入睡而 G 尚非 RUNNING——此时 sleeping 可先达标
-  EXPECT(ctx, waitCount(s, MS_G_RUNNING, 2, 5000));    // 慢 G 已在某 worker 上 RUNNING（约 200ms 不变）+ 未跑的主 G
-  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 2, 5000));   // 其余 2 个 worker 先于本线程入睡
+  // 先等稳定事实再等 park：若 worker 在出队至置 RUNNING 之间被抢占，其余 worker 已入睡而 G 尚非 RUNNING——此时 sleeping
+  // 可先达标
+  EXPECT(ctx, waitCount(s, MS_G_RUNNING, 2, 5000));  // 慢 G 已在某 worker 上 RUNNING（约 200ms 不变）+ 未跑的主 G
+  EXPECT(ctx, waitCount(s, WAIT_SLEEPING, 2, 5000));  // 其余 2 个 worker 先于本线程入睡
   MsM* m0 = &s->workers[0];
   const int32_t seen = msSchedWaitChange(m0, 0);  // 本线程扮演主循环：须睡到慢 G 完成；唤醒丢失则挂死（ctest TIMEOUT）
   EXPECT_EQ(ctx, 1, seen);
@@ -694,7 +706,8 @@ TEST(waitChangeWakesAmongParked) {  // 主循环在 msSchedWaitChange 等待、�
   msVmFree(&vm);
 }
 
-TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地修正）+ full GC 后均保活；MS_GC_STRESS 投毒使漏扫必红
+TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地修正）+ full GC 后均保活；MS_GC_STRESS
+                     // 投毒使漏扫必红
   setEnv("MS_GC_STRESS", "1");
   MsVM vm;
   msVmInit(&vm);
@@ -721,7 +734,8 @@ TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地
   msVmFree(&vm);
 }
 
-TEST(multiGRootsFrameAndUpvalues) {  // parked G 的帧字段（closure/defers）与开放 upvalue 链作 root：minor 原地修正 + full GC 保活；
+TEST(multiGRootsFrameAndUpvalues) {  // parked G 的帧字段（closure/defers）与开放 upvalue 链作 root：minor 原地修正 +
+                                     // full GC 保活；
   // MS_GC_STRESS 投毒。断言只读对象自身字段且逐级短路守护——漏扫路径（红检）下指针为毒值时只报 FAIL、不解引用
   setEnv("MS_GC_STRESS", "1");
   MsVM vm;
@@ -743,7 +757,7 @@ TEST(multiGRootsFrameAndUpvalues) {  // parked G 的帧字段（closure/defers�
   openUpv->location = &g->ctx.stack[0];
   openUpv->closed = msValueNil();
   g->ctx.openUpvalues = openUpv;  // 仅经链可达（闭包不得引用它——否则链漏扫被闭包路径掩盖）
-  Chunk chunk;  // 闭包构造与标记只读 nUpvalues（零态 chunk 余字段不参与）
+  Chunk chunk;                    // 闭包构造与标记只读 nUpvalues（零态 chunk 余字段不参与）
   memset(&chunk, 0, sizeof(chunk));
   chunk.nUpvalues = 1;
   MsObjFunction* fn = msObjFunctionNew(&vm, &chunk, 0, NULL);
@@ -786,8 +800,8 @@ TEST(multiGRootsFrameAndUpvalues) {  // parked G 的帧字段（closure/defers�
                   memcmp(((MsObjString*)chain->location->as.obj)->bytes, "opened", 6) == 0;
     bool inUseOk = msSlabChunkInUse(vm.heap, &chain->head);
     if (!(deferOk && cloOk && headOk && slotOk && inUseOk)) {  // EXPECT 仅报行号：补报阶段与各项
-      fprintf(stderr, "  [phase %d: 0=minor 1=full] defer=%d closure=%d head=%d slot=%d inUse=%d\n", phase,
-              deferOk, cloOk, headOk, slotOk, inUseOk);
+      fprintf(stderr, "  [phase %d: 0=minor 1=full] defer=%d closure=%d head=%d slot=%d inUse=%d\n", phase, deferOk,
+              cloOk, headOk, slotOk, inUseOk);
     }
     EXPECT(ctx, deferOk);
     EXPECT(ctx, cloOk);
@@ -803,12 +817,31 @@ int main(int argc, char** argv) {
   int only = argc > 1 ? atoi(argv[1]) : -1;
   typedef void (*TestFn)(TestCtx*);
   const TestFn tests[] = {
-      gLifecycle, gEnterLeave, workerCountEnv, nurseryShared, stackMaxEnv,
-      stackMigration, stackLimitCatchable, stackReserveParked, stackOverflowInsideGenerator,
-      stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
-      runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
-      startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent,
-      backgroundWaitPolicy, waitChangeWakesAmongParked, multiGRoots, multiGRootsFrameAndUpvalues,
+      gLifecycle,
+      gEnterLeave,
+      workerCountEnv,
+      nurseryShared,
+      stackMaxEnv,
+      stackMigration,
+      stackLimitCatchable,
+      stackReserveParked,
+      stackOverflowInsideGenerator,
+      stackOverflowCaughtAtEveryBudget,
+      traceCappedOnDeepOverflow,
+      runqFifo,
+      stealHalf,
+      globalFifo,
+      runqSpill,
+      runqWrap,
+      startStopIdle,
+      poolRunsFakeGs,
+      findWorkOrder,
+      deadlockDetect,
+      workersConsistent,
+      backgroundWaitPolicy,
+      waitChangeWakesAmongParked,
+      multiGRoots,
+      multiGRootsFrameAndUpvalues,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

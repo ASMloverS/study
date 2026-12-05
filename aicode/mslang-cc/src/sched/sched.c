@@ -133,7 +133,7 @@ void msSchedFree(MsVM* vm) {
     return;
   }
   MS_ASSERT(s->started == 0 || s->stop);  // 线程须已 join（msSchedMain / msSchedStop 收口）
-  msGLeave(vm);  // 活寄存器写回当前 G
+  msGLeave(vm);                           // 活寄存器写回当前 G
   for (MsG* g = s->allG; g != NULL;) {
     MsG* next = g->nextAll;
     free(g->ctx.stack);
@@ -174,7 +174,8 @@ MsG* msGNew(MsSched* s, MsGFn fn, void* arg) {
 
 void msGSetState(MsSched* s, MsG* g, MsGState st) {
   // 24 §2：DEAD 终态；RUNNABLE → RUNNING；RUNNING → yield/return/await/sleep；WAITING/SLEEPING → 事件就绪 / 取消 / 再等
-  static const bool legal[5][5] = {  // [from][to]，序同 MsGState
+  static const bool legal[5][5] = {
+      // [from][to]，序同 MsGState
       {true, false, false, false, false},  // DEAD
       {true, true, true, false, false},    // RUNNABLE
       {true, true, true, true, true},      // RUNNING
@@ -261,9 +262,7 @@ int32_t msSchedSleepingCount(MsSched* s) {
   return n;
 }
 
-int32_t msSchedStealCount(MsSched* s) {
-  return (int32_t)platAtomicLoad(&s->stealCount, memory_order_relaxed);
-}
+int32_t msSchedStealCount(MsSched* s) { return (int32_t)platAtomicLoad(&s->stealCount, memory_order_relaxed); }
 
 // ---- 全局 runq（简单 FIFO；mu 保护）----
 static void globalPushLocked(MsSched* s, MsG* g) {
@@ -402,7 +401,8 @@ int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
   MsSched* s = m->sched;
   platMutexLock(&s->mu);
   while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
-    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出 mu
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出
+                         // mu
     platCondWait(&s->cond, &s->mu);
     s->sleepingCount--;
   }

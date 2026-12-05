@@ -203,7 +203,7 @@ void msVmFree(MsVM* vm) {
 bool msVmPush(MsVM* vm, MsValue v) {
   // T028：字节预算 + ×2 迁移（开放 upvalue 重定基在 stack.c）。超预算时应急余量已保证落槽容量——先落槽后 raise：
   // 值在 raise 的分配窗口（异常实例 / trace 串）居栈 root 面而非仅存 C 局部；忽略返回值的调用方续跑至指令边界
-  //（PRE_DISPATCH 统一 unwind）期间栈形平衡。检查返回值的调用方不受影响（其 unwind 截断 stackTop）
+  // （PRE_DISPATCH 统一 unwind）期间栈形平衡。检查返回值的调用方不受影响（其 unwind 截断 stackTop）
   const bool ok = msGStackMakeRoom(vm, 1);
   vm->stack[vm->stackTop++] = v;
   return ok || msGStackRaiseOverflow(vm);  // false = StackOverflowError 已 raise（调用方按错误槽处理）
@@ -821,7 +821,7 @@ void msVmRunFrames(MsVM* vm) {
     goto *dispatchTable[op]; \
   } while (0)
 #define ERROR_RESUME_NEXT() NEXT()  // T023：NEXT 尾即真 goto——宏 do-while 内不落穿
-#define RESUME_DISPATCH() NEXT()    // T028：dispatchExit 续跑点（catch 命中后重入 dispatch；同上真 goto）
+#define RESUME_DISPATCH() NEXT()  // T028：dispatchExit 续跑点（catch 命中后重入 dispatch；同上真 goto）
 #define TRAP_DEFAULT() L_TRAP:
   PRE_DISPATCH();
   goto *dispatchTable[op];
@@ -3417,9 +3417,9 @@ void msVmRunFrames(MsVM* vm) {
 #endif
 
 dispatchExit:
-  // T028：显式出口（push 失败等直落此处的 goto，含忽略返回值的 push 经 PRE_DISPATCH 到此）若携已 raise 而未搜 catch 的异常，补做 unwind-resume——溢出
-  // 可否捕获不取决于落在哪个 opcode。已 unwind 为 uncaught 者再调 msVmUnwind 为空操作（frameCount < entry）；
-  // nil-curExc 直写槽错误（如 OOM 旧路径直报）仍直退
+  // T028：显式出口（push 失败等直落此处的 goto，含忽略返回值的 push 经 PRE_DISPATCH 到此）若携已 raise 而未搜 catch
+  // 的异常，补做 unwind-resume——溢出 可否捕获不取决于落在哪个 opcode。已 unwind 为 uncaught 者再调 msVmUnwind
+  // 为空操作（frameCount < entry）； nil-curExc 直写槽错误（如 OOM 旧路径直报）仍直退
   if (vm->hasError && !msIsNil(&vm->curExc)) {
     msVmUnwind(vm, entry, &unwResumed_, &unwIp_, &unwTop_);
     if (unwResumed_) {
