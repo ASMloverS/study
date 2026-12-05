@@ -123,7 +123,7 @@ worker 数: `MS_SCHED_WORKERS`（十进制，≥1；非法回落缺省；上限 
 
 ## 4. 栈管理
 
-- 字节预算: `g->stackMaxBytes`（缺省 1GB；env `MS_STACK_MAX` 十进制字节，< 16KB（两块初始缓冲之和）或非法回落缺省）覆盖值栈与帧数组两块缓冲。
+- 字节预算: `g->stackMaxBytes`（缺省 1GB；env `MS_STACK_MAX` 十进制字节，< 16KB（两块初始缓冲之和）、超过槽容量上限（`INT32_MAX/4` 槽 × `sizeof(MsValue)`，约 21GB——容量倍增不得溢出 int32）或非法回落缺省）覆盖值栈与帧数组两块缓冲。
 - `msGStackEnsure(vm, needSlots)`: 保证 `stackCap ≥ stackTop + needSlots`。首次分配 8KB（`8KB / sizeof(MsValue)` = 204 槽——
   `sizeof(MsValue)` = 40 字节，union 含 32 字节 slice 结构体；裁决 11）；不足则容量 ×2 后 `realloc`（复制迁移），随后按槽位下标
   重定基开放 upvalue 的 `location`（T018 逻辑自 `msVmPush` 抽出）。

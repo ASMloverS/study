@@ -83,8 +83,8 @@ typedef struct MsObjChannel {
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `MS_SCHED_WORKERS` | CPU 核数 | worker 数 |
-| `MS_STACK_MAX` | 1GB | 单 G 栈字节预算（值栈 + 帧数组；`< 16KB` 或非法回落缺省） |
+| `MS_SCHED_WORKERS` | min(CPU 核数, 8) | worker 数（缺省封顶 8；显式设置可至 64） |
+| `MS_STACK_MAX` | 1GB | 单 G 栈字节预算（值栈 + 帧数组；`< 16KB`、超槽容量上限或非法回落缺省） |
 | `MS_BPOOL_MAX` | 4 | blocking pool 上限 |
 | `runtime.backgroundWaitMs` | 0 | 主 G 退出后等待后台时间 |
 
