@@ -293,8 +293,9 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
     int32_t fnLen;
     int32_t line;
     if (!splitTraceEntry(es->bytes, (int32_t)es->byteLen, &file, &fileLen, &line, &fn, &fnLen)) {
-      // T028：trace 封顶的省略条目——非 file:line:fn 形态（errors.c msExcAttachTrace：U+2026 起头 "… (+N frames)"）
-      if (es->byteLen > 0 && (ms_u8)es->bytes[0] == 0xE2) {
+      // T028：trace 封顶的省略条目——非 file:line:fn 形态；按 errors.c msExcAttachTrace 所建标记 "… (+N frames)"
+      // 的固定前缀 "… (+" 逐字节精确识别（6 字节；非首字节启发式）
+      if (es->byteLen >= 6 && memcmp(es->bytes, "\xE2\x80\xA6 (+", 6) == 0) {
         fprintf(stderr, "  %.*s\n", (int)es->byteLen, es->bytes);
       }
       continue;

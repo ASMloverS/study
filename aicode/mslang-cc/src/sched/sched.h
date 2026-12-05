@@ -71,7 +71,9 @@ struct MsSched {
   int32_t started;      // msSchedStart 实际拉起数 + 1（0 = 未启动）；主线程专用，无锁
   MsM* workers;
   MsG* mainG;  // 主 G（msVmInit 创建；活于 VM）
-  MsG* allG;   // 全部 G（GC root 枚举面；mu 保护）
+  // 全部 G；入链（msGNew）受 mu 保护，整链拆解（msSchedFree）在全部 worker join 后进行；
+  // T028 root 枚举无锁——单 mutator，依据见 msSchedMarkRoots 注释；T029 多 mutator 须 safepoint 停稳
+  MsG* allG;
   int32_t nextGId;
   PlatMutex mu;   // 保护 allG / 全局 runq / sleepingCount / stop / G 状态迁移
   PlatCond cond;  // 空闲 worker 休眠
