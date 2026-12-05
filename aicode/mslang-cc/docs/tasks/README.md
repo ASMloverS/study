@@ -46,7 +46,7 @@
 | T025 | .msc 字节码缓存 | [T025](T025-msc-cache.md) | P6 | T024 | M | ✅ |
 | T026 | 分代 young GC | [T026](T026-generational-young.md) | P7 | T023 | L | ✅ |
 | T027 | 并发标记 major + WeakRef | [T027](T027-concurrent-mark.md) | P7 | T026 | L | ✅ |
-| T028 | 调度器骨架 | [T028](T028-scheduler-core.md) | P8 | T027 | L | ⬜ |
+| T028 | 调度器骨架 | [T028](T028-scheduler-core.md) | P8 | T027 | L | ✅ |
 | T029 | 抢占与 go 语句/Future | [T029](T029-preemption-go-future.md) | P8 | T028 | M | ⬜ |
 | T030 | channel 与 select | [T030](T030-channel-select.md) | P8 | T029 | L | ⬜ |
 | T031 | async/await 协程 | [T031](T031-async-await.md) | P9 | T029 | L | ⬜ |

@@ -3,7 +3,7 @@
 - 阶段: P8 调度器（roadmap 期 8）
 - 依赖: T027
 - 规模: L
-- 状态: 已完成（2026-12-06）——DoD 六项证据见 §4；收尾门禁捕获的 `shape_ic` 间歇崩溃已在分支修复（测试侧修复 + `MsVM` 契约注，见验证口径与遗留 (i)）；合并状态见索引
+- 状态: 已完成（2026-12-06）——已合并至 main（merge commit `1f19d5d02`，开发分支已删除）；DoD 六项证据见 §4；收尾门禁捕获的 `shape_ic` 间歇崩溃已在分支修复（测试侧修复 + `MsVM` 契约注，见验证口径与遗留 (i)）
 - 设计文档: `docs/language/24-scheduler.md` §1-§4、`23-gc.md` §6 §10（多 worker 分区）；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md；实现计划：docs/superpowers/plans/2026-12-01-t028-scheduler-core.md
 
 ## 实现期关键裁决
