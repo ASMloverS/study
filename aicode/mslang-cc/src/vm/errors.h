@@ -8,6 +8,10 @@
 
 struct MsObjInstance;  // obj/obj_class.h 实例；按指针避免头环（trace 挂字段面，Task 3）
 
+// 异常 trace 帧数上限（T028 移除帧深上限；逐帧建串成本随帧数线性；省略条目保序——最内在前）：仅记最内 2048 帧
+// （即原帧深上限：T028 前可能的每个栈仍得到逐帧完整的 trace），其余帧以单条 "… (+N frames)" 省略条目收尾
+#define MS_EXC_TRACE_MAX_FRAMES 2048
+
 // 内置异常类序（07 §2 全树 + AssertionError；索引即 vm->excClasses 下标）
 typedef enum {
   MS_EXC_ERROR = 0,

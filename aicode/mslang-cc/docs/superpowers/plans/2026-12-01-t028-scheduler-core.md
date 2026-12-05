@@ -14,7 +14,7 @@ spec: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 �
 
 - 首次配置（WorkTree 无 `build/`）: `cmake --preset debug`（Ninja Debug + MSVC；Task 1 改 CMakeLists 后再跑一次）
 - 构建: `cmake --build build`
-- 全量: `ctest --test-dir build --output-on-failure`（基线 201/201；Task 2 后 203、Task 4 后 204、Task 5 后 205）
+- 全量: `ctest --test-dir build --output-on-failure`（基线 201/201；实际序列: Task 1 后 202、Task 2 后 204、Task 3 后 204、Task 4 后 205、Task 5 后 206，Task 5 复审补入 `fixture_sched_trace_elision` 后 207 = 最终；下文各 Task 的 Expected 数字为计划期估值）
 - 单测程序: `ctest --test-dir build -R "^sched$" --output-on-failure`；单用例 `build\tests\test_sched.exe <序号>`（无参跑全部；序号 = 用例表中下标，自 0 起）
 - clang 门禁（本机 `C:\Tools\LLVM\bin\clang.exe` 18.x，GNU 前端 + MSVC ABI，无 sanitizer；与 T027 口径一致）: 复用同一 `build/`
   （不新建构建目录）——`Remove-Item build\CMakeCache.txt` 后 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang`，
@@ -51,7 +51,7 @@ spec: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 �
 - Create: `src/sched/sched.h`、`src/sched/sched.c`（覆盖占位）、`src/sched/stack.h`、`src/sched/stack.c`（本任务仅 `msStackMaxBytes`）、`tests/unit/test_sched.c`
 - Modify: `src/plat/plat_thread.h/.c`（`platCpuCount`、`platThreadSleepMs`）、`src/vm/vm.h`（前向声明 + `sched`/`g` 字段）、`src/vm/vm.c`（include、`msVmInit` 尾钩、`msVmFree` 改经调度器释放）、`CMakeLists.txt`、`tests/CMakeLists.txt`
 
-- [ ] **Step 1.1: 写失败测试**（`tests/unit/test_sched.c` 新建；分两次写入：前 60 行 / 余下）
+- [x] **Step 1.1: 写失败测试**（`tests/unit/test_sched.c` 新建；分两次写入：前 60 行 / 余下）
 
 ```c
 // T028 调度器骨架与可增长栈单测：G 生命周期/换入换出/env → 可增长栈 → runq/窃取 → 线程池 → GC roots/死锁
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
 }
 ```
 
-- [ ] **Step 1.2: 注册测试并确认失败**
+- [x] **Step 1.2: 注册测试并确认失败**
 
 `tests/CMakeLists.txt` 末尾追加:
 
@@ -241,7 +241,7 @@ Expected: 链接失败——`test_sched.exe` 未解析符号 `msSchedInit/msGNew
 （若 configure 报 `ms_sched ↔ ms_vm/ms_gc` 循环依赖：CMake 对静态库循环以重复链接行处理，正常不报；万一报错，把
 `target_link_libraries(ms_sched PUBLIC ms_vm ms_gc ms_obj ms_plat)` 改为 `PRIVATE` 并在 `tests/CMakeLists.txt` 的 sched 行保持显式列出——语义不变。）
 
-- [ ] **Step 1.3: plat 新增 `platCpuCount` / `platThreadSleepMs`**
+- [x] **Step 1.3: plat 新增 `platCpuCount` / `platThreadSleepMs`**
 
 `src/plat/plat_thread.h` 在 `platThreadYield` 声明（`:27`）之后追加:
 
@@ -277,7 +277,7 @@ void platThreadSleepMs(uint32_t ms) {
 }
 ```
 
-- [ ] **Step 1.4: `src/sched/stack.h` / `stack.c`（本任务仅常量与 env 解析；Task 2 补齐增长逻辑）**
+- [x] **Step 1.4: `src/sched/stack.h` / `stack.c`（本任务仅常量与 env 解析；Task 2 补齐增长逻辑）**
 
 ```c
 // src/sched/stack.h
@@ -319,7 +319,7 @@ size_t msStackMaxBytes(void) {
 }
 ```
 
-- [ ] **Step 1.5: `src/sched/sched.h`**（覆盖占位库的头文件——头文件无占位，新建；完整 API 一次写就，Task 3/4/5 依次实装其余声明）
+- [x] **Step 1.5: `src/sched/sched.h`**（覆盖占位库的头文件——头文件无占位，新建；完整 API 一次写就，Task 3/4/5 依次实装其余声明）
 
 ```c
 // 调度器骨架（T028，24 §1-§4 §8 §9）：G（执行上下文 + 状态）/ M（worker + 本地 runq）/ 全局 runq / 窃取 / park；
@@ -452,7 +452,7 @@ void msSchedMarkRoots(MsVM* vm);   // gcMarkRoots 尾接：parked G 的 ctx（Ta
 #endif  // INCLUDE_MS_SCHED_SCHED_H_
 ```
 
-- [ ] **Step 1.6: `src/sched/sched.c`**（覆盖占位；本任务实装生命周期 / 状态 / 换入换出 / 观测，其余 Task 3-5 追加；分两次写入）
+- [x] **Step 1.6: `src/sched/sched.c`**（覆盖占位；本任务实装生命周期 / 状态 / 换入换出 / 观测，其余 Task 3-5 追加；分两次写入）
 
 ```c
 // 调度器骨架实现（T028）：G/M 结构、生命周期、状态机、寄存器换入换出、runq/窃取、判定
@@ -662,7 +662,7 @@ int32_t msSchedStealCount(MsSched* s) {
 }
 ```
 
-- [ ] **Step 1.7: VM 接线**
+- [x] **Step 1.7: VM 接线**
 
 `src/vm/vm.h`：`:18`（`typedef struct MsTryRecord MsTryRecord;`）之后追加两行前向声明；`MsVM` 的 `int32_t safepointBudget;`（`:96`）之后追加两字段:
 
@@ -684,7 +684,7 @@ typedef struct MsG MsG;          // G 执行上下文（sched/sched.h，T028；�
   msSchedFree(vm);  // T028：活寄存器写回主 G 后释放全部 G 的缓冲（值栈/帧/try 栈）与调度器
 ```
 
-- [ ] **Step 1.8: 构建并验证**
+- [x] **Step 1.8: 构建并验证**
 
 Run: `cmake --preset debug; cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（5 用例：gLifecycle / gEnterLeave / workerCountEnv / nurseryShared / stackMaxEnv）
@@ -692,7 +692,7 @@ Expected: PASS（5 用例：gLifecycle / gEnterLeave / workerCountEnv / nurseryS
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 202/202（基线 201 + sched；既有测试经 `msVmInit/msVmFree` 钩子零行为变化）
 
-- [ ] **Step 1.9: Commit**
+- [x] **Step 1.9: Commit**
 
 ```bash
 git add src/sched src/plat/plat_thread.h src/plat/plat_thread.c src/vm/vm.h src/vm/vm.c CMakeLists.txt tests/CMakeLists.txt tests/unit/test_sched.c
@@ -710,7 +710,7 @@ git commit -m "✨ feat(sched): add G/M scheduler skeleton with register swap an
 **设计要点（spec §4 + 实现期补充）**: `msVmRaiseFromSlot` 自身要压栈（inst/msg root），而溢出时栈恰好是满的——故超预算时**仍 realloc 到 `stackTop + need + 64` 槽**（应急余量）再 raise；
 首个溢出返回 false（调用方 unwind → catch），已在错误中的压栈（raise 路径）放行。64 槽同一常量兼作原生调用点余量（`args` 别名栈）。
 
-- [ ] **Step 2.1: 写失败测试 + fixtures**
+- [x] **Step 2.1: 写失败测试 + fixtures**
 
 `tests/unit/run_src_drive.h`: `runSrcCommon` 增第三参 `int32_t* stackCapOut`（NULL = 不关心），`msVmRun` 后、`msVmFree` 前回传 `vm.stackCap`；既有包装补 NULL:
 
@@ -847,13 +847,13 @@ caught: StackOverflowError: goroutine stack exceeds 65536 bytes
 done
 ```
 
-- [ ] **Step 2.2: 构建并确认失败**
+- [x] **Step 2.2: 构建并确认失败**
 
 Run: `cmake --build build; ctest --test-dir build -R "sched|func_call" --output-on-failure`
 Expected: `stackMigration`/`stackLimitCatchable`/`stackReserveParked` FAIL（`deep(3000)` 触发 `frame limit exceeded (2048)`、溢出不可 catch、`msGStackReserve` 链接失败→ 整体为链接红）；
 `fixture_sched_*` 新增 2 项 FAIL（frame limit）。
 
-- [ ] **Step 2.3: `stack.h` 补齐声明、`stack.c` 实装**
+- [x] **Step 2.3: `stack.h` 补齐声明、`stack.c` 实装**
 
 `src/sched/stack.h` 在 `msStackMaxBytes` 声明之前追加常量，之后追加三个声明:
 
@@ -1004,7 +1004,7 @@ int32_t msGStackReserve(MsG* g, int32_t slots) {
 }
 ```
 
-- [ ] **Step 2.4: VM 接线——`msVmPush` 重写、帧上限 → 预算**
+- [x] **Step 2.4: VM 接线——`msVmPush` 重写、帧上限 → 预算**
 
 `src/vm/vm.c`:
 - 删除 `:34` `#define MS_STACK_MAX ...` 整行。
@@ -1035,7 +1035,7 @@ bool msVmPush(MsVM* vm, MsValue v) {
 `src/vm/generator.c`: 追加 `#include "sched/stack.h"`；`:93` 改为 `if (!msGFramePush(vm, frame)) { return false; }`（`co->defers` 交接在其后，失败即不交接）。
 `src/module/module.c`: 追加 `#include "sched/stack.h"`；`:461` 改为 `if (!msGFramePush(vm, initFrame)) { return false; }`。
 
-- [ ] **Step 2.5: 原生调用点余量（6 处，`args` 别名值栈）**
+- [x] **Step 2.5: 原生调用点余量（6 处，`args` 别名值栈）**
 
 统一的守卫块（dispatch 循环内 5 处）:
 
@@ -1058,7 +1058,7 @@ bool msVmPush(MsVM* vm, MsValue v) {
   }
 ```
 
-- [ ] **Step 2.6: 构建并验证**
+- [x] **Step 2.6: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "sched|func_call" --output-on-failure`
 Expected: PASS（sched 8 用例；func_call `callFrameLimit` 经注入预算 PASS）
@@ -1066,7 +1066,7 @@ Expected: PASS（sched 8 用例；func_call `callFrameLimit` 经注入预算 PAS
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 203/203（含 `fixture_sched_deep_recursion`、`fixture_sched_stack_overflow`）
 
-- [ ] **Step 2.7: Commit**
+- [x] **Step 2.7: Commit**
 
 ```bash
 git add src/sched/stack.h src/sched/stack.c src/vm/vm.c src/vm/call.h src/vm/call.c src/vm/generator.c src/vm/value.c src/module/module.c tests/unit/run_src_drive.h tests/unit/test_func_call.c tests/unit/test_sched.c tests/fixtures/sched
@@ -1081,7 +1081,7 @@ git commit -m "✨ feat(sched): growable goroutine stack with byte budget and ca
 - Create: `src/sched/worker.c`（本任务仅 `msWorkerRun`）
 - Modify: `src/sched/sched.c`（runq push/pop/len、全局 runq、`msSchedEnqueue`、`msSchedSteal`）、`CMakeLists.txt`（`worker.c` 入库）、`tests/unit/test_sched.c`
 
-- [ ] **Step 3.1: 写失败测试**（`test_sched.c` 追加四用例；用例表末尾追加 `runqFifo, stealHalf, globalFifo, runqSpill`）
+- [x] **Step 3.1: 写失败测试**（`test_sched.c` 追加四用例；用例表末尾追加 `runqFifo, stealHalf, globalFifo, runqSpill`）
 
 ```c
 TEST(runqFifo) {  // 投 3 假 G → 执行序 = 入队序；执行后 DEAD、owner = 运行它的 worker
@@ -1175,12 +1175,12 @@ TEST(runqSpill) {  // 本地 runq 满（256）再投 1 → 旧半队 128 溢入�
 }
 ```
 
-- [ ] **Step 3.2: 构建并确认失败**
+- [x] **Step 3.2: 构建并确认失败**
 
 Run: `cmake --build build`
 Expected: 链接失败——`msSchedRunqPush/msSchedRunqPop/msSchedRunqLen/msSchedSteal/msSchedStealCount(已存在)/msSchedEnqueue/msSchedGlobalPop/msSchedGlobalLen/msWorkerRun` 未解析。
 
-- [ ] **Step 3.3: sched.c 实装 runq / 全局队列 / 窃取**（在 `runqFree` 之后追加 runq 操作；文件末尾追加全局队列与窃取）
+- [x] **Step 3.3: sched.c 实装 runq / 全局队列 / 窃取**（在 `runqFree` 之后追加 runq 操作；文件末尾追加全局队列与窃取）
 
 ```c
 // ---- 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）----
@@ -1350,7 +1350,7 @@ int32_t msSchedSteal(MsM* m) {
 
 （`globalPushLocked` 须位于 `msSchedRunqPush` 之前——放在 runq 基座之后、`msSchedRunqPush` 之前。）
 
-- [ ] **Step 3.4: `src/sched/worker.c`——执行一个 G**
+- [x] **Step 3.4: `src/sched/worker.c`——执行一个 G**
 
 ```c
 // worker 循环（T028）：执行 G / 取 G / park / 线程池启停 / 主线程入口（spec §3）
@@ -1387,7 +1387,7 @@ void msWorkerRun(MsM* m, MsG* g) {
 `CMakeLists.txt`: `target_sources(ms_sched PRIVATE src/sched/stack.c)` 改为 `target_sources(ms_sched PRIVATE src/sched/stack.c src/sched/worker.c)`，
 Run: `cmake --preset debug`
 
-- [ ] **Step 3.5: 构建并验证**
+- [x] **Step 3.5: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（12 用例）
@@ -1395,7 +1395,7 @@ Expected: PASS（12 用例）
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 203/203
 
-- [ ] **Step 3.6: Commit**
+- [x] **Step 3.6: Commit**
 
 ```bash
 git add src/sched/sched.c src/sched/worker.c CMakeLists.txt tests/unit/test_sched.c
@@ -1410,7 +1410,7 @@ git commit -m "✨ feat(sched): local runq with FIFO, global queue and half-queu
 - Modify: `src/sched/sched.c`（`msSchedPark`、`msSchedHasRunnable`、`hasRunnableLocked`）、`src/sched/worker.c`（`msWorkerLoop`/`msSchedStart`/`msSchedStop`/`msSchedMain`/`msSchedFindWork`）、`src/sched/sched.c`（`msSchedSafePoint`）、`src/vm/vm.c`（`msVmRun` 末尾 → `msSchedMain`；`OP_CHECK_SAFEPOINT`）、`tests/unit/test_sched.c`
 - Create: `tests/fixtures/sched/workers_4.{ms,out,env}`
 
-- [ ] **Step 4.1: 写失败测试 + fixture**（`test_sched.c` 追加五用例；用例表末尾追加 `startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent`）
+- [x] **Step 4.1: 写失败测试 + fixture**（`test_sched.c` 追加五用例；用例表末尾追加 `startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent`）
 
 ```c
 // 等待调度器计数达标（最多 maxMs 毫秒；单测等线程就位）
@@ -1565,12 +1565,12 @@ print(fib(15))
 610
 ```
 
-- [ ] **Step 4.2: 构建并确认失败**
+- [x] **Step 4.2: 构建并确认失败**
 
 Run: `cmake --build build`
 Expected: 链接失败——`msSchedStart/msSchedStop/msSchedFindWork/msSchedMain/msSchedDeadlocked` 未解析；`fixture_sched_workers_4` 已注册。
 
-- [ ] **Step 4.3: sched.c 追加判定 / park / safepoint 入口**（文件末尾）
+- [x] **Step 4.3: sched.c 追加判定 / park / safepoint 入口**（文件末尾）
 
 ```c
 // ---- 判定 / park / safepoint ----
@@ -1629,7 +1629,7 @@ bool msSchedDeadlocked(MsSched* s) {
 }
 ```
 
-- [ ] **Step 4.4: worker.c 追加循环 / 线程池 / 主入口**
+- [x] **Step 4.4: worker.c 追加循环 / 线程池 / 主入口**
 
 ```c
 // 取 G 顺序（24 §4）：本地 runq → 全局 runq → 随机窃取 → [netpoller 非阻塞探询：桩，T032] → NULL
@@ -1717,12 +1717,12 @@ void msSchedMain(MsVM* vm) {
 
 （`msSchedMain` 引用 `msSchedDeadlocked`——已随 Step 4.3 落地；`msSchedMarkRoots` 归 Task 5。）
 
-- [ ] **Step 4.5: VM 接线**
+- [x] **Step 4.5: VM 接线**
 
 `src/vm/vm.c`: `msVmRun` 末行 `msVmRunFrames(vm);`（`:654`）改为 `msSchedMain(vm);  // T028：主 G 在调度器骨架上运行（worker 0 = 主线程）`；
 `OP_CHECK_SAFEPOINT` 处理体（`:3206-3210`）在 `if` 块之后、`NEXT()` 之前追加 `msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）`。
 
-- [ ] **Step 4.6: 构建并验证**
+- [x] **Step 4.6: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（17 用例；`startStopIdle` ×3 轮、`poolRunsFakeGs` 真 3 线程、`deadlockDetect`）
@@ -1730,7 +1730,7 @@ Expected: PASS（17 用例；`startStopIdle` ×3 轮、`poolRunsFakeGs` 真 3 �
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 204/204（含 `fixture_sched_workers_4`；既有用例经 `msSchedMain` 运行——输出零变化）
 
-- [ ] **Step 4.7: Commit**
+- [x] **Step 4.7: Commit**
 
 ```bash
 git add src/sched/sched.c src/sched/worker.c src/vm/vm.c tests/unit/test_sched.c tests/fixtures/sched/workers_4.ms tests/fixtures/sched/workers_4.out tests/fixtures/sched/workers_4.env
@@ -1745,7 +1745,7 @@ git commit -m "✨ feat(sched): worker thread pool, main loop on worker 0 and CH
 - Modify: `src/sched/sched.c`（`msSchedMarkRoots`）、`src/gc/gc.c`（`gcMarkRoots` 尾接）、`src/gc/gc.h`（`:229` 注释）、`tools/ms.c`（退出码 2）、`src/obj/obj_coroutine.h:2`（注释）、`tests/unit/test_sched.c`
 - Create: `tests/fixtures/sched/main_g.{ms,out}`
 
-- [ ] **Step 5.1: 写失败测试 + fixture**（`test_sched.c` 追加 `multiGRoots`；用例表末尾追加）
+- [x] **Step 5.1: 写失败测试 + fixture**（`test_sched.c` 追加 `multiGRoots`；用例表末尾追加）
 
 ```c
 TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地修正）+ full GC 后均保活；MS_GC_STRESS 投毒使漏扫必红
@@ -1821,12 +1821,12 @@ ValueError: boom
 3
 ```
 
-- [ ] **Step 5.2: 构建并确认失败**
+- [x] **Step 5.2: 构建并确认失败**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: `multiGRoots` FAIL（parked G 栈未入 root 集：投毒后串内容不符；full GC 后被清扫）。
 
-- [ ] **Step 5.3: `msSchedMarkRoots` + gc.c 尾接**
+- [x] **Step 5.3: `msSchedMarkRoots` + gc.c 尾接**
 
 `src/sched/sched.c` 追加 `#include "gc/gc.h"`、`#include "obj/obj_func.h"`；文件末尾追加:
 
@@ -1856,7 +1856,7 @@ void msSchedMarkRoots(MsVM* vm) {
 `msSchedMarkRoots(vm);  // T028：parked G 的栈 / 帧 defers / 开放 upvalue 链（sched/sched.h 同款跨库）`。
 `src/gc/gc.h:229` 注释末尾追加 `+ parked G 栈（T028 msSchedMarkRoots）`。
 
-- [ ] **Step 5.4: ms.c 退出码 2 + 协程头注释**
+- [x] **Step 5.4: ms.c 退出码 2 + 协程头注释**
 
 `tools/ms.c`: 追加 `#include "sched/sched.h"`；`exitCode = strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1;`（`:338`）改为:
 
@@ -1868,7 +1868,7 @@ void msSchedMarkRoots(MsVM* vm) {
 `src/obj/obj_coroutine.h:2` 注释改为:
 `// （chunk + ip + 栈快照 + upvalue 重联表）；T028 裁决：G 为调度器持有的 MsG（sched/sched.h），生成器不用独立栈（24 §3）——本结构保持挂起帧快照`
 
-- [ ] **Step 5.5: 构建并验证**
+- [x] **Step 5.5: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（18 用例）
@@ -1876,7 +1876,7 @@ Expected: PASS（18 用例）
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 205/205（含 `fixture_sched_main_g`）
 
-- [ ] **Step 5.6: Commit**
+- [x] **Step 5.6: Commit**
 
 ```bash
 git add src/sched/sched.c src/gc/gc.c src/gc/gc.h tools/ms.c src/obj/obj_coroutine.h tests/unit/test_sched.c tests/fixtures/sched/main_g.ms tests/fixtures/sched/main_g.out
@@ -1890,7 +1890,7 @@ git commit -m "✨ feat(sched): scan parked G stacks as GC roots and route deadl
 **Files:**
 - Modify: `docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md`（§1 裁决 8、§3 主循环、§4 应急余量）、`docs/tasks/T028-scheduler-core.md`（状态/裁决/DoD/验证口径）
 
-- [ ] **Step 6.1: 全新构建三配置 + clang 门禁**
+- [x] **Step 6.1: 全新构建三配置 + clang 门禁**
 
 Run: `cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: 205/205
@@ -1907,7 +1907,7 @@ Expected: 无输出（`-Wall -Wextra -Werror -Wshadow` 零告警；有告警即�
 Run（切回 MSVC）: `Remove-Item build\CMakeCache.txt; cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=cl; cmake --build build --clean-first; ctest --test-dir build --output-on-failure`
 Expected: 205/205
 
-- [ ] **Step 6.2: spec 同步（实现期修订，三处）**
+- [x] **Step 6.2: spec 同步（实现期修订，三处）**
 
 - §1 裁决 8: `5 处原生调用点（value.c msVmCallNative 1 处 + vm.c OP_CALL/方法调用 4 处）` → `6 处原生调用点（value.c msVmCallNative 1 处 + vm.c 5 处：bound native / OP_CALL / CALL_METHOD 三分支）`；
   `msGStackEnsure(vm, 64)` → `msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)`（64）。
@@ -1919,7 +1919,7 @@ Expected: 205/205
   trace 截断归 T040。既有单测 callFrameLimit 以 MS_STACK_MAX=65536 注入规避。`
 - §2 不变式 `msGLeave` 条目: `仅切换与 msVmFree 调用` → `仅切换（msGEnter 内 / msWorkerRun 换出）与 msSchedFree 调用；主 G 不换出`。
 
-- [ ] **Step 6.3: 任务文档 T028 更新**（`docs/tasks/T028-scheduler-core.md`）
+- [x] **Step 6.3: 任务文档 T028 更新**（`docs/tasks/T028-scheduler-core.md`）
 
 - 头部: `- 状态: 已完成（<合并日期>）——已合并至 main；DoD 全部满足，见 §4`；`- 设计文档:` 行末追加
   `；实现 spec（含实现期裁决）：docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md；实现计划：docs/superpowers/plans/2026-12-01-t028-scheduler-core.md`
@@ -1931,7 +1931,7 @@ Expected: 205/205
 - 末尾追加 `**验证口径（<日期>，如实记录）**`: 三配置 ctest 结果、clang 门禁结果、ASan 未在本机验证（CI `asan` 预设给出）、
   死锁退出码 2 的 ms.c 接线无 .ms 用例可触达（仅 C 单测覆盖判定函数）。
 
-- [ ] **Step 6.4: Commit**
+- [x] **Step 6.4: Commit**
 
 ```bash
 git add docs/superpowers/specs/2026-12-01-t028-scheduler-core-design.md docs/tasks/T028-scheduler-core.md

@@ -13,6 +13,7 @@
 #include "obj/obj_string.h"
 #include "parser/parser.h"
 #include "scanner/scanner.h"
+#include "sched/stack.h"
 #include "vm/call.h"
 #include "vm/ic.h"
 #include "vm/vm.h"
@@ -458,7 +459,9 @@ static bool runModuleBody(MsVM* vm, Chunk* chunk) {
   }
   int32_t base = vm->stackTop;
   MsFrame initFrame = {chunk, 0, base, NULL, msIcBlockFor(vm, chunk), NULL};  // 模块帧
-  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
+  if (!msGFramePush(vm, initFrame)) {
+    return false;  // StackOverflowError 已 raise；占位槽随整栈经外层 unwind 废弃
+  }
   for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区入帧即 GC root（同 msVmRun 纪律）
     if (!msVmPush(vm, msValueNil())) {
       vm->frameCount--;

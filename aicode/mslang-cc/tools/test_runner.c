@@ -497,10 +497,11 @@ static SpawnResult spawnCapture(char* const* argv, int timeoutSec) {
   HANDLE outWrite = NULL;
   HANDLE errRead = NULL;
   HANDLE errWrite = NULL;
-  if (!CreatePipe(&outRead, &outWrite, &inheritable, 0)) {
+  // T028：管道缓冲对齐捕获上限——默认 4KB 使大 stderr 被 50ms 轮询节流
+  if (!CreatePipe(&outRead, &outWrite, &inheritable, RUNNER_MAX_OUTPUT)) {
     return result;
   }
-  if (!CreatePipe(&errRead, &errWrite, &inheritable, 0)) {
+  if (!CreatePipe(&errRead, &errWrite, &inheritable, RUNNER_MAX_OUTPUT)) {
     CloseHandle(outRead);
     CloseHandle(outWrite);
     return result;

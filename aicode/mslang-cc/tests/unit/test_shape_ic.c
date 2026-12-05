@@ -242,10 +242,10 @@ TEST(shapeOrderForkConverge) {  // 同字段不同顺序 → 中途分叉；同�
   msVmFree(&vm);
 }
 
-// 编译 + 执行 + 保留 VM 供计数断言（stats 字段 MS_VM_STATS 门控）
-static VmRun runSrcKeep(const char* src) {
-  VmRun r;
-  r.ok = false;
+// 编译 + 执行 + 保留 VM 供计数断言（stats 字段 MS_VM_STATS 门控）。VM 写入调用方持有的 *r（居调用方帧直至 msVmFree）——
+// 契约：初始化后的 MsVM 不得按值拷贝/移动（GC 线程 / 调度器持有其地址，见 vm.h msVmInit 注），故不按值返回；返回 r->ok
+static bool runSrcKeep(const char* src, VmRun* r) {
+  r->ok = false;
   MsDiagSink diags = {0};
   AstArena arena;
   astArenaInit(&arena);
@@ -254,23 +254,23 @@ static VmRun runSrcKeep(const char* src) {
   AstNode* mod = parserParseModule(&p);
   if (mod == NULL) {
     astArenaDestroy(&arena);
-    return r;
+    return false;
   }
   Binder b;
   binderInit(&b, &arena, "t.ms", &diags);
   binderBind(&b, mod);
   binderDestroy(&b);
-  if (!compilerCompile(mod, &r.c, "t.ms", &diags)) {
+  if (!compilerCompile(mod, &r->c, "t.ms", &diags)) {
     astArenaDestroy(&arena);
-    return r;
+    return false;
   }
-  r.ok = true;
-  msVmInit(&r.vm);
+  r->ok = true;
+  msVmInit(&r->vm);
   FILE* f = tmpfile();
-  r.vm.out = f;
-  msVmRun(&r.vm, &r.c);
+  r->vm.out = f;
+  msVmRun(&r->vm, &r->c);
   astArenaDestroy(&arena);
-  return r;
+  return true;
 }
 
 static void vmRunFree(VmRun* r) {
@@ -281,7 +281,8 @@ static void vmRunFree(VmRun* r) {
 }
 
 TEST(statsInstrsCounted) {  // 指令计数 > 0（MS_VM_STATS 默认 ON 编译；range(50) 实测 ~360 条）
-  VmRun r = runSrcKeep("var i = 0\nfor i in range(50) { i = i + 1 }\nprint(i)");
+  VmRun r;
+  runSrcKeep("var i = 0\nfor i in range(50) { i = i + 1 }\nprint(i)", &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;  // 编译失败：VM 未初始化，后续断言无意义（fail-fast）
@@ -396,7 +397,8 @@ TEST(icEntriesAreGcRoots) {  // 注册表条目持堆对象强制回收后仍存
 // ---------- Task 4：LOAD_GLOBAL_IC——map 版本号、槽直查与编译器切换 ----------
 
 TEST(icGlobalHit) {  // 循环读全局：ic 命中计数增长 + STORE_GLOBAL 覆盖可见（值不缓存）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "var g = 1\n"
       "func rd() -> g\n"
       "var acc = 0\n"
@@ -405,7 +407,8 @@ TEST(icGlobalHit) {  // 循环读全局：ic 命中计数增长 + STORE_GLOBAL �
       "}\n"
       "g = 2\n"
       "acc = acc + rd()\n"
-      "print(acc)");
+      "print(acc)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -428,7 +431,8 @@ TEST(icGlobalRehashInvalidates) {  // 缓存后 globals 再哈希：版本失效
     pos += snprintf(src + pos, sizeof(src) - (size_t)pos, "var g%d = %d\n", i, i);
   }
   snprintf(src + pos, sizeof(src) - (size_t)pos, "var v2 = rd()\nprint(v1 + v2)");
-  VmRun r = runSrcKeep(src);
+  VmRun r;
+  runSrcKeep(src, &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -445,7 +449,8 @@ TEST(icGlobalRehashInvalidates) {  // 缓存后 globals 再哈希：版本失效
 }
 
 TEST(icGlobalBuiltinFallback) {  // 内置名（print 等）不经 globals：语义不变、恒可取
-  VmRun r = runSrcKeep("var p = print\np(7)");
+  VmRun r;
+  runSrcKeep("var p = print\np(7)", &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -469,7 +474,8 @@ TEST(icGlobalUndefinedErrUnchanged) {  // 未定义名错误措辞/行为与慢�
 // ---------- Task 5：GET_ATTR 内联缓存——Shape 键（实例）/Class 键（类）----------
 
 TEST(icGetAttrFieldHit) {  // 同型实例循环字段读：命中计数增长 + 值正确（热循环仅局部/参——IC 命中独占归因 GET_ATTR）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class P {\n"
       "    var x, y\n"
       "    func __init__(a, b) {\n"
@@ -484,7 +490,8 @@ TEST(icGetAttrFieldHit) {  // 同型实例循环字段读：命中计数增长 +
       "    }\n"
       "    print(acc)\n"
       "}\n"
-      "main(P(3, 4), 30)");
+      "main(P(3, 4), 30)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -501,7 +508,8 @@ TEST(icGetAttrFieldHit) {  // 同型实例循环字段读：命中计数增长 +
 }
 
 TEST(icGetAttrTransitionRefill) {  // Shape 迁移后：旧条目不再误命中，新形态重填后值正确（DoD 核心）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class P {\n"
       "    var x\n"
       "    func __init__(a) {\n"
@@ -515,7 +523,8 @@ TEST(icGetAttrTransitionRefill) {  // Shape 迁移后：旧条目不再误命中
       "p.x = 2\n"
       "var v2 = rd(p)\n"  // 新 shape miss → 重填 → x 仍在槽 0
       "var v3 = p.y\n"    // 新站点新 shape 填充
-      "print(v1 + v2 + v3)");
+      "print(v1 + v2 + v3)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -529,7 +538,8 @@ TEST(icGetAttrTransitionRefill) {  // Shape 迁移后：旧条目不再误命中
 }
 
 TEST(icGetAttrMethodAndStatic) {  // 方法 GET_ATTR 物化 bound（命中）+ 类静态读（Class 键）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class C {\n"
       "    static var SV = 5\n"
       "    func m() -> 7\n"
@@ -545,7 +555,8 @@ TEST(icGetAttrMethodAndStatic) {  // 方法 GET_ATTR 物化 bound（命中）+ �
       "    }\n"
       "    print(acc)\n"
       "}\n"
-      "main(C(), C, 20, 10)");
+      "main(C(), C, 20, 10)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -578,7 +589,8 @@ TEST(icGetAttrErrNotCached) {  // AttributeError 负结果不缓存：错误措�
 }
 
 TEST(icGetAttrStaticFresh) {  // 可变静态（类键/实例 MRO 键）不缓存：热站点跨写恒读新值
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class B {\n"
       "    static var n = 0\n"
       "    func bump() { B.n = B.n + 1 }\n"  // 站内 GET_ATTR B.n 执行两次：须恒现读
@@ -602,7 +614,8 @@ TEST(icGetAttrStaticFresh) {  // 可变静态（类键/实例 MRO 键）不缓�
       "print(rd(B))\n"  // n=1 → 3（误缓存旧值则 0）
       "b.bump()\n"
       "print(rd(B))\n"  // n=2 → 6
-      "print(rdi(b))\n");  // n=2 → 6
+      "print(rdi(b))\n",
+      &r);  // n=2 → 6
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -616,7 +629,8 @@ TEST(icGetAttrStaticFresh) {  // 可变静态（类键/实例 MRO 键）不缓�
 }
 
 TEST(icGetAttrClassMethodHit) {  // 类接收者方法读：Class 键命中（Task 5 遗留覆盖缺口）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class C {\n"
       "    func m(a) -> this.v + a\n"
       "    var v\n"
@@ -633,7 +647,8 @@ TEST(icGetAttrClassMethodHit) {  // 类接收者方法读：Class 键命中（Ta
       "    }\n"
       "    return acc\n"
       "}\n"
-      "print(run(C, c))");
+      "print(run(C, c))",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -650,7 +665,8 @@ TEST(icGetAttrClassMethodHit) {  // 类接收者方法读：Class 键命中（Ta
 }
 
 TEST(icCallMethodHit) {  // 同型循环方法直调：命中增长 + 输出正确（this 注入语义不变）
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "class C {\n"
       "    var v\n"
       "    func __init__(a) {\n"
@@ -664,7 +680,8 @@ TEST(icCallMethodHit) {  // 同型循环方法直调：命中增长 + 输出正�
       "for i in range(30) {\n"
       "    acc = acc + run(c)\n"
       "}\n"
-      "print(acc)");
+      "print(acc)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -757,7 +774,8 @@ TEST(icPicMegamorphic) {  // 单站点 5 形态轮询：第 5 形态后 megamorp
                   "    acc = acc + call(xs[i %% 5])\n"
                   "}\n"
                   "print(acc)\n");
-  VmRun r = runSrcKeep(src);
+  VmRun r;
+  runSrcKeep(src, &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -795,7 +813,8 @@ TEST(slabPoolBoundRecycled) {  // 低堆压下 bound 物化/回收：池命中�
 #else
   setenv("MS_GC_HEAP_MAX", "32768", 1);
 #endif
-  VmRun r = runSrcKeep(src);
+  VmRun r;
+  runSrcKeep(src, &r);
 #if defined(_MSC_VER)
   _putenv("MS_GC_HEAP_MAX=");
 #else
@@ -820,7 +839,8 @@ TEST(slabPoolBoundRecycled) {  // 低堆压下 bound 物化/回收：池命中�
 }
 
 TEST(slabPoolUpvalueAndIter) {  // 闭包捕获 + 循环迭代器：对应池计数非零
-  VmRun r = runSrcKeep(
+  VmRun r;
+  runSrcKeep(
       "func run() {\n"  // j 须为帧局部（模块层 var 是全局，无 upvalue 捕获）
       "    var total = 0\n"
       "    var i = 0\n"
@@ -836,7 +856,8 @@ TEST(slabPoolUpvalueAndIter) {  // 闭包捕获 + 循环迭代器：对应池计
       "for k in range(50) {\n"
       "    t = t + k\n"
       "}\n"
-      "print(t)");
+      "print(t)",
+      &r);
   EXPECT(ctx, r.ok);
   if (!r.ok) {
     return;
@@ -875,7 +896,8 @@ TEST(slabOffRestoresFree) {
   setenv("MS_GC_HEAP_MAX", "32768", 1);
   setenv("MS_SLAB_OFF", "1", 1);
 #endif
-  VmRun r = runSrcKeep(src);
+  VmRun r;
+  runSrcKeep(src, &r);
 #if defined(_MSC_VER)
   _putenv("MS_GC_HEAP_MAX=");
   _putenv("MS_SLAB_OFF=");

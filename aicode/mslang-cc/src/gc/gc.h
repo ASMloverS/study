@@ -225,7 +225,8 @@ void gcForwardSlot(MsVM* vm, MsValue* slot);
 // 值数组区段逐槽标记（T027：gcMarkRoots 经此扫描 handle 注册表；T019 协程挂起栈历史面 / T028 G 栈扫描预留；
 // FORWARD 原地改写故去 const）
 void gcMarkValueRange(MsVM* vm, MsValue* values, int32_t count);
-// root 集扫描（栈[0,stackTop)/globals/开放 upvalue 链/IC/异常/模块注册表/intern 表/handle 注册表（T027））
+// root 集扫描（栈[0,stackTop)/globals/开放 upvalue 链/IC/异常/模块注册表/intern 表/handle 注册表（T027）+ parked G
+// 栈（T028 msSchedMarkRoots））
 void gcMarkRoots(MsVM* vm);
 // 类型 markFn 分发（未注册 = 无 children；gc_young.c 扫描驱动与 gcCollectAll 共用）
 void gcMarkChildren(MsVM* vm, MsObj* obj);

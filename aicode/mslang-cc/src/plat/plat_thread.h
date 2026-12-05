@@ -26,6 +26,9 @@ void platThreadJoin(PlatThread* t);
 void platThreadDestroy(PlatThread* t);
 void platThreadYield(void);  // 让出处理器一次（GC 线程步间退让；无就绪线程时立即返回）
 
+int32_t platCpuCount(void);           // 逻辑处理器数（探测失败返回 1）
+void platThreadSleepMs(uint32_t ms);  // 休眠（单测等待线程就位；timers 归 T032）
+
 typedef struct PlatMutex {
 #if defined(_WIN32)
   SRWLOCK lock;

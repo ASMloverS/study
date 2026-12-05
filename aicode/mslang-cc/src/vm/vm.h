@@ -16,6 +16,8 @@ typedef struct MsObjUpvalue MsObjUpvalue;  // upvalue 对象（obj/obj_func.h，
 typedef struct MsIcSlot MsIcSlot;     // IC 块槽（vm/ic.h，T022；帧缓存基址，按指针避免头环）
 typedef struct MsObjClass MsObjClass;  // 类对象（obj/obj_class.h，T020；excClasses 缓存，按指针避免头环）
 typedef struct MsTryRecord MsTryRecord;  // try 记录（vm/errors.h，T023；tryStack 元素，按指针避免头环）
+typedef struct MsSched MsSched;          // 调度器（sched/sched.h，T028；按指针避免头环）
+typedef struct MsG MsG;                  // G 执行上下文（sched/sched.h，T028；按指针避免头环）
 
 // 值类别（22 §1 五 tag + T011 过渡 kind；过渡项归宿：STRING→T013 已完成、FUNCTION/NATIVE→T018）
 typedef enum MsValueKind {
@@ -94,6 +96,8 @@ struct MsVM {
   char errMsg[240];
   int32_t errLine;
   int32_t safepointBudget;  // CHECK_SAFEPOINT 预算递减（抢占归 T029）
+  MsSched* sched;           // T028：调度器（workers/runq/allG；msVmInit 创建、msVmFree 销毁）
+  MsG* g;  // T028：当前 G——活寄存器即本结构 stack/frames/tryStack 等字段（msVmInit 后恒非空 = 主 G）
 #ifdef MS_VM_STATS
   struct {
     ms_u64 instrs;  // dispatch 指令计数
@@ -104,10 +108,12 @@ struct MsVM {
 #endif
 };
 
+// 契约：初始化后 MsVM 不得按值拷贝/移动——GC 线程（T027）与调度器（T028）持有其地址；释放须对同一地址调用 msVmFree
 void msVmInit(MsVM* vm);
 // 释放全部资源后 VM 处于零态（不再隐式重建堆）；复用须重新 msVmInit
 void msVmFree(MsVM* vm);
 // 执行模块 chunk 至 RETURN；错误置槽后由调用方打印 + 退出码 1（27 §10）
+// T028：每 VM 恰一次——调度器随之启动一次（msSchedStart 断言 started == 0），主 G 终态 DEAD 后不可再跑
 void msVmRun(MsVM* vm, const Chunk* chunk);
 
 // 值栈压入（GC root 面）：溢出置错误槽（StackOverflowError）返回 false，调用方按需检查；

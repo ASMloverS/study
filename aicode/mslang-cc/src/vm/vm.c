@@ -24,6 +24,8 @@
 #include "obj/obj_tuple.h"
 #include "obj/shape.h"
 #include "plat/plat_math.h"
+#include "sched/sched.h"
+#include "sched/stack.h"
 #include "vm/call.h"
 #include "vm/class_ops.h"
 #include "vm/dunder.h"
@@ -31,7 +33,6 @@
 #include "vm/generator.h"
 #include "vm/ic.h"
 
-#define MS_STACK_MAX (64 * 1024)  // 值栈条目上限（溢出报错；帧深上限见 call.h MS_VM_MAX_FRAMES；可增长栈归 T028）
 #define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 回边预算（NOP 递减；抢占 T029）
 
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
@@ -132,6 +133,7 @@ void msVmInit(MsVM* vm) {
   vm->errMsg[0] = '\0';
   vm->errLine = -1;
   vm->safepointBudget = MS_SAFEPOINT_BUDGET;
+  msSchedInit(vm);  // T028：调度器 + 主 G（须在 heap/intern/错误槽初始化之后）
 #ifdef MS_VM_STATS
   vm->stats.instrs = 0;
   vm->stats.icHit = 0;
@@ -191,9 +193,7 @@ void msVmFree(MsVM* vm) {
     free(vm->intern);
     vm->intern = NULL;
   }
-  free(vm->stack);
-  free(vm->frames);
-  free(vm->tryStack);  // T023：try 记录栈（纯整数无子对象）
+  msSchedFree(vm);  // T028：活寄存器写回主 G 后释放全部 G 的缓冲（值栈/帧/try 栈）与调度器
   free(vm->entryFile);  // T024：入口绝对路径（纯 C 缓冲）
   msModuleRegistryFree(vm);  // T024：模块源/chunk/键（此后无 GC 触发——ic.h 契约）
   // globals map 归堆所有：随上方 gcHeapFree 释放（T015）
@@ -201,35 +201,12 @@ void msVmFree(MsVM* vm) {
 }
 
 bool msVmPush(MsVM* vm, MsValue v) {
-  if (vm->stackTop >= MS_STACK_MAX) {
-    vm->hasError = true;
-    snprintf(vm->errMsg, sizeof(vm->errMsg), "StackOverflowError: value stack exceeded %d entries",
-             MS_STACK_MAX);
-    vm->errLine = -1;
-    return false;
-  }
-  if (vm->stackTop == vm->stackCap) {  // T018：扩容可搬移缓冲——开放 upvalue 的 location 须按槽位重定基
-    // 跨缓冲指针相减为 UB（搬移增量不必为元素大小倍数）：先记录同数组槽位下标，扩容后按下标还原
-    int32_t n = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      n++;
-    }
-    int32_t* idx = malloc(sizeof(int32_t) * (size_t)(n > 0 ? n : 1));
-    MS_ASSERT(idx != NULL);
-    int32_t i = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      idx[i++] = (int32_t)(u->location - vm->stack);
-    }
-    MS_ARRAY_PUSH(vm->stack, vm->stackTop, vm->stackCap, v);
-    i = 0;
-    for (MsObjUpvalue* u = vm->openUpvalues; u != NULL; u = u->next) {
-      u->location = vm->stack + idx[i++];
-    }
-    free(idx);
-    return true;
-  }
+  // T028：字节预算 + ×2 迁移（开放 upvalue 重定基在 stack.c）。超预算时应急余量已保证落槽容量——先落槽后 raise：
+  // 值在 raise 的分配窗口（异常实例 / trace 串）居栈 root 面而非仅存 C 局部；忽略返回值的调用方续跑至指令边界
+  // （PRE_DISPATCH 统一 unwind）期间栈形平衡。检查返回值的调用方不受影响（其 unwind 截断 stackTop）
+  const bool ok = msGStackMakeRoom(vm, 1);
   vm->stack[vm->stackTop++] = v;
-  return true;
+  return ok || msGStackRaiseOverflow(vm);  // false = StackOverflowError 已 raise（调用方按错误槽处理）
 }
 
 static MsValue pop(MsVM* vm) {
@@ -644,14 +621,16 @@ void msVmRun(MsVM* vm, const Chunk* chunk) {
     }
   }
   MsFrame initFrame = {chunk, 0, 0, NULL, msIcBlockFor(vm, chunk), NULL};  // 模块帧
-  MS_ARRAY_PUSH(vm->frames, vm->frameCount, vm->frameCap, initFrame);
+  if (!msGFramePush(vm, initFrame)) {
+    return;  // StackOverflowError 已 raise；栈由 unwind 废弃
+  }
   for (int32_t i = 0; i < chunk->localCount; i++) {  // 帧局部区（推导式临时槽/参数区）：入帧即 GC root
     if (!msVmPush(vm, msValueNil())) {
       vm->frameCount--;
       return;  // StackOverflow 槽已置；栈由 unwind 废弃（不恢复 stackTop）
     }
   }
-  msVmRunFrames(vm);
+  msSchedMain(vm);  // T028：主 G 在调度器骨架上运行（worker 0 = 主线程）
 }
 
 // T023：raise + unwind 单点封装（RUNTIME_ERROR 宏体共用）：true = 已 resume（outIp/outStackTop 有效）
@@ -842,6 +821,7 @@ void msVmRunFrames(MsVM* vm) {
     goto *dispatchTable[op]; \
   } while (0)
 #define ERROR_RESUME_NEXT() NEXT()  // T023：NEXT 尾即真 goto——宏 do-while 内不落穿
+#define RESUME_DISPATCH() NEXT()  // T028：dispatchExit 续跑点（catch 命中后重入 dispatch；同上真 goto）
 #define TRAP_DEFAULT() L_TRAP:
   PRE_DISPATCH();
   goto *dispatchTable[op];
@@ -851,6 +831,7 @@ void msVmRunFrames(MsVM* vm) {
 // T023：RUNTIME_ERROR 宏尾续跑专用——NEXT=break 会绑住宏体 do-while 落穿处理体尾，故标签直跳
 // 回循环顶重走 PRE_DISPATCH 于新 ip（continue 同病：亦绑 do-while）
 #define ERROR_RESUME_NEXT() goto dispatchResume_
+#define RESUME_DISPATCH() goto dispatchResume_  // T028：dispatchExit 续跑——自循环外跳回循环顶标签（同上）
 #define TRAP_DEFAULT() default:
   for (;;) {
   dispatchResume_:  // T023：resume 续跑点（RUNTIME_ERROR 宏尾跳入）
@@ -1971,6 +1952,10 @@ void msVmRunFrames(MsVM* vm) {
             // native 方法值（物化 MsObjNative 对象）：fn 先读出（调用期间 bm/native 可能被回收，fn/recv 已在寄存器）
             MsNativeFn fn = ((MsObjNative*)bm->method.as.obj)->fn;
             vm->stack[vm->stackTop - argc - 1] = recv;  // callee 槽改写为接收者，args 原位
+            if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
             MsValue r = fn(vm, argc + 1, &vm->stack[vm->stackTop - argc - 1]);
             if (vm->hasError) {
               // T023：native 直写槽或内部 raise（可经 msVmCallValue 嵌套）→ 外层捕获可续跑
@@ -2019,6 +2004,11 @@ void msVmRunFrames(MsVM* vm) {
           RUNTIME_ERROR("TypeError: bound method is not callable");
         }
         if (callee.kind == MS_VAL_NATIVE) {
+          if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+            UNWIND_OR_EXIT();
+            NEXT();
+          }
+          args = &vm->stack[vm->stackTop - argc];  // ensure 可扩容搬移：args 重取
           // native 分派在弹栈前：callee+实参原位留栈（调用期间为 GC root，与 bound 路径同纪律）；
           // print/str/repr 内部分配触发回收，实参若先弹即成白对象（Task 11 D10）
           MsValue r = callee.as.native(vm, argc, args);
@@ -2195,6 +2185,10 @@ void msVmRunFrames(MsVM* vm) {
             // 字段/静态值命中：普通调用语义（无 this 注入；OP_CALL 同款三分支）
             if (mval.kind == MS_VAL_NATIVE) {
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值（实参原位 root）
+              if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+                UNWIND_OR_EXIT();
+                NEXT();
+              }
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
                 UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
@@ -2327,6 +2321,10 @@ void msVmRunFrames(MsVM* vm) {
             }
             if (mval.kind == MS_VAL_NATIVE) {  // 类属性持有 native 值：直调（实参原位 root）
               vm->stack[vm->stackTop - argc - 1] = mval;  // recv 槽 ← native 值
+              if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+                UNWIND_OR_EXIT();
+                NEXT();
+              }
               MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
               if (vm->hasError) {
                 UNWIND_OR_EXIT();  // T023：native 内部 raise → 外层捕获可续跑（结果压栈跳过）
@@ -2381,6 +2379,10 @@ void msVmRunFrames(MsVM* vm) {
           }
           if (mval.kind == MS_VAL_NATIVE) {  // native 值直调（实参原位 root；类静态同款）
             vm->stack[vm->stackTop - argc - 1] = mval;
+            if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+              UNWIND_OR_EXIT();
+              NEXT();
+            }
             MsValue r = mval.as.native(vm, argc, &vm->stack[vm->stackTop - argc]);
             if (vm->hasError) {
               UNWIND_OR_EXIT();
@@ -2396,6 +2398,11 @@ void msVmRunFrames(MsVM* vm) {
         }
         MsMethodRef ref;
         if (methodRefLookup(&args[0], consts[k].as.text.start, consts[k].as.text.len, &ref) == 0) {
+          if (!msGStackEnsure(vm, MS_STACK_HEADROOM_SLOTS)) {  // T028：原生内压栈余量（args 别名栈，扩容即悬垂）
+            UNWIND_OR_EXIT();
+            NEXT();
+          }
+          args = &vm->stack[vm->stackTop - argc - 1];  // ensure 可扩容搬移：args 重取
           MsValue r = ref.fn(vm, argc + 1, args);
           vm->stackTop -= argc + 1;
           if (vm->hasError) {  // 方法内置槽：统一 unwind（T023：外层捕获可续跑）
@@ -3207,6 +3214,7 @@ void msVmRunFrames(MsVM* vm) {
       if (--vm->safepointBudget <= 0) {
         vm->safepointBudget = MS_SAFEPOINT_BUDGET;
       }
+      msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）
       NEXT();
 
       OPCODE(OP_FORMAT_STRING) {  // <const k-interp>：表达式值已在栈顶区；逐段 str 形态拼接（D10）
@@ -3409,5 +3417,20 @@ void msVmRunFrames(MsVM* vm) {
 #endif
 
 dispatchExit:
+  // T028：显式出口（push 失败等直落此处的 goto，含忽略返回值的 push 经 PRE_DISPATCH 到此）若携已 raise 而未搜 catch
+  // 的异常，补做 unwind-resume——溢出 可否捕获不取决于落在哪个 opcode。已 unwind 为 uncaught 者再调 msVmUnwind
+  // 为空操作（frameCount < entry）； nil-curExc 直写槽错误（如 OOM 旧路径直报）仍直退
+  if (vm->hasError && !msIsNil(&vm->curExc)) {
+    msVmUnwind(vm, entry, &unwResumed_, &unwIp_, &unwTop_);
+    if (unwResumed_) {
+      vm->stackTop = unwTop_;
+      frame = &vm->frames[vm->frameCount - 1];
+      chunk = frame->chunk;
+      code = chunk->code;
+      consts = chunk->consts;
+      ip = unwIp_;
+      RESUME_DISPATCH();
+    }
+  }
   return;
 }

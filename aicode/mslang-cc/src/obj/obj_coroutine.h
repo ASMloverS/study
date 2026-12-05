@@ -1,5 +1,6 @@
 // 协程对象（T019，22 §2 / 21 §3.6 / 24 §3）：生成器轻量执行态——挂起帧子集
-// （chunk + ip + 栈快照 + upvalue 重联表）；T028 扩展为完整 G 执行态（复用本结构与栈扫描面）
+// （chunk + ip + 栈快照 + upvalue 重联表）；T028 裁决：G 为调度器持有的 MsG（sched/sched.h），生成器不用独立栈（24
+// §3）——本结构保持挂起帧快照
 #ifndef INCLUDE_MS_OBJ_OBJ_COROUTINE_H_
 #define INCLUDE_MS_OBJ_OBJ_COROUTINE_H_
 

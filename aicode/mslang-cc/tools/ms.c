@@ -14,6 +14,7 @@
 #include "parser/parser.h"
 #include "plat/plat_term.h"
 #include "scanner/scanner.h"
+#include "sched/sched.h"
 #include "vm/vm.h"
 
 static void printUsage(const char* program) {
@@ -106,7 +107,8 @@ static int dumpTokens(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    // T028：2 留给调度器死锁（27 §10）；文件不可读属 CLI 参数错
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -292,6 +294,11 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
     int32_t fnLen;
     int32_t line;
     if (!splitTraceEntry(es->bytes, (int32_t)es->byteLen, &file, &fileLen, &line, &fn, &fnLen)) {
+      // T028：trace 封顶的省略条目——非 file:line:fn 形态；按 errors.c msExcAttachTrace 所建标记 "… (+N frames)"
+      // 的固定前缀 "… (+" 逐字节精确识别（6 字节；非首字节启发式）
+      if (es->byteLen >= 6 && memcmp(es->bytes, "\xE2\x80\xA6 (+", 6) == 0) {
+        fprintf(stderr, "  %.*s\n", (int)es->byteLen, es->bytes);
+      }
       continue;
     }
     fprintf(stderr, "  at %.*s (%.*s:%d)\n", (int)fnLen, fn, (int)fileLen, file, line);
@@ -308,7 +315,7 @@ static int runScript(const char* path, bool trace) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -335,7 +342,8 @@ static int runScript(const char* path, bool trace) {
           fprintf(stderr, "%s:%d: %s\n", path, vm.errLine > 0 ? vm.errLine : 0, vm.errMsg);
         }
         // T020：模块体执行期的编译期等价错误（MRO 冲突等）按编译错退出码路由（27 §10）
-        exitCode = strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1;
+        // T028：调度器判定死锁 → 退出码 2（08 §9）；curExc 为 nil，上方走 errMsg 直报路径
+        exitCode = vm.sched->deadlock ? 2 : (strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1);
       }
       msVmFree(&vm);
     } else {
@@ -355,7 +363,7 @@ static int dumpAst(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -377,7 +385,7 @@ static int dumpBytecode(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};

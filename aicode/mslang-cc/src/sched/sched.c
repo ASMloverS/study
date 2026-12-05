@@ -1,3 +1,460 @@
-// 占位编译单元：本目录内容由后续任务按 docs/tasks/README.md 填入
-// typedef 消除空翻译单元（MSVC /W4 /WX 视为 C4206 错误），本文件被后续任务覆盖时自然移除
-typedef int ms_placeholder;
+// 调度器骨架实现（T028）：G/M 结构、生命周期、状态机、寄存器换入换出、runq/窃取、判定
+#include "sched/sched.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "gc/gc.h"
+#include "obj/obj_func.h"
+#include "sched/stack.h"
+
+// ---- runq 基座 ----
+static void runqInit(MsRunq* q, int32_t cap) {
+  q->items = malloc(sizeof(MsG*) * (size_t)cap);
+  MS_ASSERT(q->items != NULL);
+  q->cap = cap;
+  q->head = q->tail = 0;
+  platMutexInit(&q->lock);
+}
+
+static void runqFree(MsRunq* q) {
+  platMutexDestroy(&q->lock);
+  free(q->items);
+  q->items = NULL;
+}
+
+// ---- 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）----
+static int32_t runqLen(const MsRunq* q) { return q->tail - q->head; }
+
+static bool runqPushLocked(MsRunq* q, MsG* g) {
+  if (runqLen(q) >= q->cap) {
+    return false;
+  }
+  q->items[q->tail % q->cap] = g;
+  q->tail++;
+  return true;
+}
+
+static MsG* runqPopLocked(MsRunq* q) {
+  if (runqLen(q) == 0) {
+    return NULL;
+  }
+  MsG* g = q->items[q->head % q->cap];
+  q->head++;
+  if (q->head >= q->cap) {  // 同步回绕：head/tail 保持 [0, 2cap)，int32 永不溢出
+    q->head -= q->cap;
+    q->tail -= q->cap;
+  }
+  return g;
+}
+
+static void globalPushLocked(MsSched* s, MsG* g);
+
+void msSchedRunqPush(MsM* m, MsG* g) {
+  MsSched* s = m->sched;
+  platMutexLock(&m->runq.lock);
+  if (runqPushLocked(&m->runq, g)) {
+    platMutexUnlock(&m->runq.lock);
+    return;
+  }
+  MsG* spill[MS_RUNQ_CAP / 2];  // 满：旧半队（头侧）溢入全局 runq，再尾进新 G
+  int32_t n = 0;
+  for (; n < MS_RUNQ_CAP / 2; n++) {
+    spill[n] = runqPopLocked(&m->runq);
+  }
+  (void)runqPushLocked(&m->runq, g);
+  platMutexUnlock(&m->runq.lock);
+  platMutexLock(&s->mu);
+  for (int32_t i = 0; i < n; i++) {
+    globalPushLocked(s, spill[i]);
+  }
+  if (s->sleepingCount > 0) {
+    platCondSignal(&s->cond);
+  }
+  platMutexUnlock(&s->mu);
+}
+
+MsG* msSchedRunqPop(MsM* m) {
+  platMutexLock(&m->runq.lock);
+  MsG* g = runqPopLocked(&m->runq);
+  platMutexUnlock(&m->runq.lock);
+  return g;
+}
+
+int32_t msSchedRunqLen(MsM* m) {
+  platMutexLock(&m->runq.lock);
+  const int32_t n = runqLen(&m->runq);
+  platMutexUnlock(&m->runq.lock);
+  return n;
+}
+
+int32_t msSchedDefaultWorkers(void) {
+  const char* env = getenv("MS_SCHED_WORKERS");
+  if (env != NULL && env[0] > ' ') {  // 拒前导空白（strtol 族自行跳过，须前置拦截）；尾随垃圾由 *end 判定
+    char* end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end != env && *end == '\0' && v >= 1) {
+      return v > MS_SCHED_MAX_WORKERS ? MS_SCHED_MAX_WORKERS : (int32_t)v;
+    }
+  }
+  const int32_t cpu = platCpuCount();
+  return cpu < MS_SCHED_DEFAULT_MAX ? cpu : MS_SCHED_DEFAULT_MAX;
+}
+
+void msSchedInit(MsVM* vm) {
+  MsSched* s = calloc(1, sizeof(MsSched));
+  MS_ASSERT(s != NULL);
+  vm->sched = s;
+  s->vm = vm;
+  s->workerCount = msSchedDefaultWorkers();
+  s->stackMaxBytes = msStackMaxBytes();
+  platMutexInit(&s->mu);
+  platCondInit(&s->cond);
+  platAtomicInit(&s->stealCount, 0);
+  s->workers = calloc((size_t)s->workerCount, sizeof(MsM));
+  MS_ASSERT(s->workers != NULL);
+  for (int32_t i = 0; i < s->workerCount; i++) {
+    MsM* m = &s->workers[i];
+    m->sched = s;
+    m->idx = i;
+    runqInit(&m->runq, MS_RUNQ_CAP);
+    m->nursery = vm->heap->youngA;  // T028：全部 worker 共享堆的 young 半空间对（spec §6）
+    m->rng = 0x9E3779B9u ^ (uint32_t)i * 2654435761u;
+  }
+  s->mainG = msGNew(s, NULL, NULL);
+  MS_ASSERT(s->mainG != NULL);
+  s->mainG->state = MS_G_RUNNING;  // 自 init 活于 VM（活寄存器在 MsVM 字段；不入 runq）
+  vm->g = s->mainG;
+}
+
+void msSchedFree(MsVM* vm) {
+  MsSched* s = vm->sched;
+  if (s == NULL) {
+    return;
+  }
+  MS_ASSERT(s->started == 0 || s->stop);  // 线程须已 join（msSchedMain / msSchedStop 收口）
+  msGLeave(vm);                           // 活寄存器写回当前 G
+  for (MsG* g = s->allG; g != NULL;) {
+    MsG* next = g->nextAll;
+    free(g->ctx.stack);
+    free(g->ctx.frames);
+    free(g->ctx.tryStack);
+    free(g);
+    g = next;
+  }
+  for (int32_t i = 0; i < s->workerCount; i++) {
+    runqFree(&s->workers[i].runq);
+  }
+  free(s->workers);
+  free(s->globalRunq);
+  platCondDestroy(&s->cond);
+  platMutexDestroy(&s->mu);
+  free(s);
+  vm->sched = NULL;
+  vm->g = NULL;
+}
+
+// ---- G 生命周期 / 状态 / 换入换出 / 观测 ----
+MsG* msGNew(MsSched* s, MsGFn fn, void* arg) {
+  MsG* g = calloc(1, sizeof(MsG));
+  if (g == NULL) {
+    return NULL;
+  }
+  g->state = MS_G_RUNNABLE;
+  g->fn = fn;
+  g->arg = arg;
+  g->stackMaxBytes = s->stackMaxBytes;
+  platMutexLock(&s->mu);
+  g->id = s->nextGId++;
+  g->nextAll = s->allG;
+  s->allG = g;
+  platMutexUnlock(&s->mu);
+  return g;
+}
+
+void msGSetState(MsSched* s, MsG* g, MsGState st) {
+  // 24 §2：DEAD 终态；RUNNABLE → RUNNING；RUNNING → yield/return/await/sleep；WAITING/SLEEPING → 事件就绪 / 取消 / 再等
+  static const bool legal[5][5] = {
+      // [from][to]，序同 MsGState
+      {true, false, false, false, false},  // DEAD
+      {true, true, true, false, false},    // RUNNABLE
+      {true, true, true, true, true},      // RUNNING
+      {true, true, false, true, true},     // WAITING
+      {true, true, false, true, true},     // SLEEPING
+  };
+  platMutexLock(&s->mu);
+  MS_ASSERT(legal[g->state][st]);  // 合法性与写入同在 mu 内：check-then-write 原子
+  g->state = st;
+  platMutexUnlock(&s->mu);
+}
+
+int32_t msSchedCountState(MsSched* s, MsGState st) {
+  int32_t n = 0;
+  platMutexLock(&s->mu);
+  for (MsG* g = s->allG; g != NULL; g = g->nextAll) {
+    n += g->state == st ? 1 : 0;
+  }
+  platMutexUnlock(&s->mu);
+  return n;
+}
+
+void msGEnter(MsVM* vm, MsG* g) {
+  MS_ASSERT(g != NULL);
+  if (vm->g == g) {
+    return;
+  }
+  msGLeave(vm);
+  MsGCtx* c = &g->ctx;
+  vm->stack = c->stack;
+  vm->stackTop = c->stackTop;
+  vm->stackCap = c->stackCap;
+  vm->frames = c->frames;
+  vm->frameCount = c->frameCount;
+  vm->frameCap = c->frameCap;
+  vm->openUpvalues = c->openUpvalues;
+  vm->tryStack = c->tryStack;
+  vm->tryCount = c->tryCount;
+  vm->tryCap = c->tryCap;
+  vm->safepointBudget = c->safepointBudget;
+  memset(c, 0, sizeof(*c));  // 所有权移出：RUNNING 期间 ctx 全零（不变式）
+  vm->g = g;
+}
+
+void msGLeave(MsVM* vm) {
+  MsG* g = vm->g;
+  if (g == NULL) {
+    return;
+  }
+  MsGCtx* c = &g->ctx;
+  c->stack = vm->stack;
+  c->stackTop = vm->stackTop;
+  c->stackCap = vm->stackCap;
+  c->frames = vm->frames;
+  c->frameCount = vm->frameCount;
+  c->frameCap = vm->frameCap;
+  c->openUpvalues = vm->openUpvalues;
+  c->tryStack = vm->tryStack;
+  c->tryCount = vm->tryCount;
+  c->tryCap = vm->tryCap;
+  c->safepointBudget = vm->safepointBudget;
+  vm->stack = NULL;
+  vm->stackTop = vm->stackCap = 0;
+  vm->frames = NULL;
+  vm->frameCount = vm->frameCap = 0;
+  vm->openUpvalues = NULL;
+  vm->tryStack = NULL;
+  vm->tryCount = vm->tryCap = 0;
+  vm->safepointBudget = 0;
+  vm->g = NULL;
+}
+
+bool msSchedStopping(MsSched* s) {
+  platMutexLock(&s->mu);
+  const bool stop = s->stop;
+  platMutexUnlock(&s->mu);
+  return stop;
+}
+
+int32_t msSchedSleepingCount(MsSched* s) {
+  platMutexLock(&s->mu);
+  const int32_t n = s->sleepingCount;
+  platMutexUnlock(&s->mu);
+  return n;
+}
+
+int32_t msSchedStealCount(MsSched* s) { return (int32_t)platAtomicLoad(&s->stealCount, memory_order_relaxed); }
+
+// ---- 全局 runq（简单 FIFO；mu 保护）----
+static void globalPushLocked(MsSched* s, MsG* g) {
+  if (s->globalTail == s->globalCap) {
+    if (s->globalHead > 0) {  // 先压缩
+      memmove(s->globalRunq, s->globalRunq + s->globalHead, sizeof(MsG*) * (size_t)(s->globalTail - s->globalHead));
+      s->globalTail -= s->globalHead;
+      s->globalHead = 0;
+    } else {
+      const int32_t newCap = s->globalCap == 0 ? 64 : s->globalCap * 2;
+      MsG** p = realloc(s->globalRunq, sizeof(MsG*) * (size_t)newCap);
+      MS_ASSERT(p != NULL);
+      s->globalRunq = p;
+      s->globalCap = newCap;
+    }
+  }
+  s->globalRunq[s->globalTail++] = g;
+}
+
+void msSchedEnqueue(MsSched* s, MsG* g) {
+  platMutexLock(&s->mu);
+  globalPushLocked(s, g);
+  if (s->sleepingCount > 0) {
+    platCondSignal(&s->cond);
+  }
+  platMutexUnlock(&s->mu);
+}
+
+MsG* msSchedGlobalPop(MsSched* s) {
+  platMutexLock(&s->mu);
+  MsG* g = NULL;
+  if (s->globalHead < s->globalTail) {
+    g = s->globalRunq[s->globalHead++];
+    if (s->globalHead == s->globalTail) {
+      s->globalHead = s->globalTail = 0;
+    }
+  }
+  platMutexUnlock(&s->mu);
+  return g;
+}
+
+int32_t msSchedGlobalLen(MsSched* s) {
+  platMutexLock(&s->mu);
+  const int32_t n = s->globalTail - s->globalHead;
+  platMutexUnlock(&s->mu);
+  return n;
+}
+
+// ---- 窃取：随机起点轮询其他 M，首个非空受害者取 len/2（≥1）；返回偷得数 ----
+static int32_t stealHalf(MsM* v, MsM* t) {
+  MsG* got[MS_RUNQ_CAP / 2];
+  platMutexLock(&v->runq.lock);
+  const int32_t len = runqLen(&v->runq);
+  const int32_t n = len > 1 ? len / 2 : len;
+  for (int32_t i = 0; i < n; i++) {
+    got[i] = runqPopLocked(&v->runq);
+  }
+  platMutexUnlock(&v->runq.lock);
+  if (n == 0) {
+    return 0;
+  }
+  platMutexLock(&t->runq.lock);
+  int32_t pushed = 0;
+  for (; pushed < n; pushed++) {
+    if (!runqPushLocked(&t->runq, got[pushed])) {
+      break;
+    }
+  }
+  platMutexUnlock(&t->runq.lock);
+  // 防御路径——thief 本地非空且已满，余量入全局。今日自 msSchedFindWork 不可达：窃取仅在本地 runq 空时发起，推入的
+  // ≤ MS_RUNQ_CAP / 2 个 G 填不满本地 runq；仅直接调用 API 或将来跨 M 投递可达。无须唤醒（signal）：park 谓词基于
+  // 状态（入队 G 皆 RUNNABLE），余量入全局不改变 RUNNABLE 集合
+  if (pushed < n) {
+    platMutexLock(&t->sched->mu);
+    for (int32_t i = pushed; i < n; i++) {
+      globalPushLocked(t->sched, got[i]);
+    }
+    platMutexUnlock(&t->sched->mu);
+  }
+  return n;
+}
+
+int32_t msSchedSteal(MsM* m) {
+  MsSched* s = m->sched;
+  const int32_t n = s->workerCount;
+  if (n <= 1) {
+    return 0;
+  }
+  m->rng ^= m->rng << 13;  // xorshift32
+  m->rng ^= m->rng >> 17;
+  m->rng ^= m->rng << 5;
+  const int32_t start = (int32_t)(m->rng % (uint32_t)n);
+  int32_t total = 0;
+  for (int32_t i = 0; i < n && total == 0; i++) {
+    MsM* v = &s->workers[(start + i) % n];
+    if (v != m) {
+      total = stealHalf(v, m);
+    }
+  }
+  if (total > 0) {
+    platAtomicAdd(&s->stealCount, 1, memory_order_relaxed);
+  }
+  return total;
+}
+
+// ---- 判定 / park / safepoint ----
+static bool hasRunnableLocked(const MsSched* s) {
+  for (MsG* g = s->allG; g != NULL; g = g->nextAll) {
+    if (g->state == MS_G_RUNNABLE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool msSchedHasRunnable(MsSched* s) {
+  platMutexLock(&s->mu);
+  const bool r = hasRunnableLocked(s);
+  platMutexUnlock(&s->mu);
+  return r;
+}
+
+void msSchedPark(MsM* m) {  // 24 §4 (4)：无活则条件变量休眠；谓词循环（存在虚假唤醒）
+  MsSched* s = m->sched;
+  platMutexLock(&s->mu);
+  s->sleepingCount++;  // 先于谓词求值计数（宁可多算：只驱动入队者的 signal 决策）；判定与计数须同在 mu 内，否则丢唤醒
+  while (!s->stop && !hasRunnableLocked(s)) {
+    platCondWait(&s->cond, &s->mu);
+  }
+  s->sleepingCount--;
+  platMutexUnlock(&s->mu);
+}
+
+// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）；返回当前 completedCount
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
+  MsSched* s = m->sched;
+  platMutexLock(&s->mu);
+  while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出
+                         // mu
+    platCondWait(&s->cond, &s->mu);
+    s->sleepingCount--;
+  }
+  const int32_t completed = s->completedCount;
+  platMutexUnlock(&s->mu);
+  return completed;
+}
+
+void msSchedSafePoint(MsVM* vm) {  // CHECK_SAFEPOINT 统一入口：T028 无抢占——空操作（T029 预算耗尽且 runq 非空 → yield）
+  (void)vm;
+}
+
+// 死锁判定（08 §9 框架）：无 RUNNABLE/RUNNING ∧ 至少一个 WAITING/SLEEPING ∧ eventsPending == 0。
+// 全 DEAD / 无 G 非死锁；eventsPending = 定时器 / netpoller / bpool / 就绪 channel 待办（T028 恒 0）
+static bool isDeadlockedLocked(const MsSched* s) {
+  if (s->eventsPending > 0) {
+    return false;
+  }
+  bool waiting = false;
+  for (MsG* g = s->allG; g != NULL; g = g->nextAll) {
+    if (g->state == MS_G_RUNNABLE || g->state == MS_G_RUNNING) {
+      return false;
+    }
+    waiting = waiting || g->state == MS_G_WAITING || g->state == MS_G_SLEEPING;
+  }
+  return waiting;
+}
+
+bool msSchedDeadlocked(MsSched* s) {
+  platMutexLock(&s->mu);
+  const bool r = isDeadlockedLocked(s);
+  platMutexUnlock(&s->mu);
+  return r;
+}
+
+// gcMarkRoots 尾接（24 §8：parked G 的栈由调度器持有作 root）。活 G（vm->g）的栈已由 gcMarkRoots 既有循环扫描；
+// 其余 G 扫 ctx：栈段（FORWARD 模式原地修正）+ 各帧 closure/defers（同 msErrorsMarkRoots）+ 开放 upvalue 链
+// allG 无锁遍历：T028 单 mutator——链唯一写者 msGNew 与 GC 同在主线程；T029 多 mutator 须经 safepoint 停稳后枚举
+void msSchedMarkRoots(MsVM* vm) {
+  for (MsG* g = vm->sched->allG; g != NULL; g = g->nextAll) {
+    if (g == vm->g) {
+      continue;
+    }
+    MsGCtx* c = &g->ctx;
+    gcMarkValueRange(vm, c->stack, c->stackTop);
+    for (int32_t i = 0; i < c->frameCount; i++) {
+      gcMarkObjField(vm, &c->frames[i].closure);
+      gcMarkObjField(vm, &c->frames[i].defers);
+    }
+    for (MsObjUpvalue** link = &c->openUpvalues; *link != NULL;) {
+      gcMarkObjField(vm, link);
+      link = &(*link)->next;
+    }
+  }
+}
