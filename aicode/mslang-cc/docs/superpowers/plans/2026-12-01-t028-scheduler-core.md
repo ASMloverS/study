@@ -1745,7 +1745,7 @@ git commit -m "✨ feat(sched): worker thread pool, main loop on worker 0 and CH
 - Modify: `src/sched/sched.c`（`msSchedMarkRoots`）、`src/gc/gc.c`（`gcMarkRoots` 尾接）、`src/gc/gc.h`（`:229` 注释）、`tools/ms.c`（退出码 2）、`src/obj/obj_coroutine.h:2`（注释）、`tests/unit/test_sched.c`
 - Create: `tests/fixtures/sched/main_g.{ms,out}`
 
-- [ ] **Step 5.1: 写失败测试 + fixture**（`test_sched.c` 追加 `multiGRoots`；用例表末尾追加）
+- [x] **Step 5.1: 写失败测试 + fixture**（`test_sched.c` 追加 `multiGRoots`；用例表末尾追加）
 
 ```c
 TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地修正）+ full GC 后均保活；MS_GC_STRESS 投毒使漏扫必红
@@ -1821,12 +1821,12 @@ ValueError: boom
 3
 ```
 
-- [ ] **Step 5.2: 构建并确认失败**
+- [x] **Step 5.2: 构建并确认失败**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: `multiGRoots` FAIL（parked G 栈未入 root 集：投毒后串内容不符；full GC 后被清扫）。
 
-- [ ] **Step 5.3: `msSchedMarkRoots` + gc.c 尾接**
+- [x] **Step 5.3: `msSchedMarkRoots` + gc.c 尾接**
 
 `src/sched/sched.c` 追加 `#include "gc/gc.h"`、`#include "obj/obj_func.h"`；文件末尾追加:
 
@@ -1856,7 +1856,7 @@ void msSchedMarkRoots(MsVM* vm) {
 `msSchedMarkRoots(vm);  // T028：parked G 的栈 / 帧 defers / 开放 upvalue 链（sched/sched.h 同款跨库）`。
 `src/gc/gc.h:229` 注释末尾追加 `+ parked G 栈（T028 msSchedMarkRoots）`。
 
-- [ ] **Step 5.4: ms.c 退出码 2 + 协程头注释**
+- [x] **Step 5.4: ms.c 退出码 2 + 协程头注释**
 
 `tools/ms.c`: 追加 `#include "sched/sched.h"`；`exitCode = strncmp(vm.errMsg, "SyntaxError:", 12) == 0 ? 3 : 1;`（`:338`）改为:
 
@@ -1868,7 +1868,7 @@ void msSchedMarkRoots(MsVM* vm) {
 `src/obj/obj_coroutine.h:2` 注释改为:
 `// （chunk + ip + 栈快照 + upvalue 重联表）；T028 裁决：G 为调度器持有的 MsG（sched/sched.h），生成器不用独立栈（24 §3）——本结构保持挂起帧快照`
 
-- [ ] **Step 5.5: 构建并验证**
+- [x] **Step 5.5: 构建并验证**
 
 Run: `cmake --build build; ctest --test-dir build -R "^sched$" --output-on-failure`
 Expected: PASS（18 用例）
@@ -1876,7 +1876,7 @@ Expected: PASS（18 用例）
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 205/205（含 `fixture_sched_main_g`）
 
-- [ ] **Step 5.6: Commit**
+- [x] **Step 5.6: Commit**
 
 ```bash
 git add src/sched/sched.c src/gc/gc.c src/gc/gc.h tools/ms.c src/obj/obj_coroutine.h tests/unit/test_sched.c tests/fixtures/sched/main_g.ms tests/fixtures/sched/main_g.out
