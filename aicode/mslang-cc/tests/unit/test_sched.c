@@ -6,7 +6,10 @@
 
 #include "gc/gc.h"
 #include "gc/gc_young.h"
+#include "obj/obj_func.h"
+#include "obj/obj_list.h"
 #include "obj/obj_string.h"
+#include "obj/slab.h"
 #include "plat/plat_time.h"
 #include "sched/sched.h"
 #include "sched/stack.h"
@@ -718,6 +721,83 @@ TEST(multiGRoots) {  // 两 parked G 各持 young 串 → minor（FORWARD 原地
   msVmFree(&vm);
 }
 
+TEST(multiGRootsFrameAndUpvalues) {  // parked G 的帧字段（closure/defers）与开放 upvalue 链作 root：minor 原地修正 + full GC 保活；
+  // MS_GC_STRESS 投毒。断言只读对象自身字段且逐级短路守护——漏扫路径（红检）下指针为毒值时只报 FAIL、不解引用
+  setEnv("MS_GC_STRESS", "1");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_GC_STRESS", "");
+  MsG* g = msGNew(vm.sched, NULL, NULL);
+  int32_t cap = msGStackReserve(g, 4);
+  EXPECT(ctx, cap >= 4);
+  MsObjString* ds = msObjStringNew(&vm, "deferred", 8);
+  MsObjString* os = msObjStringNew(&vm, "opened", 6);
+  MsObjList* defers = msObjListNew(&vm);
+  bool defersPushed = ds != NULL && defers != NULL && msObjListPush(&vm, defers, msValueObj(&ds->head));
+  EXPECT(ctx, ds != NULL && os != NULL && defersPushed);
+  g->ctx.stack[0] = msValueObj(&os->head);  // 开放 upvalue 所指栈槽
+  g->ctx.stackTop = 1;
+  // slab upvalue：old 性质不复制——minor 不回收，仅 major 清扫回池（覆写首字 + 清 in-use 位）；分配器不初始化载荷
+  MsObjUpvalue* openUpv = (MsObjUpvalue*)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  openUpv->next = NULL;
+  openUpv->location = &g->ctx.stack[0];
+  openUpv->closed = msValueNil();
+  g->ctx.openUpvalues = openUpv;  // 仅经链可达（闭包不得引用它——否则链漏扫被闭包路径掩盖）
+  Chunk chunk;  // 闭包构造与标记只读 nUpvalues（零态 chunk 余字段不参与）
+  memset(&chunk, 0, sizeof(chunk));
+  chunk.nUpvalues = 1;
+  MsObjFunction* fn = msObjFunctionNew(&vm, &chunk, 0, NULL);
+  bool fnRooted = fn != NULL && msVmPush(&vm, msValueObj(&fn->head));  // 比对基准：fn 另落主 G 栈 root
+  EXPECT(ctx, fnRooted);
+  const int32_t fnSlot = vm.stackTop - 1;
+  MsObjClosure* clo = msObjClosureNew(&vm, fn);
+  MsObjUpvalue* captured = (MsObjUpvalue*)msSlabAlloc(&vm, MS_OBJ_UPVALUE, sizeof(MsObjUpvalue));
+  EXPECT(ctx, clo != NULL && captured != NULL);
+  captured->next = NULL;
+  captured->location = NULL;  // 无所指槽：标记不穿透（msObjUpvalueMarkChildren 自带 NULL 守卫）；仅经闭包可达
+  captured->closed = msValueNil();
+  clo->upvalues[0] = captured;
+  const size_t cloSize = clo->head.size;  // 闭包无 upvalue 计数字段（长度 = fn->chunk->nUpvalues）：占位字节数随头保留
+  MsFrame frame;
+  memset(&frame, 0, sizeof(frame));
+  frame.closure = clo;
+  frame.defers = defers;
+  g->ctx.frames = malloc(sizeof(MsFrame));  // msSchedFree 释放；堆对象随 gcHeapFree
+  EXPECT(ctx, g->ctx.frames != NULL);
+  g->ctx.frames[0] = frame;
+  g->ctx.frameCount = g->ctx.frameCap = 1;
+  for (int phase = 0; phase < 2; phase++) {  // 0：gcMinor（FORWARD 原地修正）；1：gcCollectAll（major 清扫后保活）
+    if (phase == 0) {
+      gcMinor(&vm);
+    } else {
+      gcCollectAll(&vm);
+    }
+    MsObjList* dl = (MsObjList*)g->ctx.frames[0].defers;
+    MsObjClosure* cl = (MsObjClosure*)g->ctx.frames[0].closure;
+    MsObjUpvalue* chain = (MsObjUpvalue*)g->ctx.openUpvalues;
+    // 守护序：先验不穿透的字段（类型 / 计数 / 槽地址），成立才经其解引用
+    bool deferOk = dl->head.type == MS_OBJ_LIST && dl->count == 1 &&
+                   memcmp(((MsObjString*)dl->items[0].as.obj)->bytes, "deferred", 8) == 0;
+    bool cloOk = cl->head.type == MS_OBJ_CLOSURE && cl->head.size == cloSize &&
+                 cl->fn == (MsObjFunction*)vm.stack[fnSlot].as.obj && cl->upvalues[0] == captured &&
+                 msSlabChunkInUse(vm.heap, &captured->head);
+    bool headOk = chain->head.type == MS_OBJ_UPVALUE && chain->location == &g->ctx.stack[0];
+    bool slotOk = headOk && msIsString(chain->location) &&
+                  memcmp(((MsObjString*)chain->location->as.obj)->bytes, "opened", 6) == 0;
+    bool inUseOk = msSlabChunkInUse(vm.heap, &chain->head);
+    if (!(deferOk && cloOk && headOk && slotOk && inUseOk)) {  // EXPECT 仅报行号：补报阶段与各项
+      fprintf(stderr, "  [phase %d: 0=minor 1=full] defer=%d closure=%d head=%d slot=%d inUse=%d\n", phase,
+              deferOk, cloOk, headOk, slotOk, inUseOk);
+    }
+    EXPECT(ctx, deferOk);
+    EXPECT(ctx, cloOk);
+    EXPECT(ctx, headOk);
+    EXPECT(ctx, slotOk);
+    EXPECT(ctx, inUseOk);
+  }
+  msVmFree(&vm);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -728,7 +808,7 @@ int main(int argc, char** argv) {
       stackOverflowCaughtAtEveryBudget, traceCappedOnDeepOverflow,
       runqFifo, stealHalf, globalFifo, runqSpill, runqWrap,
       startStopIdle, poolRunsFakeGs, findWorkOrder, deadlockDetect, workersConsistent,
-      backgroundWaitPolicy, waitChangeWakesAmongParked, multiGRoots,
+      backgroundWaitPolicy, waitChangeWakesAmongParked, multiGRoots, multiGRootsFrameAndUpvalues,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

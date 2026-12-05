@@ -107,7 +107,8 @@ static int dumpTokens(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    // T028：2 留给调度器死锁（27 §10）；文件不可读属 CLI 参数错
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -314,7 +315,7 @@ static int runScript(const char* path, bool trace) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -362,7 +363,7 @@ static int dumpAst(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
@@ -384,7 +385,7 @@ static int dumpBytecode(const char* path) {
   char* src = slurpFile(path, &len);
   if (src == NULL) {
     fprintf(stderr, "ms: cannot read %s\n", path);
-    return 2;
+    return 4;
   }
   len = normalizeLf(src);
   MsDiagSink diags = {0};
