@@ -229,6 +229,8 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `cancelCaught` | 目标 G 在 try 内热循环捕获 CancelledError；`cancel` 返回 true / 完成后 false |
 | `cancelUncaught` | 未捕获 → Future FAILED(CancelledError)，主 G await 重抛可捕获 |
 | `cancelAsyncFutureFalse` | C 建 ASYNC Future → false；DONE → false；非 Future → TypeError 槽 |
+| `runtimeGate` | `runtime` 仅 `MS_RUNTIME_DEBUG` 非空时可导入；开启时 `goroutineStats()` 经模块调用返回非空串 |
+| `cancelStraightLineCompletes` | 协作式取消：直线短代码的子 G 在投递前正常结束（新 G 满预算起步的既定语义） |
 | `bgWaitDeadline` | `MS_BG_WAIT_MS=200` + 无限循环子 G: `msVmRun` ≥ 180ms 返回；未设时 < 100ms 返回 |
 | `bgWaitEarlyReturn` | `MS_BG_WAIT_MS=5000` + 短命子 G: 远早于截止返回、子 G 全部 DEAD |
 | fixture `modules/go_await_init` | 模块顶层 PENDING await（import 触发）→ RuntimeError 文案，退出码 1 |

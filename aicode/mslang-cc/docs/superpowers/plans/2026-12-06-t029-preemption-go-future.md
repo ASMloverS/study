@@ -3120,7 +3120,7 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
 
 **Files:**
 - Modify: `src/sched/future.h`、`src/sched/future.c`（`msFutureCancel`）、`src/module/builtin_libs.c`（`runtime` 模块，env 门控）、
-  `tests/unit/test_go_future.c`（追加 4 用例）
+  `tests/unit/test_go_future.c`（追加 4 用例）；Step 4.2b（实现期新增）另修改 `src/sched/sched.h`、`src/sched/sched.c`、`src/vm/vm.c`
 - Create: `tests/fixtures/go/cancel.{ms,out,env}`
 
 - [ ] **Step 4.1: 写失败测试**（`test_go_future.c` 在 `abandonedGeneratorSurvives` 之后追加 4 用例；表尾追加 cancelCaught、cancelUncaught、
@@ -3432,6 +3432,93 @@ Expected: 215/215。
 Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
 ---
 
+## Task 4b: Task 4 质量评审跟进——不变式断言与两条语义钉子
+
+**Files:**
+- Modify: `src/sched/future.c`（一行断言）、`tests/unit/test_go_future.c`（`runtimeGate` 补一次调用 + 追加 1 用例）
+
+**背景（Task 4 质量评审，结论"可合并"; 以下为测试钉子与防御性断言）:**
+1. `msFutureCancel` 对 `fut->g` 的解引用依赖"PENDING ∧ GO ⇒ `g != NULL`"，该不变式靠 `msVmSpawn` 在 Future 面世前赋值隐式成立——
+   T031 扩展 `future.c` 时最易踩塌（测试里就有手工构造的 `g == NULL` Future）。加一行 `MS_ASSERT`（同 `futureSettle` 对 PENDING 前置的断言）。
+2. `runtimeGate` 的"开启"分支只断言 `type(runtime.goroutineStats) == "function"`，从未经模块**调用**它——模块构造路径回归时仍会通过。
+3. "直线短代码的子 G 在投递前正常结束"（Step 4.2b 引入的语义，协作式取消）只有文档、没有用例钉住。
+
+- [ ] **Step 4b.1: 三处改动**
+
+(a) `src/sched/future.c` `msFutureCancel`——将
+
+```c
+  platAtomicStore(&fut->g->cancel, 1, memory_order_relaxed);  // 投递点：目标 G 下一预算耗尽的 CHECK_SAFEPOINT
+```
+
+替换为
+
+```c
+  MS_ASSERT(fut->g != NULL);  // PENDING ∧ GO ⇒ 目标 G 已发布（msVmSpawn 在 Future 面世前赋值）
+  platAtomicStore(&fut->g->cancel, 1, memory_order_relaxed);  // 投递点：目标 G 下一预算耗尽的 CHECK_SAFEPOINT
+```
+
+(b) `tests/unit/test_go_future.c` `runtimeGate` 的"开启"分支——将
+
+```c
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\nprint(\"after\")\n");
+  EXPECT(ctx, on.compileOk && !on.hasError);
+  EXPECT_STREQ(ctx, "before\nfunction\nafter\n", on.out);
+```
+
+替换为
+
+```c
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\n"
+                        "print(len(runtime.goroutineStats()) > 0)\nprint(\"after\")\n");
+  EXPECT(ctx, on.compileOk && !on.hasError);
+  EXPECT_STREQ(ctx, "before\nfunction\ntrue\nafter\n", on.out);
+```
+
+(c) 在 `runtimeGate` 之后、`int main` 之前追加（表尾（`      runtimeGate,` 之后）追加 `      cancelStraightLineCompletes,`，序号 30）:
+
+```c
+TEST(cancelStraightLineCompletes) {  // 协作式取消：直线短代码的子 G 在投递前正常结束（入口检查点只递减预算、不判定）
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  GoRun g;
+  goRunInit(&g,
+            "import \"runtime\"\n"
+            "var j = go func() { return 42 }()\n"
+            "print(runtime.cancel(j))\n"
+            "print(await j)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "true\n42\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  setEnv("MS_RUNTIME_DEBUG", "");
+  goRunFree(&g);
+}
+```
+
+（确定性依据: 主 G 自满预算起步，本脚本到 `await` 为止只有 3 个 CALL 前检查点，不会让出——`runtime.cancel(j)` 必在子 G 首次运行
+之前执行；子 G 函数体只有入口检查点这一处，1000 → 999 不判定，正常返回 42。）
+
+- [ ] **Step 4b.2: 验证 + 提交**
+
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure` → 31/31；`build\tests\test_go_future.exe 30` × 20 → 0 失败；
+`ctest --test-dir build --output-on-failure` → 215/215。
+
+提交信息:
+
+```text
+🧪 test(sched): pin cooperative-cancel semantics and assert the cancel target invariant
+```
+
+Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
+
+---
+
 ## Task 5: 门禁、文档同步与任务书
 
 **Files:**
@@ -3573,7 +3660,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 ```markdown
 ## 5. 测试计划（实际落地）
 
-### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，30 用例）
+### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，31 用例）
 
 | 用例 | 验证 |
 |------|------|
@@ -3606,7 +3693,8 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 | `cancelCaught` | 目标 G 在 try 内捕获 CancelledError；完成后 cancel 返回 false |
 | `cancelUncaught` | 未捕获取消 → FAILED(CancelledError)，主 G await 重抛可捕获 |
 | `cancelAsyncFutureFalse` | async Future / 已完成 → false；非 Future → TypeError 槽 |
-| `runtimeGate` | `runtime` 仅 `MS_RUNTIME_DEBUG` 非空时可导入 |
+| `runtimeGate` | `runtime` 仅 `MS_RUNTIME_DEBUG` 非空时可导入；开启时 `goroutineStats()` 经模块调用返回非空串 |
+| `cancelStraightLineCompletes` | 协作式取消：直线短代码的子 G 在投递前正常结束（新 G 满预算起步的既定语义） |
 ```
 （§5 续，紧接上表）
 
