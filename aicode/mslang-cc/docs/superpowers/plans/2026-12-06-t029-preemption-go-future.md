@@ -3568,7 +3568,8 @@ $cf = 'C:\Tools\LLVM\bin\clang-format.exe'
 $tmp = 'C:\Users\asmlo\AppData\Local\Temp\opencode'
 $files = 'src/sched/sched.h','src/sched/sched.c','src/sched/worker.c','src/vm/vm.h','src/vm/vm.c','src/vm/errors.c',
   'src/vm/value.c','src/compiler/compiler.c','src/compiler/chunk.c','src/compiler/opcodes.h','src/compiler/disasm.c',
-  'src/compiler/serialize.h','src/module/builtin_libs.c','tools/ms.c'
+  'src/compiler/serialize.h','src/module/builtin_libs.c','src/plat/plat_thread.c','src/plat/plat_thread.h',
+  'src/plat/plat_term.c','src/plat/plat_term.h','tools/ms.c'
 foreach ($f in $files) {
   $rel = "aicode/mslang-cc/$f"
   cmd /c "git show 4d67c4e9a:$rel | $cf --dry-run --Werror --assume-filename=$rel > $tmp\fmt_base.txt 2>&1"
@@ -3587,13 +3588,13 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 (a) `docs/language/24-scheduler.md` §4 末尾追加一条:
 
 ```markdown
-- 实现注记（T029，实现 spec §1 裁决 1/5/6）：当前为**单 mutator + 时间片**——字节码 G 的执行由调度器 `vmLock` 串行化（同一时刻至多一个 worker 执行字节码），预算耗尽即让出、任一 worker 可接续；多线程真并行（per-worker 活寄存器、多 mutator STW 握手、nursery 分区）另立任务。`CHECK_SAFEPOINT` 发射于函数入口、循环头、CALL 之前；让出仅发生在最外层执行层（原生回调 / 模块 init / 生成器恢复内的热循环不可抢占）。
+- 实现注记（T029，实现 spec §1 裁决 1/5/6/17/19/21）：当前为**单 mutator + 时间片**——字节码 G 的执行由调度器 `vmLock` 串行化（同一时刻至多一个 worker 执行字节码）；`CHECK_SAFEPOINT` 发射于函数入口、循环头、脚本层 CALL 之前，预算（`MS_SAFEPOINT_BUDGET`，新 G 以满预算起步）耗尽时求值一次：有取消标记 → 抛 CancelledError；其他 G 就绪、有 worker 已取走 G 正等锁（在途计数）、停机或收尾截止已过 → 让出（让出的 G 入全局 runq 尾；释放者等他人取到锁后再找活，即交接）。让出仅发生在最外层执行层（原生回调 / 模块 init / 生成器恢复内的热循环不可抢占）。多线程真并行（per-worker 活寄存器、多 mutator STW 握手、nursery 分区）另立任务。
 ```
 
 §7 末尾追加一条:
 
 ```markdown
-- 实现注记（T029，spec §1 裁决 7–11）：`go` 返回 `MS_OBJ_FUTURE` 堆对象 `{state, kind, result, err, g, waiters}`；子 G 的入口帧为 thunk 微 chunk（`[CALL argc flags][RETURN]`，复用 CALL 全部分支）。await 最小形态 = join：DONE → 结果、FAILED → 重抛、非 Future → 原值、PENDING → 最外层挂起；嵌套层（模块 init / 原生回调）的 PENDING await 报 RuntimeError（T031 解除）。后台 G uncaught 在死亡时即时打印 traceback 并置 FAILED。`runtime.cancel(fut)` 的投递点是目标 G 下一预算耗尽的 `CHECK_SAFEPOINT`。
+- 实现注记（T029，spec §1 裁决 7–10、18、22、23）：`go` 返回 `MS_OBJ_FUTURE` 堆对象 `{state, kind, result, err, g, waiters}`；子 G 的入口帧为 thunk 微 chunk（`[CALL argc flags][RETURN]`，复用 CALL 全部分支），trace 尾帧为 `at go (file:line)`。await 最小形态 = join：DONE → 结果、FAILED → 重抛、非 Future → 原值、PENDING → 最外层挂起；嵌套层（模块 init / 原生回调）的 PENDING await 报 RuntimeError（T031 解除）。后台 G uncaught 在死亡时即时经钩子打印 traceback 并置 FAILED（主 G 不经此路——其错误报告属宿主）；G 结束即回收其栈 / 帧缓冲（回收前闭合残留的开放 upvalue）。`runtime.cancel(fut)` 的投递点是目标 G 下一预算耗尽的 `CHECK_SAFEPOINT`（协作式：直线短代码的 G 可能在投递前正常结束）。
 ```
 
 §9 表格 `MS_STACK_MAX` 行之后追加一行 `| \`MS_BG_WAIT_MS\` | 0 | 主 G 结束后等待后台 G 的上限（ms；十进制，非正 / 非法 = 0） |`；
@@ -3607,7 +3608,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 §6 末尾追加一行:
 
 ```markdown
-- 实现注记（T029）：循环头检查点每轮一次（`continue` 路径必经）；预算耗尽时求值一次让出 / 取消判定（单 mutator 时间片，24 §4）。
+- 实现注记（T029）：循环头检查点每轮一次（`continue` 路径必经）；预算耗尽时求值一次让出 / 取消判定（单 mutator 时间片，24 §4）。预算常量 `MS_SAFEPOINT_BUDGET` 居 `sched/sched.h`，新 G 以满预算起步。
 ```
 
 (c) `docs/tasks/T029-preemption-go-future.md`:
@@ -3615,7 +3616,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 (c1) 状态行——将 `- 状态: 未开始` 替换为
 
 ```markdown
-- 状态: 已完成（<完成日期 YYYY-MM-DD>）——DoD 六项证据见 §4；实现 spec（含实现期裁决 1–16）: docs/superpowers/specs/2026-12-06-t029-preemption-go-future-design.md；实现计划：docs/superpowers/plans/2026-12-06-t029-preemption-go-future.md
+- 状态: 已完成（<完成日期 YYYY-MM-DD>）——DoD 六项证据见 §4；实现 spec（含实现期裁决 1–23）: docs/superpowers/specs/2026-12-06-t029-preemption-go-future-design.md；实现计划：docs/superpowers/plans/2026-12-06-t029-preemption-go-future.md
 ```
 
 (c2) 在 `## 1. 目标与范围` 之前插入:
@@ -3629,10 +3630,11 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **寄存器换入换出扩容**: `hasError / errMsg / errLine / curExc / callDepth` 纳入 `MsGCtx` 按 G 换出（调用点零改动；parked G 的 `curExc` 进 root 集）。
 - **主 G 不再"永不换出"**: 让出 / 挂起 / 结束均换出；`msSchedMain` 返回前换回（宿主观测面不变）。
 - **让出的 G 入全局 runq 尾且不唤醒**（`msSchedDefer`）: `findWork` 本地优先，回本地尾会饿死全局队列的 G（Go 同款）。
-- **让出条件**: 预算耗尽 ∧（其他 G RUNNABLE ∨ 停机 ∨ 收尾截止已过）∧ `runDepth == 1`——嵌套层热循环不可抢占。
-- **go 入口 = thunk 帧**（`[CALL argc flags][RETURN]`）: 复用 OP_CALL 全部分支；`OP_SPAWN` 布局 `OPL_NONE → OPL_U8_U8`；`MS_COMPILER_VERSION` 1 → 2。
-- **Future = `MS_OBJ_FUTURE` 堆对象**；`g->future` 为 GC root，G 死亡即清；T028 遗留 (c) 即死即收（非主 G）。
-- **await 最小形态 = join**；嵌套层 PENDING await → RuntimeError（T031 解除）；后台 G uncaught 死亡时即时经钩子打印 traceback（`ms.c` 复用彩色形态）。
+- **让出条件**: 预算耗尽 ∧（其他 G RUNNABLE ∨ 有在途 G ∨ 停机 ∨ 收尾截止已过）∧ `runDepth == 1`——嵌套层热循环不可抢占。
+- **G 的结束判定 = 入口帧弹出 ∨ 错误槽已置**: 直写槽错误（SyntaxError 等）不 unwind 而留帧返回，若误判为让出会入队 → 取走 → 见错即退 → 再入队而死循环。
+- **go 入口 = thunk 帧**（`[CALL argc flags][RETURN]`）: 复用 OP_CALL 全部分支；`OP_SPAWN` 布局 `OPL_NONE → OPL_U8_U8`；`MS_COMPILER_VERSION` 1 → 2（SPAWN 布局变更不再 bump: 版本 2 为本分支引入）。
+- **Future = `MS_OBJ_FUTURE` 堆对象**；`g->future` 为 GC root，G 死亡即清；T028 遗留 (c) 即死即收（非主 G，在 `vmLock` 临界区内）。
+- **await 最小形态 = join**；嵌套层 PENDING await → RuntimeError（T031 解除）；后台 G uncaught 死亡时即时经钩子打印 traceback（`ms.c` 复用彩色形态）；主 G 不经结束收尾（其错误报告与退出码路由属宿主）。
 - **cancel 投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ 一个预算周期；`try` 内可捕获）；新 G 以满预算起步（否则函数入口的首个检查点先于 `try` 即判定）；不唤醒 WAITING 的 G（T030）。
 - **`runtime` 经 `MS_RUNTIME_DEBUG` 非空门控**可 `import "runtime"`（仅 `cancel` / `goroutineStats`）；`MS_BG_WAIT_MS` → `backgroundWaitMs`（收尾截止）。
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
@@ -3642,7 +3644,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **即死即收在 `vmLock` 临界区内并 `memset` 清零 ctx**（实现期发现）: `msSchedMarkRoots` 无锁遍历含 DEAD 的 `allG`，ctx 的写入必须同在锁内且"指针 NULL ⇒ 计数 0"。
 - **留帧而死的 G 先闭合开放 upvalue 再回收栈**（实现期发现）: 直写槽错误不 unwind 而留帧——`msVmCloseUpvalues(vm, vm->stack)` 后才回收，否则逃逸闭包经 upvalue 读已释放内存。
 
-与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）。
+与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；主 G 不再恒活于 VM（让出 / 挂起 / 结束均换出，`msSchedMain` 返回前换回）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点，新 G 满预算起步）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）；go 入口采用 thunk 微 chunk 而非独立的 C 入口。
 ```
 (c3) §4 DoD 六行改 `[x]` 并附证据——将六行整体替换为:
 
@@ -3705,7 +3707,9 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 stdout `main done`、`.err` 针 = 宿主 traceback 的源码行、退出码 0）、`failed_await`、`cancel`（`.env MS_RUNTIME_DEBUG=1`）；
 `tests/fixtures/modules/go_await_init`（嵌套层 PENDING await → 退出码 1）。
 
-conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`undefined name 'f'`）；`21-bc-01..05` 反汇编快照重生。
+conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`undefined name 'f'`）；`21-bc-01..05` 反汇编快照重跑（仅含函数与调用的
+`21-bc-05` 变化）；既有 `test_compiler_basic`（精确指令序列断言）与 `fixture_vm-basic_trace_dump`（`--trace` 金样）随 CHECK_SAFEPOINT
+插桩同步期望，严格度不变。
 
 合计 ctest 215 = 基线 207 + `go_future` 1 + fixtures 7（conformance 80 / fixture 103 / unit 32）。
 ```
@@ -3717,7 +3721,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 
 - 已通过（本机 Debug / Windows，<CPU 型号>）: `cl` 全新构建（`--clean-first`）零告警；全量 ctest 215/215 三配置——缺省 <秒>、`MS_SCHED_WORKERS=1` <秒>、`=2` + `MS_GC_YOUNG_KB=4` <秒>。
 - clang 门禁: 本机 clang <版本>（GNU 前端 + MSVC ABI，无 sanitizer）复用同一 `build/` 全新构建，`-Wall -Wextra -Werror -Wshadow` 零告警，215/215（computed-goto 分发形态）；切回 `cl` 后全新构建零告警、215/215。
-- 格式门禁: 5 个新文件归零；14 个既有文件均不高于基线 `4d67c4e9a`（逐文件 base → now 数字附于提交说明或本节）。
+- 格式门禁: 5 个新文件归零；18 个既有文件均不高于基线 `4d67c4e9a`（逐文件 base → now 数字附于提交说明或本节）。
 - 稳定性: `go_future` / `sched` / `shape_ic` / `gc_mark` 各 30 轮、`go` fixtures 20 轮 `--repeat until-fail` 0 失败。
 - 时间片粒度（统计口径）: `fixture_go_preempt` 下 `MS_VM_STATS=1` 的 `sched:` 行 `slice_us=<值>`（Debug MSVC）。
 - ASan + UBSan（本机手工配置，T028 口径）: 全量 215/215、`=2` + `MS_GC_YOUNG_KB=4` 215/215、`MS_GC_STRESS=1` 子集 <N>/<N>，0 份报告。
@@ -3741,6 +3745,8 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (m) **匿名函数帧在 traceback 里函数名为空**（`at  (file:line)`）: T023 既有行为（匿名 chunk 的 `nameLen == 0`），非 T029 引入；go 入口 thunk 帧则显示为 `at go (file:line)`。可作为后续打磨项（`<anonymous>` 占位）。
 - (n) **traceback 的源码行 `^` 指示假定错误发生在入口文件**（T023 遗留的单文件假设）: 被导入模块里的错误会按"入口源码 × 最内层帧行号"打印错位的源码行（如 `modules/go_await_init` 指向入口文件第 3 行）。
 - (o) **T031 引入函数级 await 后的 traceback 扇出**: ruling 10 下每一层失败 Future 都打印一份完整 traceback——语义正确，届时复核用户体验（同一底层错误 N 份 trace）。
+- (p) **新 G 以满预算起步的副作用**: 所有新建 G（不限于 `go`）的首次让出 / 取消 / 截止判定点在约一个预算周期之后（Debug MSVC ≈ 1ms）——首时间片上限随之变为"一个预算 + 入口前的直线代码"；与主 G 自 `msVmInit` 起的行为一致。
+- (q) **`finishBytecodeG` 内两处冗余判空**（顶部已按 `g->future == NULL` 早退）: 无行为影响，留待 T031 改动该函数时顺手清理。
 ```
 
 - [ ] **Step 5.7: 提交文档**
