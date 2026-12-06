@@ -15,7 +15,7 @@
 **构建/测试命令（工作目录 = WorkTree 工程 `C:\Workspace\Repositories\study\.worktrees\t029-preemption-go-future\aicode\mslang-cc`，全程一致）：**
 
 - 构建: `cmake --build build`（新增源文件 / 测试后同此命令——`file(GLOB … CONFIGURE_DEPENDS)` 自动重配置）
-- 全量: `ctest --test-dir build --output-on-failure`（基线 207/207；Task 1 后 208，Task 3 后 215 = 最终）
+- 全量: `ctest --test-dir build --output-on-failure`（基线 207/207；Task 1 后 208，Task 3 后 214，Task 4 后 215 = 最终）
 - 单测程序: `ctest --test-dir build -R "^go_future$" --output-on-failure`；单用例 `build\tests\test_go_future.exe <序号>`
   （无参跑全部；序号 = 用例表下标，自 0 起）
 - fixture 子集: `ctest --test-dir build -R "fixture_(go_|modules_go_await)" --output-on-failure`
@@ -2995,10 +2995,10 @@ print(v)
 
 - [ ] **Step 3.2: 确认红**
 
-Run: `cmake --build build`（`CONFIGURE_DEPENDS` 自动重配置注册 7 个新 ctest 项），然后
+Run: `cmake --build build`（`CONFIGURE_DEPENDS` 自动重配置注册 6 个新 ctest 项），然后
 `ctest --test-dir build -R "fixture_(go_|modules_go_await)" --output-on-failure`
-Expected: 7 项中 `fixture_go_isolation` FAIL（`stderr missing "throw ValueError(\"boom")"`——缺省打印无源码行，宿主钩子未接），
-其余 6 项通过。
+Expected: 6 项中 `fixture_go_isolation` FAIL（`stderr missing "throw ValueError(\"boom")"`——缺省打印无源码行，宿主钩子未接），
+其余 5 项通过。
 
 - [ ] **Step 3.3: `tools/ms.c`——注册宿主钩子**（2 处编辑）
 
@@ -3026,10 +3026,10 @@ static void onGoroutineUncaught(MsVM* vm, void* ud) {
 - [ ] **Step 3.4: 跑绿 + 全量 + 提交**
 
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "fixture_(go_|modules_go_await)" --output-on-failure`
-Expected: 7/7。
+Expected: 6/6。
 
 Run: `ctest --test-dir build --output-on-failure`
-Expected: 215/215（conformance 80 / fixture 103 / unit 32）。
+Expected: 214/214（conformance 80 / fixture 102 / unit 32；第 7 个 fixture `go/cancel` 属 Task 4，之后 215 = 最终）。
 
 提交信息:
 
@@ -3543,6 +3543,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (j) **主 G `await` 一个永不结束的子 G = 进程不退出**（与 Go 一致: 对方在跑不算死锁）——`MS_BG_WAIT_MS` 只在主 G 结束后起算；需要超时的脚本归 T032 timers。
 - (k) **Future settle 不发信号**，依赖"settle 只发生在目标 G 死亡路径 ⇒ `msWorkerRun` 随后 broadcast"这一不变式（`future.c` 已注明）——T031 的 `.then` / 回调链若引入非死亡的 settle 路径，必须自带唤醒。
 - (l) **`OP_SPAWN` 布局变更未再 bump `MS_COMPILER_VERSION`**: 版本 2 为本分支引入，无"版本 2 但不含 SPAWN/AWAIT"的已发布产物；"新编译器产物 + 旧二进制"的前向不兼容不在版本号拦截范围。
+- (m) **匿名函数帧在 traceback 里函数名为空**（`at  (file:line)`）: T023 既有行为（匿名 chunk 的 `nameLen == 0`），非 T029 引入；go 入口 thunk 帧则显示为 `at go (file:line)`。可作为后续打磨项（`<anonymous>` 占位）。
 ```
 
 - [ ] **Step 5.7: 提交文档**
