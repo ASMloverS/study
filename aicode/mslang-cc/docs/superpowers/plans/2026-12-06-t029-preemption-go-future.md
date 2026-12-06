@@ -1465,6 +1465,30 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
   `src/compiler/compiler.c`（`AST_GO` / `AST_AWAIT`）、`src/compiler/chunk.c`、`src/compiler/opcodes.h`、`src/compiler/disasm.c`、
   `src/vm/value.c`（`future` 类型名 / `<future>`）、`CMakeLists.txt`、`tests/unit/test_go_future.c`
 
+- [ ] **Step 2.0: Task 1b 复审遗留的一行防御**（独立小提交）——`src/sched/sched.c` 将
+
+```c
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  return waitChange(m, seenCompleted, limitMs);
+}
+```
+
+替换为
+
+```c
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  MS_ASSERT(limitMs >= 0);  // 负值会落入无限等待分支——契约错误在此显形而非挂死
+  return waitChange(m, seenCompleted, limitMs);
+}
+```
+
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure`
+Expected: 零告警；9/9。提交信息:
+
+```text
+🐛 fix(sched): assert a non-negative wait limit in msSchedWaitChangeMs
+```
+
 - [ ] **Step 2.1: 写失败测试**（`tests/unit/test_go_future.c` 追加 13 用例 + 运行面扩展：分六次写入；表尾（`      bytecodeGOnWorkerThread,`
 之后）按下列顺序追加 13 行——spawnResult、spawnCalleeKinds、spawnStorm、droppedFutureSurvivesGc、bgWaitDeadline、bgWaitEarlyReturn、
 awaitNonFuture、uncaughtIsolated、failedFutureReraise、errorsIsolatedBetweenGs、childArityErrorFails、preemptInterleave、goRequiresCall，
@@ -3163,7 +3187,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - 稳定性: `go_future` / `sched` / `shape_ic` / `gc_mark` 各 30 轮、`go` fixtures 20 轮 `--repeat until-fail` 0 失败。
 - 时间片粒度（统计口径）: `fixture_go_preempt` 下 `MS_VM_STATS=1` 的 `sched:` 行 `slice_us=<值>`（Debug MSVC）。
 - ASan + UBSan（本机手工配置，T028 口径）: 全量 215/215、`=2` + `MS_GC_YOUNG_KB=4` 215/215、`MS_GC_STRESS=1` 子集 <N>/<N>，0 份报告。
-- 未验证: Linux / macOS 构建；Release 构建时长。
+- 未验证: Linux / macOS 构建（含 POSIX 分支的 `platCondTimedWait`）；Release 构建时长；死锁报错路径的端到端（T030）。
 
 ## 遗留与须知（<日期>）
 
@@ -3173,6 +3197,10 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (d) **Future 仅最小形态**: 无 `.then/.catch/all/race`；失败 Future 在 G 死亡时即时打印（无收尾扫描表）——T031。
 - (e) **`runtime` 为调试面**（`MS_RUNTIME_DEBUG` 门控）——T036 公开并移除门控。
 - (f) **trace 项解析有两份**: `msVmPrintUncaught`（VM 层缺省形态）与 `tools/ms.c` 的彩色形态——后续可统一到 VM 层。
+- (g) **POSIX `platCondTimedWait` 以 `CLOCK_REALTIME` 计时**（条件变量缺省 condattr）：系统时钟回拨会让单次等待睡过头、截止迟到
+  （前拨无害——循环按单调钟复核）。本机未编译该分支；Linux 门禁前可改 `pthread_condattr_setclock(CLOCK_MONOTONIC)`。
+- (h) **收尾截止至多被越过"一轮循环"的时长**（`waitMs` 取自本轮开头的时刻；信息级，不影响"不早于截止退出"）。
+- (i) **`failDeadlock` 报错路径无端到端覆盖**: T029 脚本层不可达（主 G 已死且无可运行时循环先于死锁判定退出）——T030 的 `deadlock.ms` 接入。
 ```
 
 - [ ] **Step 5.7: 提交文档**
