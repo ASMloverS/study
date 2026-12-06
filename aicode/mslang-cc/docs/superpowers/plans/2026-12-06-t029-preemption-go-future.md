@@ -1113,7 +1113,7 @@ Expected: 新提交在 `t029-preemption-go-future` 分支上，其父为分支�
 3. 多 worker 字节码路径（worker 线程持 `vmLock` 运行、跨线程 enter / leave）无确定性测试。
 4. 小项: `compiler.c` 函数入口检查点的注释"生成器每次恢复同样经此"失实（生成器自保存的 ip 续跑）；死锁报错在 `vmLock` 之外裸写错误槽。
 
-- [ ] **Step 1b.1: 写失败测试**（`test_go_future.c`——include 块 + `int main` 之前追加 3 用例；表尾（`      statsLine,` 之后）追加
+- [ ] **Step 1b.1: 写失败测试**（`test_go_future.c`——include 块 + `int main` 之前追加 1 助手 + 3 用例；表尾（`      statsLine,` 之后）追加
   `      yieldPreservesOuterCatch,`、`      waitChangeTimesOut,`、`      bytecodeGOnWorkerThread,`，序号 6–8；分两次写入）
 
 (1) include 块——将
@@ -1184,9 +1184,21 @@ TEST(waitChangeTimesOut) {  // msSchedWaitChangeMs：无状态变化时于时限
   msVmFree(&vm);
 }
 ```
-第 2 次写入（用例 8——确定性多 worker 用例，T028 `waitChangeWakesAmongParked` 同款骨架）:
+第 2 次写入（用例 8——确定性多 worker 用例，T028 `waitChangeWakesAmongParked` 同款骨架: 先等"worker 已取走 G"这一稳定事实，再等条件变量）:
 
 ```c
+// 等 RUNNABLE 归零（墙钟上限 maxMs）：先等 worker 取走 G 这一"稳定事实"，再等条件变量
+static bool waitNoRunnable(MsSched* s, int32_t maxMs) {
+  const ms_i64 deadline = platTimeMonotonicMs() + maxMs;
+  while (msSchedHasRunnable(s)) {
+    if (platTimeMonotonicMs() >= deadline) {
+      return false;
+    }
+    platThreadSleepMs(1);
+  }
+  return true;
+}
+
 TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：换入时换出活于 VM 的主 G → 运行 → 换出 → DEAD → 完成 broadcast
   setEnv("MS_SCHED_WORKERS", "2");
   MsVM vm;
@@ -1197,7 +1209,8 @@ TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：
   vm.out = out;
   Chunk c;
   AstArena arena;
-  if (compileSrc("var t = 0\nfor i in range(3000) {\n    t += i\n}\nprint(t)\n", &c, &arena)) {
+  const bool ok = compileSrc("var t = 0\nfor i in range(3000) {\n    t += i\n}\nprint(t)\n", &c, &arena);
+  if (ok) {
     MsObjMap* ns = msObjMapNewPerm(&vm);  // bg 的全局表（vm.globals 尚未建；print 走内置回查）
     chunkBindNs(&c, ns);
     MsG* bg = msGNew(s, NULL, NULL);
@@ -1211,17 +1224,20 @@ TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：
     msGEnter(&vm, s->mainG);  // 主 G 重新活于 VM（T028 契约：run 前恒非空）
     msSchedStart(s);
     msSchedEnqueue(s, bg);  // 全局 runq + 唤醒 worker 1：只有它会取走 bg（本线程不参与 findWork）
+    EXPECT(ctx, waitNoRunnable(s, 5000));  // 先等 worker 1 取走 bg，否则 waitChange 见 RUNNABLE 不睡直接返回
     const int32_t seen = msSchedWaitChange(&s->workers[0], 0);  // 本线程扮演主循环：睡到 bg 完成
     EXPECT_EQ(ctx, 1, seen);
     EXPECT(ctx, vm.g == NULL);  // worker 1 换出 bg 后 vm->g == NULL（换回主 G 是 msSchedMain 的事）
     msSchedStop(s);
-    chunkFree(&c);
-    astArenaDestroy(&arena);
   }
   char* text = slurpTmp(out);
   EXPECT_STREQ(ctx, "4498500\n", text);  // Σ 0..2999
   free(text);
-  msVmFree(&vm);
+  msVmFree(&vm);  // 先于 chunkFree：IC 注册表的标记面在 msVmFree 前仍引用 chunk（vm/ic.h 契约）
+  if (ok) {
+    chunkFree(&c);
+    astArenaDestroy(&arena);
+  }
 }
 ```
 
@@ -1290,7 +1306,7 @@ bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms) {
 int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs);
 ```
 
-(d) `src/sched/sched.c`——将整个 `msSchedWaitChange` 函数（含其上方两行注释 `// 主循环专用——休眠至 stop / …`）替换为
+(d) `src/sched/sched.c`——将整个 `msSchedWaitChange` 函数连同其上方那行注释（`// 主循环专用——休眠至 stop / …`）替换为
 
 ```c
 // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）/（limitMs ≥ 0 时）超时；
@@ -1423,6 +1439,10 @@ Expected: 构建零告警；9 用例全过（`yieldPreservesOuterCatch` 在 Step
 
 Run: `ctest --test-dir build -R "^(go_future|sched)$" --repeat until-fail:30 --output-on-failure`
 Expected: 0 失败（含 T028 的 `backgroundWaitPolicy` / `waitChangeWakesAmongParked`——前者在"在途假 G + 1ms 截止"下仍跑完慢 G）。
+
+已知未覆盖（如实记入任务书）: `failDeadlock` 的报错路径在 T029 的脚本层不可达（主 G 已死且无可运行时循环先于死锁判定退出；
+await 的目标 Future 终会完成），端到端退出码 2 仍待 T030 的 `deadlock.ms`；POSIX 分支的 `platCondTimedWait` 本机未编译（仅 MSVC /
+clang-MSVC-ABI 门禁，同 T028 的"未验证 Linux / macOS"口径）。
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 208/208。
