@@ -350,8 +350,9 @@ TEST(regularBlockReleasedAfterFinalize) {  // 整块空闲的常规块：清扫�
   EXPECT(ctx, h->oldBlocks == h->oldTail && h->oldBlocks->base == (ms_u8*)tailObj);
   EXPECT_EQ(ctx, 1, (long long)h->releasedCount);
   EXPECT(ctx, h->releasedBlocks[0] == dead && gcRangeFind(h, dead->base) != NULL);
+  ms_u8* deadBase = dead->base;  // finalize 即释放该块：地址须先取（释放后读 dead->base 为 use-after-free，ASan 必报）
   gcSweepFinalize(&vm);
-  EXPECT(ctx, gcRangeFind(h, dead->base) == NULL);
+  EXPECT(ctx, gcRangeFind(h, deadBase) == NULL);
   EXPECT_EQ(ctx, 0, (long long)h->releasedCount);
   EXPECT_EQ(ctx, before - MS_OLD_BLOCK, (long long)h->oldBytes);
   EXPECT_EQ(ctx, 0, (long long)h->oldCount);
