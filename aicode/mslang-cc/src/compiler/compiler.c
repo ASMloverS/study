@@ -1078,6 +1078,32 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
       }
       break;
     }
+    case AST_AWAIT:  // T029：await 最小形态（join）——操作数 + AWAIT（挂起 / 结果 / 重抛由 VM 分派）
+      compileExpr(fs, n->as.unary.operand);
+      emitOp(fs, OP_AWAIT, n->line);
+      break;
+    case AST_GO: {  // T029：go f(args) → [callee, a1..an] → SPAWN → [Future]（03 §8）
+      const AstNode* call = n->as.unary.operand;
+      if (call->kind != AST_CALL) {  // go 只作用于调用表达式（裸 go f 无 Future 可返回）
+        compErr(fs, n, 2, "'go' requires a call expression");
+        emitOp(fs, OP_LOAD_NIL, n->line);
+        break;
+      }
+      const int32_t argc = call->as.call.count;
+      if (argc > 255) {  // SPAWN argc 为 u8 操作数
+        compErr(fs, n, 1, "too many arguments in go call");
+        emitOp(fs, OP_LOAD_NIL, n->line);
+        break;
+      }
+      compileExpr(fs, call->as.call.callee);  // 任意可调用表达式（成员调用经 GET_ATTR 物化 bound）
+      for (int32_t i = 0; i < argc; i++) {
+        compileExpr(fs, call->as.call.args[i]);
+      }
+      emitOp(fs, OP_SPAWN, n->line);
+      emitByte(fs, (ms_u8)argc);
+      emitByte(fs, (ms_u8)(argc > 0 && call->as.call.spread[argc - 1] ? 1 : 0));  // flags 同 CALL：末位展开位
+      break;
+    }
     default:
       compErr(fs, n, 1, "expression form is not supported yet");
       emitOp(fs, OP_LOAD_NIL, n->line);

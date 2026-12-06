@@ -1,26 +1,62 @@
 // worker 循环（T028）：执行 G / 取 G / park / 线程池启停 / 主线程入口（spec §3）。
-// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / 结束收口
+// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / await 挂起 / 结束三态收口
 #include "sched/sched.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "obj/obj_class.h"
 #include "plat/plat_time.h"
+#include "sched/future.h"
 #include "vm/call.h"
+
+// 后台 G（go 产生，带 Future）结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本 G，
+// 退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
+static void finishBytecodeG(MsVM* vm, MsG* g) {
+  if (g->future == NULL) {
+    return;  // 主 G：uncaught 的物化与打印属宿主，不得在此改写其错误槽
+  }
+  if (vm->hasError) {
+    if (msIsNil(&vm->curExc)) {  // 直写槽来源（SyntaxError / OOM 兜底等）：先物化为真实异常（同 msVmUnwind 的兜底）
+      vm->hasError = false;
+      msVmRaiseFromSlot(vm, vm->errLine);
+    }
+    if (msIsInstance(&vm->curExc)) {  // 钩子与缺省打印假定异常实例；物化失败（堆耗尽）时退错误文本
+      if (vm->onUncaught != NULL) {
+        vm->onUncaught(vm, vm->hostUd);
+      } else {
+        msVmPrintUncaught(vm, stderr);
+      }
+    } else {
+      fprintf(stderr, "%s\n", vm->errMsg);
+    }
+    if (g->future != NULL) {
+      msFutureFail(vm, g->owner, g->future, &vm->curExc);
+    }
+  } else if (g->future != NULL) {
+    msFutureComplete(vm, g->owner, g->future, &vm->stack[0]);
+  }
+}
 
 // 字节码 G 的一次运行（持 vmLock）；返回 true = G 已结束（入口帧弹出）。让出 → RUNNABLE 入全局 runq 尾
 // （msSchedDefer：不唤醒——本 worker 的 findWork 紧随其后）
 static bool runBytecodeG(MsM* m, MsG* g) {
   MsSched* s = m->sched;
   MsVM* vm = s->vm;
+  platAtomicAdd(&s->vmWaiting, 1, memory_order_acq_rel);  // 在途：令 vmLock 持有者在下一检查点让出
   platMutexLock(&s->vmLock);  // T029 单 mutator：同一时刻至多一个 worker 执行字节码
-  const ms_i64 t0 = platTimeMonotonicNs();
+  platAtomicAdd(&s->vmWaiting, -1, memory_order_acq_rel);
+  const ms_i64 epoch = platAtomicAdd(&s->vmLockEpoch, 1, memory_order_acq_rel) + 1;  // 本次取锁的代际
+  const ms_i64 t0 = platTimeMonotonicNs();  // 时间片自取到锁起算（不含等待）
   msGEnter(vm, g);
   if (vm->frameCount > 0) {
     msVmRunFrames(vm);
   }
   const bool finished = vm->frameCount == 0 || vm->hasError;  // 直写槽错误（curExc 为 nil）不 unwind 而留帧：同样是结束
-  if (!finished && g->state == MS_G_RUNNING) {
+  if (finished) {
+    finishBytecodeG(vm, g);
+  } else if (g->state == MS_G_RUNNING) {  // MS_G_WAITING（await 挂起，已在 future->waiters）不入队
     msGSetState(s, g, MS_G_RUNNABLE);
     msSchedDefer(s, g);
     s->yieldCount++;
@@ -28,7 +64,23 @@ static bool runBytecodeG(MsM* m, MsG* g) {
   s->sliceNs += (ms_u64)(platTimeMonotonicNs() - t0);
   s->sliceCount++;
   msGLeave(vm);
+  if (finished && g != s->mainG) {
+    // T029 即死即收（T028 遗留 (c)）：非主 G 的缓冲与 thunk 随结束释放；主 G 保留（宿主 run 后读 stackCap）
+    free(g->ctx.stack);
+    free(g->ctx.frames);
+    free(g->ctx.tryStack);
+    free(g->thunk);  // 单块 calloc；chunk.code 自指体内
+    memset(&g->ctx, 0, sizeof(g->ctx));  // DEAD G 仍留在 allG 被 root 枚举：指针置 NULL 的同时计数必须归零
+    g->thunk = NULL;
+    g->future = NULL;  // Future 存活性自此只由脚本引用决定
+  }
+  // 持锁期间读在途数：此刻计数者必在等待（取到锁者已自减）；释放后等取锁代际变化（= 已有他人取到锁）再去找活。
+  // 有界退让（28 §7：禁自旋 > 1000 次）：超限按原行为继续，无死锁路径
+  const ms_i64 waiters = platAtomicLoad(&s->vmWaiting, memory_order_acquire);
   platMutexUnlock(&s->vmLock);
+  for (int32_t i = 0; waiters > 0 && i < 1000 && platAtomicLoad(&s->vmLockEpoch, memory_order_acquire) == epoch; i++) {
+    platThreadYield();
+  }
   return finished;
 }
 

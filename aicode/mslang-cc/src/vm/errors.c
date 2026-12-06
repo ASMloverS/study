@@ -350,3 +350,72 @@ bool msRunFrameDefers(MsVM* vm, int32_t frameIdx, MsValue* outLastErr) {
   vm->hasError = entryErr;
   return allOk;
 }
+
+// ---- T029：uncaught traceback 的 VM 层缺省形态 ----
+
+// trace 项 "file:line:fn" 自右解析：末冒号定 fn，其前段末冒号定 line（file 自身可含冒号）
+static bool parseTraceEntry(const char* text, int32_t len, const char** fileOut, int32_t* fileLenOut, int32_t* lineOut,
+                            const char** fnOut, int32_t* fnLenOut) {
+  int32_t fnColon = -1;
+  for (int32_t i = 0; i < len; i++) {
+    if (text[i] == ':') {
+      fnColon = i;
+    }
+  }
+  int32_t lineColon = -1;
+  for (int32_t i = 0; i < fnColon; i++) {
+    if (text[i] == ':') {
+      lineColon = i;
+    }
+  }
+  if (fnColon < 0 || lineColon < 0) {
+    return false;
+  }
+  int32_t line = 0;
+  for (int32_t i = lineColon + 1; i < fnColon; i++) {
+    if (text[i] < '0' || text[i] > '9') {
+      return false;
+    }
+    line = line * 10 + (text[i] - '0');
+  }
+  if (lineColon + 1 == fnColon) {
+    return false;  // 行号空段
+  }
+  *fileOut = text;
+  *fileLenOut = lineColon;
+  *lineOut = line;
+  *fnOut = text + fnColon + 1;
+  *fnLenOut = len - fnColon - 1;
+  return true;
+}
+
+void msVmPrintUncaught(MsVM* vm, FILE* out) {
+  fprintf(out, "%s\n", vm->errMsg);
+  if (!msIsInstance(&vm->curExc)) {
+    return;  // trace 缺席（attach OOM / 未物化）：仅错误文本
+  }
+  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配
+  MsValue tv;
+  if (tn == NULL || !msShapeFieldGet((const MsObjInstance*)vm->curExc.as.obj, tn, &tv) || !msIsList(&tv)) {
+    return;
+  }
+  const MsObjList* trace = (const MsObjList*)tv.as.obj;  // 经 curExc（root 槽）可达；下方无分配窗口
+  fprintf(out, "Traceback (most recent call last):\n");
+  for (int32_t i = 0; i < trace->count; i++) {
+    const MsValue* item = &trace->items[i];
+    if (!msIsString(item)) {
+      continue;
+    }
+    const MsObjString* es = (const MsObjString*)item->as.obj;
+    const char* file;
+    const char* fn;
+    int32_t fileLen;
+    int32_t fnLen;
+    int32_t line;
+    if (parseTraceEntry(es->bytes, (int32_t)es->byteLen, &file, &fileLen, &line, &fn, &fnLen)) {
+      fprintf(out, "  at %.*s (%.*s:%d)\n", fnLen, fn, fileLen, file, line);
+    } else if (es->byteLen >= 6 && memcmp(es->bytes, "\xE2\x80\xA6 (+", 6) == 0) {
+      fprintf(out, "  %.*s\n", (int)es->byteLen, es->bytes);  // T028 trace 封顶的省略条目
+    }
+  }
+}

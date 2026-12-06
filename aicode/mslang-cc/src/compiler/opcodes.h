@@ -101,7 +101,7 @@ typedef enum MsOpcode {
   OP_SELECT_ARM,    // <u8 i>
   OP_SELECT_GO,     // 变长：可选 <t default>
   OP_SELECT_COMMIT,
-  OP_SPAWN,  // go 语句：新 G
+  OP_SPAWN,  // <u8 argc> <u8 flags>：go 表达式——新 G 执行该调用，栈 [callee, a1..an] → [Future]（T029）
   OP_AWAIT,  // 挂起直至 Future 完成
   // 杂项（21 §3.9）
   OP_BUILD_LIST,       // <u8 n>

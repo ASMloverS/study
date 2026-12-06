@@ -114,6 +114,8 @@ void msSchedInit(MsVM* vm) {
   platMutexInit(&s->vmLock);  // T029
   platAtomicInit(&s->stealCount, 0);
   platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算
+  platAtomicInit(&s->vmWaiting, 0);  // T029：无在途 G
+  platAtomicInit(&s->vmLockEpoch, 0);  // T029：取锁代际
   s->backgroundWaitMs = msBackgroundWaitMs();
   s->workers = calloc((size_t)s->workerCount, sizeof(MsM));
   MS_ASSERT(s->workers != NULL);
@@ -481,6 +483,9 @@ MsSafePoint msSchedSafePoint(MsVM* vm) {
     if (deadline >= 0 && platTimeMonotonicMs() >= deadline) {
       return MS_SP_YIELD;
     }
+  }
+  if (platAtomicLoad(&s->vmWaiting, memory_order_acquire) > 0) {
+    return MS_SP_YIELD;  // 在途 G（已置 RUNNING、正等 vmLock）不计入 RUNNABLE——不让出它就永远轮不到
   }
   platMutexLock(&s->mu);
   const bool yield = yieldWantedLocked(s);

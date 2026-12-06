@@ -4,8 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "obj/obj_class.h"
 #include "obj/obj_map.h"
+#include "obj/obj_string.h"
 #include "plat/plat_time.h"
+#include "sched/future.h"
 #include "sched/sched.h"
 #include "sched/stack.h"
 #include "test_harness.h"
@@ -54,22 +57,30 @@ static bool compileSrc(const char* src, Chunk* c, AstArena* arena) {
   return true;
 }
 
-// go 用例运行面：stdout 捕获 + run 后的 VM 句柄（调用方观测调度器 / globals，再 goRunFree）
+// go 用例运行面：stdout 捕获 + uncaught 打印捕获（钩子）+ run 后的 VM 句柄（调用方观测调度器 / globals，再 goRunFree）
 typedef struct GoRun {
   MsVM vm;
   Chunk c;
   AstArena arena;
   FILE* out;
+  FILE* trace;  // 后台 G uncaught 打印（VM 层缺省形态经钩子写入）
   bool ok;
 } GoRun;
 
+// 后台 G uncaught 钩子：VM 层缺省形态写入捕获文件
+static void captureUncaught(MsVM* vm, void* ud) { msVmPrintUncaught(vm, (FILE*)ud); }
+
 static void goRunInit(GoRun* g, const char* src) {
   FILE* out = tmpfile();  // MSVC：声明即初始化形——赋值形触发 C4996（同 test_runner_selftest.c）
+  FILE* trace = tmpfile();
   g->out = out;
+  g->trace = trace;
   g->ok = compileSrc(src, &g->c, &g->arena);
   if (g->ok) {
     msVmInit(&g->vm);
     g->vm.out = g->out;
+    g->vm.onUncaught = captureUncaught;
+    g->vm.hostUd = g->trace;
   }
 }
 
@@ -82,6 +93,9 @@ static void goRunFree(GoRun* g) {
   if (g->out != NULL) {
     fclose(g->out);
   }
+  if (g->trace != NULL) {
+    fclose(g->trace);
+  }
 }
 
 // 取走 stdout 捕获（malloc，调用方 free；文件随之关闭——其后 g->out 不可再用）
@@ -89,6 +103,23 @@ static char* goOut(GoRun* g) {
   char* text = slurpTmp(g->out);
   g->out = NULL;
   return text;
+}
+
+// 取走 uncaught 打印捕获（malloc，调用方 free；语义同 goOut）
+static char* goTrace(GoRun* g) {
+  char* text = slurpTmp(g->trace);
+  g->trace = NULL;
+  return text;
+}
+
+// 经 globals 轮询脚本全局（run 后、msVmFree 前；键已 intern——零分配）
+static bool globalOf(MsVM* vm, const char* name, MsValue* out) {
+  MsObjString* key = msInternBytes(vm, name, (int32_t)strlen(name));
+  if (key == NULL) {
+    return false;
+  }
+  MsValue kv = msValueObj(&key->head);
+  return msObjMapGet(vm->globals, &kv, out) == MS_MAP_OK;
 }
 
 TEST(perGErrorSlots) {  // 错误槽 / callDepth 随 G 换入换出（异常隔离的根 mechanism）
@@ -299,6 +330,361 @@ TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：
   }
 }
 
+TEST(spawnResult) {  // go 返回 Future：type / await 取回返回值 / 重复 await 同值
+  GoRun g;
+  goRunInit(&g,
+            "var j = go func() { return 7 }()\n"
+            "print(type(j))\n"
+            "print(await j)\n"
+            "print(await j)\n"
+            "print(type(await j))\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "future\n7\n7\nint\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 1, (int32_t)g.vm.sched->spawnCount);
+  }
+  goRunFree(&g);
+}
+
+TEST(spawnCalleeKinds) {  // thunk 复用 OP_CALL 全部分支：类实例化 / native / 生成器（体不执行，协程即结果）
+  GoRun g;
+  goRunInit(&g,
+            "class Point {\n"
+            "    var x, y\n"
+            "\n"
+            "    func __init__(x, y) {\n"
+            "        this.x = x\n"
+            "        this.y = y\n"
+            "    }\n"
+            "}\n"
+            "var p = await go Point(2, 3)\n"
+            "print(p.x + p.y)\n"
+            "var q = go print(\"from goroutine\")\n"
+            "await q\n"
+            "func* nums() {\n"
+            "    print(\"body ran\")\n"
+            "    yield 1\n"
+            "}\n"
+            "var c = await go nums()\n"
+            "print(next(c))\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "5\nfrom goroutine\nbody ran\n1\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 3, (int32_t)g.vm.sched->spawnCount);
+  }
+  goRunFree(&g);
+}
+
+TEST(spawnStorm) {  // 100 × go：各自算各自的结果再 await 汇总（不依赖共享写）
+  GoRun g;
+  goRunInit(&g,
+            "var jobs = []\n"
+            "for i in range(100) {\n"
+            "    jobs.append(go func() { return i * i }())\n"
+            "}\n"
+            "var total = 0\n"
+            "for j in jobs {\n"
+            "    total += await j\n"
+            "}\n"
+            "print(total)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "328350\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 100, (int32_t)g.vm.sched->spawnCount);
+  }
+  goRunFree(&g);
+}
+
+TEST(droppedFutureSurvivesGc) {  // 弃置的 Future 仍是其 G 的 root：MS_GC_STRESS 投毒 + 最小 young 下子 G 照常完成
+  setEnv("MS_GC_STRESS", "1");
+  setEnv("MS_GC_YOUNG_KB", "4");
+  setEnv("MS_BG_WAIT_MS", "30000");
+  GoRun g;
+  goRunInit(&g,
+            "func work(n) {\n"
+            "    var s = \"\"\n"
+            "    for i in range(n) {\n"
+            "        s = \"${i}\"\n"
+            "    }\n"
+            "    return len(s)\n"
+            "}\n"
+            "for k in range(10) {\n"
+            "    go work(1000)\n"
+            "}\n"
+            "print(\"spawned\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "spawned\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 11, msSchedCountState(g.vm.sched, MS_G_DEAD));  // 主 G + 10 子 G 全部跑完（收尾等待内）
+  }
+  setEnv("MS_GC_STRESS", "");
+  setEnv("MS_GC_YOUNG_KB", "");
+  setEnv("MS_BG_WAIT_MS", "");
+  goRunFree(&g);
+}
+
+// 无限循环的后台 G（收尾截止用例脚本）
+static const char* kSpinSrc =
+    "go func() {\n"
+    "    var n = 0\n"
+    "    while true {\n"
+    "        n += 1\n"
+    "    }\n"
+    "}()\n"
+    "print(\"main done\")\n";
+
+TEST(bgWaitDeadline) {  // MS_BG_WAIT_MS=200 + 无限循环子 G：msVmRun 于截止后返回；未设时主 G 结束即返回
+  setEnv("MS_BG_WAIT_MS", "200");
+  GoRun g;
+  goRunInit(&g, kSpinSrc);
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    const ms_i64 t0 = platTimeMonotonicMs();
+    msVmRun(&g.vm, &g.c);
+    const ms_i64 dt = platTimeMonotonicMs() - t0;
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "main done\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT(ctx, dt >= 180);  // 宽松下界：截止前不返回（挂死由 ctest TIMEOUT 兜底）
+  }
+  setEnv("MS_BG_WAIT_MS", "");
+  goRunFree(&g);
+  GoRun g2;
+  goRunInit(&g2, kSpinSrc);
+  EXPECT(ctx, g2.ok);
+  if (g2.ok) {
+    msVmRun(&g2.vm, &g2.c);
+    char* out = goOut(&g2);
+    EXPECT_STREQ(ctx, "main done\n", out);
+    free(out);
+    EXPECT(ctx, !g2.vm.hasError);
+    // 未设 MS_BG_WAIT_MS：主 G 结束即退出，子 G 未完成（仍 RUNNABLE——别的 worker 可能已窃取并跑过一个时间片，故不断言让出计数）
+    EXPECT_EQ(ctx, 1, msSchedCountState(g2.vm.sched, MS_G_RUNNABLE));
+  }
+  goRunFree(&g2);
+}
+
+TEST(bgWaitEarlyReturn) {  // MS_BG_WAIT_MS=5000 + 短命子 G：后台 G 全部结束后远早于截止返回
+  setEnv("MS_BG_WAIT_MS", "5000");
+  GoRun g;
+  goRunInit(&g,
+            "for k in range(5) {\n"
+            "    go func() {\n"
+            "        var s = 0\n"
+            "        for i in range(100) {\n"
+            "            s += i\n"
+            "        }\n"
+            "    }()\n"
+            "}\n"
+            "print(\"main done\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    const ms_i64 t0 = platTimeMonotonicMs();
+    msVmRun(&g.vm, &g.c);
+    const ms_i64 dt = platTimeMonotonicMs() - t0;
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "main done\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT(ctx, dt < 4000);
+    EXPECT_EQ(ctx, 6, msSchedCountState(g.vm.sched, MS_G_DEAD));
+  }
+  setEnv("MS_BG_WAIT_MS", "");
+  goRunFree(&g);
+}
+
+TEST(awaitNonFuture) {  // await 非 Future 值直接返回该值（08 §4 容错）
+  GoRun g;
+  goRunInit(&g, "print(await 42)\nprint(await \"hi\")\nvar x = await nil\nprint(x is nil)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "42\nhi\ntrue\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+
+TEST(uncaughtIsolated) {  // G 内 uncaught：仅终止该 G——traceback 经钩子打印、Future FAILED、主 G 不受影响
+  setEnv("MS_BG_WAIT_MS", "30000");
+  GoRun g;
+  goRunInit(&g, "var j = go func() { throw ValueError(\"boom\") }()\nprint(\"main continues\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "main continues\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);  // 主 G 无错：后台异常不传播
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "ValueError: boom") != NULL);
+    EXPECT(ctx, strstr(trace, "Traceback (most recent call last):") != NULL);
+    EXPECT(ctx, strstr(trace, "at go (t.ms:1)") != NULL);  // thunk 尾帧 = spawn 点
+    free(trace);
+    MsValue v;
+    EXPECT(ctx, globalOf(&g.vm, "j", &v) && msIsFuture(&v));
+    if (msIsFuture(&v)) {
+      EXPECT_EQ(ctx, MS_FUT_FAILED, ((MsObjFuture*)v.as.obj)->state);  // C 层轮询 Future 终态
+      EXPECT(ctx, msIsInstance(&((MsObjFuture*)v.as.obj)->err));
+    }
+  }
+  setEnv("MS_BG_WAIT_MS", "");
+  goRunFree(&g);
+}
+
+TEST(failedFutureReraise) {  // Future FAILED：await 时重抛同一异常，外层 catch 可捕获；主 G 存活
+  GoRun g;
+  goRunInit(&g,
+            "var j = go func() { throw ValueError(\"boom\") }()\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught: ${e}\")\n"
+            "}\n"
+            "print(\"still alive\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught: ValueError: boom\nstill alive\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "ValueError: boom") != NULL);  // 子 G 死亡时已打印一次
+    free(trace);
+  }
+  goRunFree(&g);
+}
+
+TEST(errorsIsolatedBetweenGs) {  // 两 G 各自 raise / 捕获互不串扰（错误槽按 G 换入换出）
+  GoRun g;
+  goRunInit(&g,
+            "var j = go func() {\n"
+            "    try {\n"
+            "        throw ValueError(\"inner\")\n"
+            "    } catch e {\n"
+            "        return str(e)\n"
+            "    }\n"
+            "}()\n"
+            "try {\n"
+            "    throw TypeError(\"outer\")\n"
+            "} catch e {\n"
+            "    print(\"outer: ${e}\")\n"
+            "}\n"
+            "print(await j)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "outer: TypeError: outer\nValueError: inner\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+
+TEST(childArityErrorFails) {  // 实参错误在子 G 内以 ArgumentError 失败（thunk 走既有 OP_CALL 装配）
+  GoRun g;
+  goRunInit(&g,
+            "func f(a, b) {\n"
+            "    return a + b\n"
+            "}\n"
+            "var j = go f(1)\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught: ${e}\")\n"
+            "}\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught: ArgumentError: f() expects at least 2 argument(s), got 1\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "ArgumentError: f() expects at least 2 argument(s), got 1") != NULL);
+    free(trace);
+  }
+  goRunFree(&g);
+}
+
+TEST(preemptInterleave) {  // 两热循环 G（各自写己方计数、中点读对方）对方进度 > 0——让出生效（缺省 worker 数：含子 G 被窃走后"在途"的路径）
+  GoRun g;
+  goRunInit(&g,
+            "var a = 0\n"
+            "var b = 0\n"
+            "var aSawB = -1\n"
+            "var bSawA = -1\n"
+            "var j = go func() {\n"
+            "    for i in range(200000) {\n"
+            "        b += 1\n"
+            "        if b == 100000 {\n"
+            "            bSawA = a\n"
+            "        }\n"
+            "    }\n"
+            "}()\n"
+            "for i in range(200000) {\n"
+            "    a += 1\n"
+            "    if a == 100000 {\n"
+            "        aSawB = b\n"
+            "    }\n"
+            "}\n"
+            "await j\n"
+            "print(a, b, aSawB > 0, bSawA > 0)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "200000 200000 true true\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT(ctx, g.vm.sched->yieldCount >= 2);
+  }
+  goRunFree(&g);
+}
+
+TEST(goRequiresCall) {  // go 只作用于调用表达式（go x 编译错）；SPAWN 进入反汇编
+  RunResult r = runSrc("var x = 1\ngo x\n");
+  EXPECT(ctx, !r.compileOk);
+  free(r.out);
+  RunResult r2 = runSrc("func f() {}\ngo f\n");
+  EXPECT(ctx, !r2.compileOk);
+  free(r2.out);
+  AstArena arena;
+  Chunk c;
+  if (compileSrc("func f(a) {\n    return a\n}\nvar j = go f(1)\n", &c, &arena)) {
+    FILE* dis = tmpfile();
+    compilerDisasm(&c, dis);
+    char* text = slurpTmp(dis);
+    EXPECT(ctx, strstr(text, "SPAWN") != NULL);
+    free(text);
+    chunkFree(&c);
+  }
+  astArenaDestroy(&arena);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -313,6 +699,19 @@ int main(int argc, char** argv) {
       yieldPreservesOuterCatch,
       waitChangeTimesOut,
       bytecodeGOnWorkerThread,
+      spawnResult,
+      spawnCalleeKinds,
+      spawnStorm,
+      droppedFutureSurvivesGc,
+      bgWaitDeadline,
+      bgWaitEarlyReturn,
+      awaitNonFuture,
+      uncaughtIsolated,
+      failedFutureReraise,
+      errorsIsolatedBetweenGs,
+      childArityErrorFails,
+      preemptInterleave,
+      goRequiresCall,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

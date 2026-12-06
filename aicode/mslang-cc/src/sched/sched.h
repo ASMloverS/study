@@ -99,6 +99,9 @@ struct MsSched {
   PlatAtomic bgDeadline;     // T029：主 G 结束后的收尾截止（ms，单调钟；< 0 = 未起算）。写者主线程（release），
                              // 读者为持 vmLock 的 worker（acquire）
   PlatMutex vmLock;          // T029 单 mutator 大锁：字节码 G 的 enter / 执行 / leave / GC 枚举 / 错误槽读写只在持锁线程
+  PlatAtomic vmWaiting;    // T029：已取走字节码 G、正阻塞在 vmLock 上的 worker 数（在途 G——取 G 时即置 RUNNING，不计入 RUNNABLE）。
+                            // 持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
+  PlatAtomic vmLockEpoch;  // T029：vmLock 的取锁代际（每次取到锁 +1）。释放者等它变化 = 已有他人取到锁（SRWLock 非 FIFO 的交接保障）
   // ---- T029 统计（vmLock 内写；msSchedStatsLine 读）----
   ms_u64 spawnCount;  // SPAWN 次数
   ms_u64 yieldCount;  // 让出次数

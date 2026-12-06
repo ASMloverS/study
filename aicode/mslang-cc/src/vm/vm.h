@@ -97,7 +97,10 @@ struct MsVM {
   int32_t errLine;
   int32_t safepointBudget;  // CHECK_SAFEPOINT 预算递减（抢占归 T029）
   MsSched* sched;           // T028：调度器（workers/runq/allG；msVmInit 创建、msVmFree 销毁）
-  MsG* g;  // T028：当前 G——活寄存器即本结构 stack/frames/tryStack 等字段（msVmInit 后恒非空 = 主 G）
+  MsG* g;  // T028：当前 G——活寄存器即本结构 stack/frames/tryStack 等字段（msSchedMain 返回后恒非空 = 主 G）
+  // T029：后台 G uncaught 回调——死亡时、该 G 仍换入（VM 错误槽即其错误态）调用；NULL = msVmPrintUncaught 打印到 stderr
+  void (*onUncaught)(MsVM* vm, void* ud);
+  void* hostUd;
 #ifdef MS_VM_STATS
   struct {
     ms_u64 instrs;  // dispatch 指令计数
@@ -115,6 +118,10 @@ void msVmFree(MsVM* vm);
 // 执行模块 chunk 至 RETURN；错误置槽后由调用方打印 + 退出码 1（27 §10）
 // T028：每 VM 恰一次——调度器随之启动一次（msSchedStart 断言 started == 0），主 G 终态 DEAD 后不可再跑
 void msVmRun(MsVM* vm, const Chunk* chunk);
+
+// T029：uncaught traceback 的 VM 层形态（首行错误文本 + Traceback + 各帧 `  at fn (file:line)`；彩色 / 源码行 ^
+// 指示属宿主形态，tools/ms.c 经 vm->onUncaught 自备）。读取当前 G 的错误槽与 curExc 的 trace 字段
+void msVmPrintUncaught(MsVM* vm, FILE* out);
 
 // 值栈压入（GC root 面）：溢出置错误槽（StackOverflowError）返回 false，调用方按需检查；
 // str_methods.c 等方法实现借 VM 栈 root 中间对象（D6 纪律），须在返回前弹净自压部分（pop 保持 VM 内部）
