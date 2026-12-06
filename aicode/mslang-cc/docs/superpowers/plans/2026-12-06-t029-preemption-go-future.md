@@ -1051,7 +1051,7 @@ Expected: 208/208（含 `conformance_21_bc_01..05`、`msc_serialize`——版本
 ```
 
 Run（工程目录）: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
-Expected: 新提交在 `t029-preemption-go-future` 分支上（父 = spec 提交 `3b5e260ed`）。
+Expected: 新提交在 `t029-preemption-go-future` 分支上，其父为分支顶端的文档提交（`git log --oneline -4` 可见其下为计划提交与 spec 提交，均以 📝 开头）。
 ---
 
 ## Task 2: Future 对象、SPAWN（go 入口 thunk）与 await 最小形态
