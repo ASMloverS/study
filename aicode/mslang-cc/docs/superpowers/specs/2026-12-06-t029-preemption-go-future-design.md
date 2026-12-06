@@ -96,15 +96,16 @@ MsSpawnThunk { chunk: Chunk · code[4] · lines[1] }                       （vm
 lock(vmLock) → RUNNING → msGEnter → msVmRunFrames
   frameCount == 0 → 结束: hasError? → 钩子打印 traceback + Future FAILED(curExc) : Future DONE(stack[0])
                     非主 G: 释放 ctx 缓冲与 thunk、future = NULL（即死即收）
-  state == RUNNING → 让出: RUNNABLE + 入 owner 本地 runq 尾
+  state == RUNNING → 让出: RUNNABLE + 入全局 runq 尾（不唤醒）
   state == WAITING → await 挂起: 无事（已在 future->waiters）
   → msGLeave → unlock；结束时 completedCount++ + broadcast
 ```
 
 - 让出点 = CHECK_SAFEPOINT 处理器：`frame->ip = ip` 后 `goto dispatchExit`（无错误）；恢复即重入 `msVmRunFrames`。
 - 挂起点 = OP_AWAIT：`frame->ip = instrOff`（恢复后重执行 AWAIT，对两种终态幂等）。
-- 入队: SPAWN 与让出入 **owner 本地 runq**（不唤醒其他 worker）；waiter 唤醒入完成者本地 runq。其他 worker 仅经窃取
-  参与（完成 broadcast 后的 findWork），正确性由 `vmLock` 与 per-G 状态保证。
+- 入队: SPAWN 与 waiter 唤醒入 owner / 完成者**本地 runq**（不唤醒其他 worker）；**让出的 G 经 `msSchedDefer` 入全局
+  runq 尾且不唤醒**——`findWork` 本地优先，若回本地尾，全局队列里的 G（T032 定时器唤醒等）会被反复让出的热循环
+  G 饿死（Go 同款: 被抢占的 G 入全局队列）。其他 worker 经全局队列 / 窃取参与，正确性由 `vmLock` 与 per-G 状态保证。
 - 时间片计时: 字节码 G 的 enter → leave 计入 `sliceNs / sliceCount`。
 
 ### 3.2 safepoint（`msSchedSafePoint` → `MS_SP_RUN | MS_SP_YIELD | MS_SP_CANCEL`）
@@ -161,10 +162,11 @@ typedef struct MsObjFuture {
 } MsObjFuture;
 
 MsObjFuture* msFutureNew(MsVM* vm, MsFutureKind kind);                     // NULL = OOM（不置槽，调用方收口）
-bool msFutureIs(const MsValue* v);
-void msFutureComplete(MsVM* vm, MsObjFuture* fut, const MsValue* result);  // DONE + 唤醒；调用方持 vmLock
-void msFutureFail(MsVM* vm, MsObjFuture* fut, const MsValue* err);         // FAILED + 唤醒；同上
-bool msFuturePark(MsVM* vm, MsObjFuture* fut);            // 当前 G 入 waiters + WAITING；false = waiters 扩容 OOM
+bool msIsFuture(const MsValue* v);
+void msFutureComplete(MsVM* vm, MsM* m, MsObjFuture* fut, const MsValue* result);  // DONE + 唤醒；调用方持 vmLock
+void msFutureFail(MsVM* vm, MsM* m, MsObjFuture* fut, const MsValue* err);         // FAILED + 唤醒；同上
+void msFuturePark(MsVM* vm, MsObjFuture* fut);            // 当前 G 入 waiters + WAITING（28 §4: 动态数组断言式增长）
+void msSchedDefer(MsSched* s, MsG* g);                    // 让出的 G 入全局 runq 尾（不唤醒）
 bool msFutureCancel(MsVM* vm, const MsValue* v);          // true = 已标记；false = 不可取消或非 Future（后者置 TypeError 槽）
 int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnable=… running=… waiting=… sleeping=…
                                                              //   dead=… runq=… steals=… spawned=… yields=… slice_us=…"
@@ -198,7 +200,7 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `cancelAsyncFutureFalse` | C 建 ASYNC Future → false；DONE → false；非 Future → TypeError 槽 |
 | `bgWaitDeadline` | `MS_BG_WAIT_MS=200` + 无限循环子 G: `msVmRun` ≥ 180ms 返回；未设时 < 100ms 返回 |
 | `bgWaitEarlyReturn` | `MS_BG_WAIT_MS=5000` + 短命子 G: 远早于截止返回、子 G 全部 DEAD |
-| `nestedAwaitRejected` | 模块顶层 PENDING await（import 触发）→ RuntimeError 文案 |
+| fixture `modules/go_await_init` | 模块顶层 PENDING await（import 触发）→ RuntimeError 文案，退出码 1 |
 | `droppedFutureSurvivesGc` | `MS_GC_STRESS=1` + `MS_GC_YOUNG_KB=4`: 弃置 Future 的子 G 照常完成 |
 | `statsLine` | `msSchedStatsLine` 含全部字段；spawn / 让出计数随脚本递增 |
 | `goRequiresCall` | `go x` 编译错；`OP_SPAWN` 反汇编含 argc |
