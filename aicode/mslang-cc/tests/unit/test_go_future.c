@@ -905,11 +905,32 @@ TEST(runtimeGate) {  // runtime 模块仅 MS_RUNTIME_DEBUG 非空时可导入（
   EXPECT_STREQ(ctx, "before\n", off.out);
   free(off.out);
   setEnv("MS_RUNTIME_DEBUG", "1");
-  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\nprint(\"after\")\n");
+  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\n"
+                        "print(len(runtime.goroutineStats()) > 0)\nprint(\"after\")\n");
   EXPECT(ctx, on.compileOk && !on.hasError);
-  EXPECT_STREQ(ctx, "before\nfunction\nafter\n", on.out);
+  EXPECT_STREQ(ctx, "before\nfunction\ntrue\nafter\n", on.out);
   free(on.out);
   setEnv("MS_RUNTIME_DEBUG", "");
+}
+
+TEST(cancelStraightLineCompletes) {  // 协作式取消：直线短代码的子 G 在投递前正常结束（入口检查点只递减预算、不判定）
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  GoRun g;
+  goRunInit(&g,
+            "import \"runtime\"\n"
+            "var j = go func() { return 42 }()\n"
+            "print(runtime.cancel(j))\n"
+            "print(await j)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "true\n42\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  setEnv("MS_RUNTIME_DEBUG", "");
+  goRunFree(&g);
 }
 
 int main(int argc, char** argv) {
@@ -947,6 +968,7 @@ int main(int argc, char** argv) {
       cancelUncaught,
       cancelAsyncFutureFalse,
       runtimeGate,
+      cancelStraightLineCompletes,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

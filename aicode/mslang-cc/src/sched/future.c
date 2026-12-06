@@ -79,6 +79,7 @@ bool msFutureCancel(MsVM* vm, const MsValue* v) {
   if (fut->state != MS_FUT_PENDING || fut->kind != MS_FUT_KIND_GO) {
     return false;  // async Future 取消无效（08 §7）；已完成的 Future 无可取消
   }
+  MS_ASSERT(fut->g != NULL);  // PENDING ∧ GO ⇒ 目标 G 已发布（msVmSpawn 在 Future 面世前赋值）
   platAtomicStore(&fut->g->cancel, 1, memory_order_relaxed);  // 投递点：目标 G 下一预算耗尽的 CHECK_SAFEPOINT
   return true;
 }
