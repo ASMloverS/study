@@ -289,7 +289,8 @@ static bool waitNoRunnable(MsSched* s, int32_t maxMs) {
   return true;
 }
 
-TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：换入时换出活于 VM 的主 G → 运行 → 换出 → DEAD → 完成 broadcast
+TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：换入时换出活于 VM 的主 G → 运行 → 换出 → DEAD →
+                                 // 完成 broadcast
   setEnv("MS_SCHED_WORKERS", "2");
   MsVM vm;
   msVmInit(&vm);
@@ -475,7 +476,8 @@ TEST(bgWaitDeadline) {  // MS_BG_WAIT_MS=200 + 无限循环子 G：msVmRun 于�
     EXPECT_STREQ(ctx, "main done\n", out);
     free(out);
     EXPECT(ctx, !g2.vm.hasError);
-    // 未设 MS_BG_WAIT_MS：主 G 结束即退出，子 G 未完成（仍 RUNNABLE——别的 worker 可能已窃取并跑过一个时间片，故不断言让出计数）
+    // 未设 MS_BG_WAIT_MS：主 G 结束即退出，子 G 未完成（仍 RUNNABLE——别的 worker
+    // 可能已窃取并跑过一个时间片，故不断言让出计数）
     EXPECT_EQ(ctx, 1, msSchedCountState(g2.vm.sched, MS_G_RUNNABLE));
   }
   goRunFree(&g2);
@@ -630,7 +632,8 @@ TEST(childArityErrorFails) {  // 实参错误在子 G 内以 ArgumentError 失�
   goRunFree(&g);
 }
 
-TEST(preemptInterleave) {  // 两热循环 G（各自写己方计数、中点读对方）对方进度 > 0——让出生效（缺省 worker 数：含子 G 被窃走后"在途"的路径）
+TEST(preemptInterleave) {  // 两热循环 G（各自写己方计数、中点读对方）对方进度 > 0——让出生效（缺省 worker 数：含子 G
+                           // 被窃走后"在途"的路径）
   GoRun g;
   goRunInit(&g,
             "var a = 0\n"
@@ -687,7 +690,8 @@ TEST(goRequiresCall) {  // go 只作用于调用表达式（go x 编译错）；
   astArenaDestroy(&arena);
 }
 
-TEST(deadGUpvaluesClosed) {  // 直写槽错误（MRO 冲突，不 unwind）留帧而死的后台 G：开放 upvalue 先闭合再回收栈——闭包仍读到 7
+TEST(deadGUpvaluesClosed) {  // 直写槽错误（MRO 冲突，不 unwind）留帧而死的后台 G：开放 upvalue
+                             // 先闭合再回收栈——闭包仍读到 7
   GoRun g;
   goRunInit(&g,
             "var save = nil\n"
@@ -905,8 +909,9 @@ TEST(runtimeGate) {  // runtime 模块仅 MS_RUNTIME_DEBUG 非空时可导入（
   EXPECT_STREQ(ctx, "before\n", off.out);
   free(off.out);
   setEnv("MS_RUNTIME_DEBUG", "1");
-  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\n"
-                        "print(len(runtime.goroutineStats()) > 0)\nprint(\"after\")\n");
+  RunResult on = runSrc(
+      "print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\n"
+      "print(len(runtime.goroutineStats()) > 0)\nprint(\"after\")\n");
   EXPECT(ctx, on.compileOk && !on.hasError);
   EXPECT_STREQ(ctx, "before\nfunction\ntrue\nafter\n", on.out);
   free(on.out);

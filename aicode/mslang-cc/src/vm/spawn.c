@@ -38,7 +38,7 @@ static void failOom(MsVM* vm) {
 bool msVmSpawn(MsVM* vm, int32_t argc, ms_u8 callFlags, const Chunk* src, int32_t line) {
   MsSched* s = vm->sched;
   MsG* parent = vm->g;
-  const int32_t base = vm->stackTop - argc - 1;  // 父栈窗口 [callee, a1..an]
+  const int32_t base = vm->stackTop - argc - 1;        // 父栈窗口 [callee, a1..an]
   MsObjFuture* fut = msFutureNew(vm, MS_FUT_KIND_GO);  // 分配窗口：窗口值仍在父栈 root
   MsG* child = fut != NULL ? msGNew(s, NULL, NULL) : NULL;
   MsSpawnThunk* thunk = child != NULL ? thunkNew(src, argc, callFlags, line) : NULL;

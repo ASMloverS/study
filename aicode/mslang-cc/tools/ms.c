@@ -272,13 +272,13 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
   int msgLen = s != NULL ? (int)s->byteLen : (int)strlen(vm->errMsg);
   fprintf(stderr, "%s%s:%d:%s %s%.*s%s\n", blue, path, vm->errLine > 0 ? vm->errLine : 0, reset, red,
           msgLen, msg, reset);
-  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配。病态角落（"trace" 从未入表）下走
+  MsObjString* tn =
+      msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配。病态角落（"trace" 从未入表）下走
   // 分配 miss 路径——实例经 curExc 根槽在 intern 之后重取（同 errors.c 缺省打印），不持裸指针跨越分配窗口
   MsValue tv;
-  MsObjList* trace = tn != NULL && msShapeFieldGet((const MsObjInstance*)vm->curExc.as.obj, tn, &tv) &&
-                              msIsList(&tv)
-                          ? (MsObjList*)tv.as.obj
-                          : NULL;
+  MsObjList* trace = tn != NULL && msShapeFieldGet((const MsObjInstance*)vm->curExc.as.obj, tn, &tv) && msIsList(&tv)
+                         ? (MsObjList*)tv.as.obj
+                         : NULL;
   if (trace == NULL) {
     return;
   }

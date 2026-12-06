@@ -11,8 +11,8 @@
 #include "sched/future.h"
 #include "vm/call.h"
 
-// 后台 G（go 产生，带 Future）结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本 G，
-// 退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
+// 后台 G（go 产生，带 Future）结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本
+// G， 退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
 static void finishBytecodeG(MsVM* vm, MsG* g) {
   if (g->future == NULL) {
     return;  // 主 G：uncaught 的物化与打印属宿主，不得在此改写其错误槽
@@ -64,7 +64,8 @@ static bool runBytecodeG(MsM* m, MsG* g) {
   s->sliceNs += (ms_u64)(platTimeMonotonicNs() - t0);
   s->sliceCount++;
   if (finished && g != s->mainG && vm->openUpvalues != NULL) {
-    msVmCloseUpvalues(vm, vm->stack);  // 直写槽错误不 unwind 而留帧：先闭合其全部开放 upvalue（值留 closed），才可回收栈缓冲
+    msVmCloseUpvalues(
+        vm, vm->stack);  // 直写槽错误不 unwind 而留帧：先闭合其全部开放 upvalue（值留 closed），才可回收栈缓冲
   }
   msGLeave(vm);
   if (finished && g != s->mainG) {
@@ -72,7 +73,7 @@ static bool runBytecodeG(MsM* m, MsG* g) {
     free(g->ctx.stack);
     free(g->ctx.frames);
     free(g->ctx.tryStack);
-    free(g->thunk);  // 单块 calloc；chunk.code 自指体内
+    free(g->thunk);                      // 单块 calloc；chunk.code 自指体内
     memset(&g->ctx, 0, sizeof(g->ctx));  // DEAD G 仍留在 allG 被 root 枚举：指针置 NULL 的同时计数必须归零
     g->thunk = NULL;
     g->future = NULL;  // Future 存活性自此只由脚本引用决定

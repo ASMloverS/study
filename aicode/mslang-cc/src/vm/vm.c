@@ -115,7 +115,7 @@ void msVmInit(MsVM* vm) {
   gcSetMarkFn(MS_OBJ_UPVALUE, msObjUpvalueMarkChildren);  // T018：开放栈槽/闭合值
   gcSetMarkFn(MS_OBJ_COROUTINE, msObjCoroutineMarkChildren);  // T019：闭包/挂起栈/重联表 upvalue
   gcSetFreeFn(MS_OBJ_COROUTINE, msObjCoroutineFreeData);      // stack 与 links 数组随对象释放
-  msFutureInit();  // T029：Future 对象 mark / free（进程级表，幂等）
+  msFutureInit();                                       // T029：Future 对象 mark / free（进程级表，幂等）
   gcSetMarkFn(MS_OBJ_MODULE, msObjModuleMarkChildren);  // T024：name/file/ns（对象本体永久代 + 注册表 root）
   msModuleRegistryInit(vm);  // T024：注册表（calloc；零 GC 基线不受扰）
   vm->openUpvalues = NULL;  // 开放链空（捕获归 Task 4）
@@ -651,7 +651,8 @@ static bool msVmRaiseUnwind(MsVM* vm, int32_t entry, int32_t errLine, int32_t* o
 void msVmRunFrames(MsVM* vm) {
   vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
   // T029：最外层的 entry 恒为 G 的基底帧——让出后重入时 frameCount 可能 > 1，若以当前 frameCount 为 entry，
-  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer 被跳过）
+  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer
+  // 被跳过）
   const int32_t entry = vm->g->runDepth == 1 ? 1 : vm->frameCount;  // 嵌套层：弹出即收口（msVmCallValue）
   MsFrame* frame = &vm->frames[vm->frameCount - 1];
   const Chunk* chunk = frame->chunk;
@@ -813,8 +814,8 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_UNPACK_STAR);
   SET_HANDLER(OP_FORMAT_STRING);
   SET_HANDLER(OP_CHECK_SAFEPOINT);
-  SET_HANDLER(OP_SPAWN);   // T029：go 表达式（返回 Future）
-  SET_HANDLER(OP_AWAIT);   // T029：await 最小形态（join）
+  SET_HANDLER(OP_SPAWN);         // T029：go 表达式（返回 Future）
+  SET_HANDLER(OP_AWAIT);         // T029：await 最小形态（join）
   SET_HANDLER(OP_PUSH_TRY);  // T023：try 记录栈（compileTry 发射）
   SET_HANDLER(OP_PUSH_FINALLY);  // T023：finallyEntry 修订（Task 6 发射方）
   SET_HANDLER(OP_POP_TRY);

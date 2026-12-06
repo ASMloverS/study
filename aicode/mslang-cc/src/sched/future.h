@@ -17,8 +17,8 @@ typedef enum MsFutureKind { MS_FUT_KIND_GO, MS_FUT_KIND_ASYNC } MsFutureKind;
 
 typedef struct MsObjFuture {
   MsObj head;
-  ms_u8 state;  // MsFutureState
-  ms_u8 kind;   // MsFutureKind
+  ms_u8 state;     // MsFutureState
+  ms_u8 kind;      // MsFutureKind
   MsValue result;  // DONE: 目标 G 的返回值
   MsValue err;     // FAILED: 未捕获的异常实例
   MsG* g;          // GO: 目标 G（state 离开 PENDING 后不再解引用）

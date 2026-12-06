@@ -114,7 +114,7 @@ void msSchedInit(MsVM* vm) {
   platMutexInit(&s->vmLock);  // T029
   platAtomicInit(&s->stealCount, 0);
   platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算
-  platAtomicInit(&s->vmWaiting, 0);  // T029：无在途 G
+  platAtomicInit(&s->vmWaiting, 0);    // T029：无在途 G
   platAtomicInit(&s->vmLockEpoch, 0);  // T029：取锁代际
   s->backgroundWaitMs = msBackgroundWaitMs();
   s->workers = calloc((size_t)s->workerCount, sizeof(MsM));
@@ -174,8 +174,9 @@ MsG* msGNew(MsSched* s, MsGFn fn, void* arg) {
   g->stackMaxBytes = s->stackMaxBytes;
   platAtomicInit(&g->cancel, 0);  // T029
   g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错误"基线（同 msVmInit）——首次换入得到的才是干净槽
-  g->ctx.safepointBudget = MS_SAFEPOINT_BUDGET;  // T029：新 G 以满预算起步（同主 G）——首个判定点在约一个预算周期之后，
-                                                 // 刚 spawn 即被取消的 G 其 CancelledError 落在函数体入 try 之后的循环检查点
+  g->ctx.safepointBudget =
+      MS_SAFEPOINT_BUDGET;  // T029：新 G 以满预算起步（同主 G）——首个判定点在约一个预算周期之后，
+                            // 刚 spawn 即被取消的 G 其 CancelledError 落在函数体入 try 之后的循环检查点
   platMutexLock(&s->mu);
   g->id = s->nextGId++;
   g->nextAll = s->allG;
@@ -465,9 +466,7 @@ int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
 }
 
 // 让出判定（stop 与 RUNNABLE 同在 mu 内：一次加锁）
-static bool yieldWantedLocked(const MsSched* s) {
-  return s->stop || hasRunnableLocked(s);
-}
+static bool yieldWantedLocked(const MsSched* s) { return s->stop || hasRunnableLocked(s); }
 
 // CHECK_SAFEPOINT 统一入口（预算耗尽时调用，spec §3.2）。调用方为持 vmLock 的 mutator
 MsSafePoint msSchedSafePoint(MsVM* vm) {
