@@ -811,6 +811,107 @@ TEST(abandonedGeneratorSurvives) {  // 子 G 上创建的生成器在子 G 留�
   goRunFree(&g);
 }
 
+TEST(cancelCaught) {  // runtime.cancel：目标 G 在 try 内的检查点收到 CancelledError（可捕获）；完成后 cancel 返回 false
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  GoRun g;
+  goRunInit(&g,
+            "import \"runtime\"\n"
+            "var j = go func() {\n"
+            "    try {\n"
+            "        var n = 0\n"
+            "        while true {\n"
+            "            n += 1\n"
+            "        }\n"
+            "        return \"not reached\"\n"
+            "    } catch e {\n"
+            "        return \"cancelled: ${e}\"\n"
+            "    }\n"
+            "}()\n"
+            "print(runtime.cancel(j))\n"
+            "await j\n"
+            "print(await j)\n"
+            "print(runtime.cancel(j))\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "true\ncancelled: CancelledError: goroutine cancelled\nfalse\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  setEnv("MS_RUNTIME_DEBUG", "");
+  goRunFree(&g);
+}
+
+TEST(cancelUncaught) {  // 未捕获的取消：Future FAILED(CancelledError)，主 G await 重抛可捕获
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  GoRun g;
+  goRunInit(&g,
+            "import \"runtime\"\n"
+            "var j = go func() {\n"
+            "    var n = 0\n"
+            "    while true {\n"
+            "        n += 1\n"
+            "    }\n"
+            "}()\n"
+            "print(runtime.cancel(j))\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"main caught: ${e}\")\n"
+            "}\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "true\nmain caught: CancelledError: goroutine cancelled\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "CancelledError: goroutine cancelled") != NULL);
+    free(trace);
+  }
+  setEnv("MS_RUNTIME_DEBUG", "");
+  goRunFree(&g);
+}
+
+TEST(cancelAsyncFutureFalse) {  // cancel：async Future → false；已完成的 go-Future → false；非 Future → TypeError 槽
+  MsVM vm;
+  msVmInit(&vm);
+  MsObjFuture* asyncFut = msFutureNew(&vm, MS_FUT_KIND_ASYNC);
+  MsValue av = msValueObj(&asyncFut->head);
+  EXPECT(ctx, msVmPush(&vm, av));  // GC root（分配 / 完成路径可触发回收）
+  EXPECT(ctx, !msFutureCancel(&vm, &av));
+  EXPECT(ctx, !vm.hasError);
+  MsObjFuture* doneFut = msFutureNew(&vm, MS_FUT_KIND_GO);
+  MsValue dv = msValueObj(&doneFut->head);
+  EXPECT(ctx, msVmPush(&vm, dv));
+  MsValue one = msValueInt(1);
+  msFutureComplete(&vm, &vm.sched->workers[0], doneFut, &one);
+  EXPECT(ctx, !msFutureCancel(&vm, &dv));
+  MsValue notFut = msValueInt(3);
+  EXPECT(ctx, !msFutureCancel(&vm, &notFut));
+  EXPECT(ctx, vm.hasError && strncmp(vm.errMsg, "TypeError: cancel() expects a Future", 36) == 0);
+  vm.hasError = false;
+  msVmFree(&vm);
+}
+
+TEST(runtimeGate) {  // runtime 模块仅 MS_RUNTIME_DEBUG 非空时可导入（对外模块归 T036）
+  setEnv("MS_RUNTIME_DEBUG", "");
+  RunResult off = runSrc("print(\"before\")\nimport \"runtime\"\nprint(\"after\")\n");
+  EXPECT(ctx, off.compileOk && off.hasError);
+  EXPECT(ctx, strstr(off.err, "ImportError: module not found: runtime") != NULL);
+  EXPECT_STREQ(ctx, "before\n", off.out);
+  free(off.out);
+  setEnv("MS_RUNTIME_DEBUG", "1");
+  RunResult on = runSrc("print(\"before\")\nimport \"runtime\"\nprint(type(runtime.goroutineStats))\nprint(\"after\")\n");
+  EXPECT(ctx, on.compileOk && !on.hasError);
+  EXPECT_STREQ(ctx, "before\nfunction\nafter\n", on.out);
+  free(on.out);
+  setEnv("MS_RUNTIME_DEBUG", "");
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -842,6 +943,10 @@ int main(int argc, char** argv) {
       spawnSpread,
       nestedSpawn,
       abandonedGeneratorSurvives,
+      cancelCaught,
+      cancelUncaught,
+      cancelAsyncFutureFalse,
+      runtimeGate,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

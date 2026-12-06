@@ -1,9 +1,11 @@
-// Future 对象实现（T029）：完成 / 挂起 + GC mark / free
+// Future 对象实现（T029）：完成 / 挂起 / 取消 + GC mark / free
 #include "sched/future.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "gc/gc.h"
+#include "vm/errors.h"
 
 static void futureMark(MsVM* vm, MsObj* obj) {  // D6 纪律：children 标记经注册表分派
   MsObjFuture* f = (MsObjFuture*)obj;
@@ -65,4 +67,18 @@ void msFuturePark(MsVM* vm, MsObjFuture* fut) {
   MS_ASSERT(fut->state == MS_FUT_PENDING);
   MS_ARRAY_PUSH(fut->waiters, fut->waiterCount, fut->waiterCap, vm->g);
   msGSetState(vm->sched, vm->g, MS_G_WAITING);
+}
+
+bool msFutureCancel(MsVM* vm, const MsValue* v) {
+  if (!msIsFuture(v)) {
+    snprintf(vm->errMsg, sizeof(vm->errMsg), "TypeError: cancel() expects a Future, got %s", msValueTypeName(v));
+    msVmRaiseFromSlot(vm, -1);  // native 无行号语境：调用方有指令偏移者自行覆写
+    return false;
+  }
+  MsObjFuture* fut = (MsObjFuture*)v->as.obj;
+  if (fut->state != MS_FUT_PENDING || fut->kind != MS_FUT_KIND_GO) {
+    return false;  // async Future 取消无效（08 §7）；已完成的 Future 无可取消
+  }
+  platAtomicStore(&fut->g->cancel, 1, memory_order_relaxed);  // 投递点：目标 G 下一预算耗尽的 CHECK_SAFEPOINT
+  return true;
 }

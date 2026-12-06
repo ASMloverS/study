@@ -35,8 +35,6 @@
 #include "vm/ic.h"
 #include "vm/spawn.h"
 
-#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 预算（Debug MSVC ≈ 1ms 量级；耗尽时求值一次让出 / 取消判定，T029）
-
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
 static void boundMark(MsVM* vm, MsObj* obj) {
   MsObjBoundMethod* b = (MsObjBoundMethod*)obj;

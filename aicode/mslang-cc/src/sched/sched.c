@@ -174,6 +174,8 @@ MsG* msGNew(MsSched* s, MsGFn fn, void* arg) {
   g->stackMaxBytes = s->stackMaxBytes;
   platAtomicInit(&g->cancel, 0);  // T029
   g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错误"基线（同 msVmInit）——首次换入得到的才是干净槽
+  g->ctx.safepointBudget = MS_SAFEPOINT_BUDGET;  // T029：新 G 以满预算起步（同主 G）——首个判定点在约一个预算周期之后，
+                                                 // 刚 spawn 即被取消的 G 其 CancelledError 落在函数体入 try 之后的循环检查点
   platMutexLock(&s->mu);
   g->id = s->nextGId++;
   g->nextAll = s->allG;

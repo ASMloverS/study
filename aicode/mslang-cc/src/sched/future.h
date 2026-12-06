@@ -37,5 +37,8 @@ void msFutureComplete(MsVM* vm, MsM* m, MsObjFuture* fut, const MsValue* result)
 void msFutureFail(MsVM* vm, MsM* m, MsObjFuture* fut, const MsValue* err);
 // 当前 G 挂起等 fut：入 waiters + RUNNING → WAITING（恢复后重执行 AWAIT）
 void msFuturePark(MsVM* vm, MsObjFuture* fut);
+// 取消（08 §7）：PENDING 的 go-Future → 目标 G 在其下一预算耗尽的检查点抛 CancelledError，返回 true；
+// async Future / 已完成 → false；非 Future → 错误槽置 TypeError 并返回 false
+bool msFutureCancel(MsVM* vm, const MsValue* v);
 
 #endif  // INCLUDE_MS_SCHED_FUTURE_H_
