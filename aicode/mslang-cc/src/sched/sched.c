@@ -456,6 +456,7 @@ static int32_t waitChange(MsM* m, int32_t seenCompleted, int32_t limitMs) {
 int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) { return waitChange(m, seenCompleted, -1); }
 
 int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  MS_ASSERT(limitMs >= 0);  // 负值会落入无限等待分支——契约错误在此显形而非挂死
   return waitChange(m, seenCompleted, limitMs);
 }
 
