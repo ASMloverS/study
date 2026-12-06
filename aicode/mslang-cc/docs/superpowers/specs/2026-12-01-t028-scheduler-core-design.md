@@ -218,7 +218,7 @@ fixtures `tests/fixtures/sched/`（跑器侧文件随行）:
 
 回归门禁: 三配置（缺省、`MS_SCHED_WORKERS=1`、`MS_SCHED_WORKERS=2` + `MS_GC_YOUNG_KB=4`）各 207/207；收尾 `--clean-first` 全新构建；
 本机 clang `-Wall -Wextra -Werror -Wshadow` 零告警（computed-goto 分发形态）；格式门禁见 §8；
-ASan 由 CI `asan` 预设给出（本机 Windows 不支持，与 T027 口径一致如实记录）。
+ASan + UBSan 本机实测全量 207/207（clang 18.1.8 GNU 前端 + MSVC ABI，静态运行库；仓库 `asan` 预设限非 Windows，需手工配置——见任务记录验证口径）。
 
 ## 8. 风险与已知限制
 
@@ -236,7 +236,7 @@ ASan 由 CI `asan` 预设给出（本机 Windows 不支持，与 T027 口径一�
 - 假 G 不进入 VM: 多 worker 路径只验证调度器自身（runq/窃取/park/stop），不验证并发执行字节码——后者需 per-worker 活寄存器（T029）。
 - 原生 `args` 悬垂残留（裁决 8）: 原生内 push > 64 槽仍可触发；既有 201 项测试为网，彻底修复随 T033 C API 签名评估。
 - `usage error` 仍退出 1（`27-toolchain.md` §10 表为 4）——既有偏差；T028 只把 "cannot read file" 对齐为 4、把 2 让给死锁（裁决 18）。
-- ASan: 本机 Windows 不支持 sanitizer 构建；由 CI `asan` 预设（ubuntu）给出。
+- ASan: 本机实测通过（见任务记录验证口径）。`asan` 预设限非 Windows；Windows 上以 `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DMS_SANITIZERS=ON` 手工配置（`CMakeLists.txt` 已含静态 CRT 处理）。首轮暴露并修复 T027 测试 `test_gc_mark.c` 的一处 use-after-free（释放块后再读其地址）。
 - 死锁退出码 2 的 `ms.c` 接线在 T028 无 .ms 用例可触达（无可等待事件源），仅 C 单测覆盖判定函数。
 - 格式门禁（CI `format` 作业口径 `clang-format --dry-run --Werror`，基线 `f0e51cdf0`）: 6 个新文件零违规；18 个既有文件中 17 个不高于基线；
   `vm.c` 2583 → 2623（+40）为 `OPCODE` 分发区的度量伪影——clang-format 看不穿 `OPCODE(x) {` 宏，要求整个分发区（连带其后的
