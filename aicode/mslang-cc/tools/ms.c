@@ -309,6 +309,16 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
   printSourceCaret(src, throwLine > 0 ? throwLine : (vm->errLine > 0 ? vm->errLine : 0), color);
 }
 
+// T029：后台 goroutine uncaught（07 §3：仅终止该 G）——宿主形态复用 printUncaught（彩色 + 源码行 ^）。
+// 回调时该 G 仍换入 VM（VM 错误槽即其错误态）；path / src 取入口脚本（runScript 落定的文件静态量）
+static const char* g_entryPath = NULL;
+static const char* g_entrySrc = NULL;
+
+static void onGoroutineUncaught(MsVM* vm, void* ud) {
+  (void)ud;
+  printUncaught(vm, g_entryPath, g_entrySrc);
+}
+
 // run（T011 接入执行）：前端 + 编译 + VM；诊断 stderr；编译错 3、运行时错误 1（27 §10）
 static int runScript(const char* path, bool trace) {
   size_t len = 0;
@@ -333,6 +343,9 @@ static int runScript(const char* path, bool trace) {
       MsVM vm;
       msVmInit(&vm);
       vm.trace = trace ? stdout : NULL;
+      vm.onUncaught = onGoroutineUncaught;  // T029：后台 G uncaught 走宿主 traceback 形态
+      g_entryPath = path;
+      g_entrySrc = src;
       msVmRun(&vm, &chunk);
       if (vm.hasError) {
         if (!msIsNil(&vm.curExc) && msIsInstance(&vm.curExc)) {
