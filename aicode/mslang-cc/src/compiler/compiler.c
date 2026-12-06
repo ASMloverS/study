@@ -1765,7 +1765,7 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
       proto->upvalDescs[i].index = (ms_u8)inner.upvals[i].index;
     }
   }
-  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6；生成器每次恢复同样经此）
+  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6）；生成器恢复自保存的 ip 续跑、不重经此处（其抢占由循环头 / CALL 前检查点覆盖）
   if (body != NULL) {
     for (int32_t i = 0; i < body->as.list.count; i++) {
       compileStmt(&inner, body->as.list.items[i]);

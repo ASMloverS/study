@@ -427,19 +427,36 @@ void msSchedPark(MsM* m) {  // 24 §4 (4)：无活则条件变量休眠；谓词
   platMutexUnlock(&s->mu);
 }
 
-// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）；返回当前 completedCount
-int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
+// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）/（limitMs ≥ 0 时）超时；
+// 返回当前 completedCount。限时变体供收尾截止使用：他 worker 上长跑或"截止让出 → 全局重入队 → 再取走"弹跳的 G
+// 不发出任何状态变化信号（defer 不唤醒、只有 DEAD 才 broadcast），无限等待会错过截止
+static int32_t waitChange(MsM* m, int32_t seenCompleted, int32_t limitMs) {
   MsSched* s = m->sched;
+  const ms_i64 wakeAt = limitMs >= 0 ? platTimeMonotonicMs() + limitMs : -1;
   platMutexLock(&s->mu);
   while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
-    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出
-                         // mu
-    platCondWait(&s->cond, &s->mu);
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；判定 / 计数 / 等待勿移出 mu
+    if (wakeAt >= 0) {
+      const ms_i64 now = platTimeMonotonicMs();
+      if (now >= wakeAt) {
+        s->sleepingCount--;
+        break;
+      }
+      platCondTimedWait(&s->cond, &s->mu, (uint32_t)(wakeAt - now));
+    } else {
+      platCondWait(&s->cond, &s->mu);
+    }
     s->sleepingCount--;
   }
   const int32_t completed = s->completedCount;
   platMutexUnlock(&s->mu);
   return completed;
+}
+
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) { return waitChange(m, seenCompleted, -1); }
+
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  return waitChange(m, seenCompleted, limitMs);
 }
 
 // 让出判定（stop 与 RUNNABLE 同在 mu 内：一次加锁）

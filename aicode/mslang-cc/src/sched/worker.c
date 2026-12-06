@@ -120,6 +120,17 @@ static bool mainGDead(MsSched* s) {
   return dead;
 }
 
+// 除主 G 外正在运行的 G 数（他 worker 上在途的时间片）: 退出策略据区分"已无可运行"与"有 G 正在别处跑"
+static int32_t runningBackground(MsSched* s) {
+  platMutexLock(&s->mu);
+  int32_t n = 0;
+  for (MsG* g = s->allG; g != NULL; g = g->nextAll) {
+    n += g != s->mainG && g->state == MS_G_RUNNING ? 1 : 0;
+  }
+  platMutexUnlock(&s->mu);
+  return n;
+}
+
 // 主 G 换回 VM（spec 裁决 4）：让出 / 在其他 worker 上结束的主 G 由本线程换回——宿主 run 后读错误槽 / stackCap 不变
 static void restoreMainG(MsVM* vm) {
   MsSched* s = vm->sched;
@@ -130,9 +141,24 @@ static void restoreMainG(MsVM* vm) {
   platMutexUnlock(&s->vmLock);
 }
 
+// 死锁报错（08 §9；退出码 2 由 ms.c 按 sched->deadlock 路由）。错误槽属于当前 G: 持 vmLock 换回主 G 后在临界区内写——
+// 不依赖"死锁成立 ⇒ 此刻无人持 vmLock"的论证
+static void failDeadlock(MsVM* vm) {
+  MsSched* s = vm->sched;
+  platMutexLock(&s->vmLock);
+  if (vm->g != s->mainG) {
+    msGEnter(vm, s->mainG);
+  }
+  snprintf(vm->errMsg, sizeof(vm->errMsg), "DeadlockError: all goroutines are asleep");
+  vm->errLine = -1;
+  vm->hasError = true;
+  s->deadlock = true;
+  platMutexUnlock(&s->vmLock);
+}
+
 // 主线程入口（worker 0）：start → 主 G 直接运行（首次不入 runq）→ 退出策略循环 → stop → 换回主 G。
-// 退出策略（24 §4）：主 G DEAD 且（backgroundWaitMs ≤ 0 ∨ 无 RUNNABLE ∨ 已过收尾截止）→ 退出；
-// T029：截止自主 G 结束起算，运行中的 G 在下一检查点让出（msSchedSafePoint 读 bgDeadline）
+// 退出策略（24 §4）：主 G DEAD 且 backgroundWaitMs ≤ 0 → 立即退出；否则至多等到收尾截止——后台 G 全部结束
+// （无可运行且无在途）则提前返回。等待带时限：在途 G 可能不发任何状态变化信号（见 sched.c waitChange 注释）
 void msSchedMain(MsVM* vm) {
   MsSched* s = vm->sched;
   MsM* m = &s->workers[0];
@@ -141,31 +167,33 @@ void msSchedMain(MsVM* vm) {
   int32_t seen = 0;  // 已观测的 completedCount：msSchedWaitChange 据此判定有无新完成的 G
   bool deadlineArmed = false;
   while (!msSchedStopping(s)) {
+    int32_t waitMs = -1;  // 本轮取不到 G 时的等待上限；-1 = 无限（仅主 G 结束后的收尾窗口有限时）
     if (mainGDead(s)) {
       if (s->backgroundWaitMs <= 0) {
         break;
       }
+      const ms_i64 now = platTimeMonotonicMs();
       if (!deadlineArmed) {
-        platAtomicStore(&s->bgDeadline, platTimeMonotonicMs() + s->backgroundWaitMs, memory_order_release);
+        platAtomicStore(&s->bgDeadline, now + s->backgroundWaitMs, memory_order_release);
         deadlineArmed = true;
       }
       const ms_i64 deadline = platAtomicLoad(&s->bgDeadline, memory_order_acquire);
-      if (!msSchedHasRunnable(s) || platTimeMonotonicMs() >= deadline) {
-        break;
+      if (now >= deadline) {
+        break;  // 收尾截止已过：仍在跑的后台 G 弃置（其 worker 在下一检查点因 stop 让出，msSchedStop 的 join 收口）
       }
+      if (!msSchedHasRunnable(s) && runningBackground(s) == 0) {
+        break;  // 后台 G 全部结束（T028 语义：全员等待的后台 G 不等）
+      }
+      waitMs = (int32_t)(deadline - now);
     }
     MsG* g = msSchedFindWork(m);
     if (g == NULL) {
-      if (msSchedDeadlocked(s)) {  // 08 §9：退出码 2 由 ms.c 按 sched->deadlock 路由（T028 接线）
-        restoreMainG(vm);  // 错误槽属于当前 G：先换回主 G 再报，否则被换回覆盖
-        snprintf(vm->errMsg, sizeof(vm->errMsg), "DeadlockError: all goroutines are asleep");
-        vm->errLine = -1;
-        vm->hasError = true;
-        s->deadlock = true;
+      if (msSchedDeadlocked(s)) {
+        failDeadlock(vm);
         break;
       }
       // 不可改用 msSchedPark：其谓词忽略 G 完成——后台 G 结束后主循环将睡死，退出策略 / 死锁判定不再被评估
-      seen = msSchedWaitChange(m, seen);
+      seen = waitMs >= 0 ? msSchedWaitChangeMs(m, seen, waitMs) : msSchedWaitChange(m, seen);
       continue;
     }
     msWorkerRun(m, g);

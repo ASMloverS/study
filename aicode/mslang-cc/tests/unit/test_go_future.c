@@ -4,9 +4,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "obj/obj_map.h"
 #include "plat/plat_time.h"
 #include "sched/sched.h"
+#include "sched/stack.h"
 #include "test_harness.h"
+#include "vm/ic.h"
 
 static void setEnv(const char* k, const char* v) {
 #ifdef _MSC_VER
@@ -197,6 +200,105 @@ TEST(statsLine) {  // goroutineStats 一行：各状态计数 / runq 深度 / �
   goRunFree(&g);
 }
 
+TEST(yieldPreservesOuterCatch) {  // 函数深处让出后重入：异常 unwind 不被重入深度截断——外层帧的 catch 仍生效
+  setEnv("MS_SCHED_WORKERS", "1");
+  GoRun g;
+  goRunInit(&g,
+            "func inner() {\n"
+            "    var n = 0\n"
+            "    for i in range(200000) {\n"
+            "        n += i\n"
+            "    }\n"
+            "    throw ValueError(\"deep\")\n"
+            "}\n"
+            "func outer() {\n"
+            "    try {\n"
+            "        inner()\n"
+            "    } catch e {\n"
+            "        print(\"outer caught: ${e}\")\n"
+            "    }\n"
+            "}\n"
+            "outer()\n"
+            "print(\"main done\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    Say say = {g.out, ""};  // RUNNABLE 的假 G：令主 G 在 inner 的循环里（帧深 3）让出一次
+    msSchedEnqueue(g.vm.sched, msGNew(g.vm.sched, sayFn, &say));
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "outer caught: ValueError: deep\nmain done\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT(ctx, g.vm.sched->yieldCount >= 1);
+  }
+  setEnv("MS_SCHED_WORKERS", "");
+  goRunFree(&g);
+}
+
+TEST(waitChangeTimesOut) {  // msSchedWaitChangeMs：无状态变化时于时限附近返回——收尾截止不依赖任何信号
+  MsVM vm;
+  msVmInit(&vm);
+  const ms_i64 t0 = platTimeMonotonicMs();
+  const int32_t seen = msSchedWaitChangeMs(&vm.sched->workers[0], 0, 60);
+  const ms_i64 dt = platTimeMonotonicMs() - t0;
+  EXPECT_EQ(ctx, 0, seen);
+  EXPECT(ctx, dt >= 50 && dt < 5000);  // 宽松上界：只防"提前返回 / 永不返回"
+  msVmFree(&vm);
+}
+
+// 等 RUNNABLE 归零（墙钟上限 maxMs）：先等 worker 取走 G 这一"稳定事实"，再等条件变量
+static bool waitNoRunnable(MsSched* s, int32_t maxMs) {
+  const ms_i64 deadline = platTimeMonotonicMs() + maxMs;
+  while (msSchedHasRunnable(s)) {
+    if (platTimeMonotonicMs() >= deadline) {
+      return false;
+    }
+    platThreadSleepMs(1);
+  }
+  return true;
+}
+
+TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：换入时换出活于 VM 的主 G → 运行 → 换出 → DEAD → 完成 broadcast
+  setEnv("MS_SCHED_WORKERS", "2");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  FILE* out = tmpfile();  // MSVC：声明即初始化形（同 goRunInit）
+  vm.out = out;
+  Chunk c;
+  AstArena arena;
+  const bool ok = compileSrc("var t = 0\nfor i in range(3000) {\n    t += i\n}\nprint(t)\n", &c, &arena);
+  if (ok) {
+    MsObjMap* ns = msObjMapNewPerm(&vm);  // bg 的全局表（vm.globals 尚未建；print 走内置回查）
+    chunkBindNs(&c, ns);
+    MsG* bg = msGNew(s, NULL, NULL);
+    msGEnter(&vm, bg);  // 主 G 换出；bg 栈首次分配
+    MsFrame frame = {&c, 0, 0, NULL, msIcBlockFor(&vm, &c), NULL};
+    EXPECT(ctx, msGFramePush(&vm, frame));
+    for (int32_t i = 0; i < c.localCount; i++) {
+      EXPECT(ctx, msVmPush(&vm, msValueNil()));  // 帧局部区（同 msVmRun 的模块帧装配）
+    }
+    msGLeave(&vm);
+    msGEnter(&vm, s->mainG);  // 主 G 重新活于 VM（T028 契约：run 前恒非空）
+    msSchedStart(s);
+    msSchedEnqueue(s, bg);  // 全局 runq + 唤醒 worker 1：只有它会取走 bg（本线程不参与 findWork）
+    EXPECT(ctx, waitNoRunnable(s, 5000));  // 先等 worker 1 取走 bg，否则 waitChange 见 RUNNABLE 不睡直接返回
+    const int32_t seen = msSchedWaitChange(&s->workers[0], 0);  // 本线程扮演主循环：睡到 bg 完成
+    EXPECT_EQ(ctx, 1, seen);
+    EXPECT(ctx, vm.g == NULL);  // worker 1 换出 bg 后 vm->g == NULL（换回主 G 是 msSchedMain 的事）
+    msSchedStop(s);
+  }
+  char* text = slurpTmp(out);
+  EXPECT_STREQ(ctx, "4498500\n", text);  // Σ 0..2999
+  free(text);
+  msVmFree(&vm);  // 先于 chunkFree：IC 注册表的标记面在 msVmFree 前仍引用 chunk（vm/ic.h 契约）
+  if (ok) {
+    chunkFree(&c);
+    astArenaDestroy(&arena);
+  }
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -208,6 +310,9 @@ int main(int argc, char** argv) {
       deadlineForcesYield,
       bgWaitEnv,
       statsLine,
+      yieldPreservesOuterCatch,
+      waitChangeTimesOut,
+      bytecodeGOnWorkerThread,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

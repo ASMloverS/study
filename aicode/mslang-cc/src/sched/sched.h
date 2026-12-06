@@ -144,6 +144,8 @@ MsG* msSchedFindWork(MsM* m);      // 本地 → 全局 → 窃取 → [netpoll 
 void msSchedPark(MsM* m);          // 条件变量休眠直至 stop 或有 RUNNABLE
 int32_t msSchedWaitChange(
     MsM* m, int32_t seenCompleted);  // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成；返回当前 completedCount
+// 限时变体（收尾截止）：limitMs ≥ 0 时至多等到时限——他 worker 上长跑 / 让出弹跳的 G 不发任何状态变化信号，无限等待会错过截止
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs);
 // 判定 / 观测
 bool msSchedHasRunnable(MsSched* s);
 bool msSchedDeadlocked(MsSched* s);  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SLEEPING ∧ eventsPending == 0

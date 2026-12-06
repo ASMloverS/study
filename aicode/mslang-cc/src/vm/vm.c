@@ -646,7 +646,10 @@ static bool msVmRaiseUnwind(MsVM* vm, int32_t entry, int32_t errLine, int32_t* o
 
 // 可重入 dispatch 核心（T018，21 §6）：执行至当前入口帧 RETURN 弹出；OP_CALL 帧切换经 msVmSetupCall
 void msVmRunFrames(MsVM* vm) {
-  const int32_t entry = vm->frameCount;  // 入口帧序：弹出即收口（嵌套执行 msVmCallValue 归 Task 5）
+  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
+  // T029：最外层的 entry 恒为 G 的基底帧——让出后重入时 frameCount 可能 > 1，若以当前 frameCount 为 entry，
+  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer 被跳过）
+  const int32_t entry = vm->g->runDepth == 1 ? 1 : vm->frameCount;  // 嵌套层：弹出即收口（msVmCallValue）
   MsFrame* frame = &vm->frames[vm->frameCount - 1];
   const Chunk* chunk = frame->chunk;
   const ms_u8* code = chunk->code;
@@ -657,7 +660,6 @@ void msVmRunFrames(MsVM* vm) {
   ms_u8 op = OP_NOP;
   bool unwResumed_ = false;          // T023：unwind-resume 共享结果（宏展开面——函数级声明控栈帧体积）
   int32_t unwIp_ = 0, unwTop_ = 0;   // T023：resume 点回带（同上）
-  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
 
 // T023：错误槽已置位时的统一 unwind-resume（raise 后调用）：捕获命中 → 刷新帧缓存续跑；
 // 否则直落 dispatchExit 收口（resume 时 stackTop = catch 基线 + 异常值，窗口内脏值已弃）。
