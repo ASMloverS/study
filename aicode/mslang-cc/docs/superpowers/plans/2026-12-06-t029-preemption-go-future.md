@@ -1694,9 +1694,10 @@ TEST(bgWaitEarlyReturn) {  // MS_BG_WAIT_MS=5000 + 短命子 G：后台 G 全部
 #include "vm/ic.h"
 ```
 
-替换为
+替换为（`obj/obj_class.h` 供 `uncaughtIsolated` 的 `msIsInstance`）
 
 ```c
+#include "obj/obj_class.h"
 #include "obj/obj_map.h"
 #include "obj/obj_string.h"
 #include "plat/plat_time.h"
@@ -1920,7 +1921,7 @@ TEST(childArityErrorFails) {  // 实参错误在子 G 内以 ArgumentError 失�
   goRunFree(&g);
 }
 
-TEST(preemptInterleave) {  // 两热循环 G（各自写己方计数、中点读对方）对方进度 > 0——时间片让出生效（单 mutator 白盒断言）
+TEST(preemptInterleave) {  // 两热循环 G（各自写己方计数、中点读对方）对方进度 > 0——让出生效（缺省 worker 数：含子 G 被窃走后"在途"的路径）
   GoRun g;
   goRunInit(&g,
             "var a = 0\n"
@@ -2293,9 +2294,10 @@ bool msVmSpawn(MsVM* vm, int32_t argc, ms_u8 callFlags, const Chunk* src, int32_
       }
 ```
 
-- [ ] **Step 2.5: `src/sched/worker.c`——结束收尾与即死即收**（4 处编辑）
+- [ ] **Step 2.5: `src/sched/worker.c`——结束收尾、即死即收（在 vmLock 内）、在途计数**（6 处编辑）
 
-(a) include——在 `#include "plat/plat_time.h"` 之后插入 `#include "sched/future.h"`。
+(a) include——`#include "plat/plat_time.h"` 之前插入 `#include "obj/obj_class.h"`（`msIsInstance`），之后插入 `#include "sched/future.h"`；
+标准库块（`#include <stdlib.h>` 之后）插入 `#include <string.h>`（`memset`）。
 
 (b) `runBytecodeG` 之前插入（**只管带 Future 的后台 G**——主 G 的 uncaught 报告属宿主: `msVmRun` 返回后读错误槽，`ms.c` 还按
 `errMsg` 前缀 `SyntaxError:` 路由退出码 3；若在此把主 G 的 nil-curExc 直写槽错误物化为异常实例，`errMsg` 会被改写而破坏该路由）:
@@ -2344,24 +2346,72 @@ static void finishBytecodeG(MsVM* vm, MsG* g) {
     finishBytecodeG(vm, g);
   } else if (g->state == MS_G_RUNNING) {  // MS_G_WAITING（await 挂起，已在 future->waiters）不入队
 ```
-(d) `msWorkerRun`——在 `  msGSetState(s, g, MS_G_DEAD);` 之后插入
+(d) `runBytecodeG` 尾部——将
 
 ```c
-  if (g->fn == NULL && g != s->mainG) {  // T029 即死即收（T028 遗留 (c)）：主 G 保留——宿主 run 后读 stackCap
+  msGLeave(vm);
+  platMutexUnlock(&s->vmLock);
+  return finished;
+```
+
+替换为（**回收须在 `vmLock` 临界区内**——`msSchedMarkRoots` 无锁遍历 `allG`（含 DEAD G），其"ctx 写入同在 vmLock 内"的前提不可破；
+原稿把回收放在 `msWorkerRun` 的锁外且只置空指针不清计数，DEAD G 留在 `allG` 被 root 枚举时 `gcMarkValueRange(NULL, 1)` 解引用 NULL）:
+
+```c
+  msGLeave(vm);
+  if (finished && g != s->mainG) {
+    // T029 即死即收（T028 遗留 (c)）：非主 G 的缓冲与 thunk 随结束释放；主 G 保留（宿主 run 后读 stackCap）
     free(g->ctx.stack);
     free(g->ctx.frames);
     free(g->ctx.tryStack);
     free(g->thunk);  // 单块 calloc；chunk.code 自指体内
-    g->ctx.stack = NULL;
-    g->ctx.frames = NULL;
-    g->ctx.tryStack = NULL;
+    memset(&g->ctx, 0, sizeof(g->ctx));  // DEAD G 仍留在 allG 被 root 枚举：指针置 NULL 的同时计数必须归零
     g->thunk = NULL;
     g->future = NULL;  // Future 存活性自此只由脚本引用决定
   }
+  platMutexUnlock(&s->vmLock);
+  return finished;
 ```
 
 并把文件头第 2 行注释 `// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / 结束收口` 改为
 `// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / await 挂起 / 结束三态收口`。
+
+(e) **在途计数**（多 worker 抢占的修正: 被窃走的 G 在取 `vmLock` **之前**就被 `msWorkerRun` 置为 RUNNING，持有者的让出判定只看
+RUNNABLE → 持有者整个循环不让出、在途 G 饿死——`preemptInterleave` 在缺省 worker 数下 ≈90% 失败）。改法: worker 在等 `vmLock` 前
+自增 `vmWaiting`、取到锁后自减；持有者在检查点见其 > 0 即让出（轮到自己时对方同样让出）。
+
+- `src/sched/sched.h` `MsSched`——在 `  PlatMutex vmLock;  // T029 单 mutator 大锁：…` 行之后插入
+
+```c
+  PlatAtomic vmWaiting;    // T029：已取走字节码 G、正阻塞在 vmLock 上的 worker 数（在途 G——取 G 时即置 RUNNING，不计入 RUNNABLE）。
+                            // 持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
+```
+
+- `src/sched/sched.c` `msSchedInit`——在 `  platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算` 之后插入
+  `  platAtomicInit(&s->vmWaiting, 0);  // T029：无在途 G`
+- `src/sched/sched.c` `msSchedSafePoint`——在 `  platMutexLock(&s->mu);`（`yieldWantedLocked` 之前）插入
+
+```c
+  if (platAtomicLoad(&s->vmWaiting, memory_order_acquire) > 0) {
+    return MS_SP_YIELD;  // 在途 G（已置 RUNNING、正等 vmLock）不计入 RUNNABLE——不让出它就永远轮不到
+  }
+```
+
+- `src/sched/worker.c` `runBytecodeG` 开头——将
+
+```c
+  platMutexLock(&s->vmLock);  // T029 单 mutator：同一时刻至多一个 worker 执行字节码
+  const ms_i64 t0 = platTimeMonotonicNs();
+```
+
+替换为
+
+```c
+  platAtomicAdd(&s->vmWaiting, 1, memory_order_acq_rel);  // 在途：令 vmLock 持有者在下一检查点让出
+  platMutexLock(&s->vmLock);  // T029 单 mutator：同一时刻至多一个 worker 执行字节码
+  platAtomicAdd(&s->vmWaiting, -1, memory_order_acq_rel);
+  const ms_i64 t0 = platTimeMonotonicNs();  // 时间片自取到锁起算（不含等待）
+```
 
 - [ ] **Step 2.6: uncaught 回调面——`src/vm/vm.h`（钩子字段 + 声明）、`src/vm/vm.c`（初始化）、`src/vm/errors.c`（缺省打印）**
 
@@ -2535,7 +2585,8 @@ void msVmPrintUncaught(MsVM* vm, FILE* out) {
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure`
 Expected: 构建零告警；22 用例全过。排查提示: `spawnResult` 若输出 `future` 后挂起——查 `OP_AWAIT` 挂起是否让主 G 入 waiters 且
 `msFutureComplete` 唤醒入 runq；`spawnStorm` 若结果 ≠ 328350——查循环变量 `i` 是否被闭包按轮捕获（`emitIterTargetClose`）；
-`uncaughtIsolated` 的 traceback 缺 `at go (t.ms:1)`——查 thunk 的 name / file / 行号表。
+`uncaughtIsolated` 的 traceback 缺 `at go (t.ms:1)`——查 thunk 的 name / file / 行号表；`preemptInterleave` 若输出 `false true` 且让出计数为 0——
+查在途计数 `vmWaiting`（Step 2.5 (e)）：子 G 被别的 worker 窃走后处于在途（RUNNING、等 vmLock），持有者必须据此让出。
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 208/208。
@@ -3112,6 +3163,8 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
 - **最外层 `entry` 恒为 G 基底帧**（评审跟进）: 让出后重入时 `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过）。
 - **收尾截止限时等待 + 感知在途 G**（评审跟进）: 后台 G 被别的 worker 窃取后可能不发任何信号地"截止让出 → 重入队"弹跳；主循环收尾窗口内用 `msSchedWaitChangeMs` 限时等待，退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途后台 G"；死锁报错在 `vmLock` 临界区内写。
+- **在途 G 计入让出判定**（实现期发现）: worker 取走字节码 G 时即置 RUNNING、随后才取 `vmLock`；持有者只看 RUNNABLE 则被窃走的 G 饿死——`MsSched.vmWaiting`（等锁前自增、取锁后自减）> 0 即让出。
+- **即死即收在 `vmLock` 临界区内并 `memset` 清零 ctx**（实现期发现）: `msSchedMarkRoots` 无锁遍历含 DEAD 的 `allG`，ctx 的写入必须同在锁内且"指针 NULL ⇒ 计数 0"。
 
 与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）。
 ```
@@ -3155,7 +3208,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 | `failedFutureReraise` | FAILED Future：await 重抛可捕获 |
 | `errorsIsolatedBetweenGs` | 两 G 各自 raise / 捕获互不串扰 |
 | `childArityErrorFails` | 实参错误在子 G 内以 ArgumentError 失败 |
-| `preemptInterleave` | 两热循环 G 中点互见对方进度 > 0（单 mutator 白盒断言） |
+| `preemptInterleave` | 两热循环 G 中点互见对方进度 > 0（缺省 worker 数——含子 G 被窃走后"在途"的路径） |
 | `goRequiresCall` | `go x` 编译错；SPAWN 进入反汇编 |
 | `cancelCaught` | 目标 G 在 try 内捕获 CancelledError；完成后 cancel 返回 false |
 | `cancelUncaught` | 未捕获取消 → FAILED(CancelledError)，主 G await 重抛可捕获 |

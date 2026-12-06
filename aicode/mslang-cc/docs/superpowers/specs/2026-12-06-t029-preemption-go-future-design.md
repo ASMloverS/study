@@ -71,6 +71,13 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
 - **（20）收尾截止须限时等待并感知在途 G**（实现期发现）: 主 G 结束的 broadcast 唤醒空闲 worker 窃取后台 G；截止过后该 G 在别的
   线程上"让出 → 全局重入队 → 再取走"弹跳而不发任何信号。主循环在收尾窗口内用 `msSchedWaitChangeMs`（`platCondTimedWait`）限时等待，
   退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途（RUNNING）后台 G"；死锁报错在 `vmLock` 临界区内写。
+- **（21）在途 G 计入让出判定**（实现期发现）: worker 取走字节码 G 时即置 RUNNING（T028 语义，park 谓词依赖"RUNNABLE = 已入队与在途
+  一视同仁"），随后才取 `vmLock`；持有者若只看 RUNNABLE，被窃走到途的 G 永远轮不到（缺省 worker 数下 `preemptInterleave` ≈90% 失败）。
+  修法: `MsSched.vmWaiting`——worker 等锁前自增、取锁后自减，持有者在检查点见其 > 0 即让出。落选: "取到锁才置 RUNNING"（在途期间空闲
+  worker 的 park 谓词恒真 → 自旋）。
+- **（22）即死即收在 `vmLock` 临界区内**（实现期发现）: `msSchedMarkRoots` 无锁遍历 `allG`（含 DEAD G），以"ctx 写入同在 vmLock 内"为
+  前提；回收须在 `runBytecodeG` 的 `msGLeave` 之后、解锁之前完成，且 `memset` 清零整个 ctx（DEAD G 仍在 `allG`: 指针置 NULL 的同时
+  计数须归零，否则 root 枚举解引用 NULL）。
 
 明确不做: channel / select（T030）、async fn 与 Future 完整消费链（T031）、runtime 公开模块（T036）、唤醒式取消、
 timers / netpoller（T032）、多 mutator 真并行（后续任务）。
@@ -80,7 +87,7 @@ timers / netpoller（T032）、多 mutator 真并行（后续任务）。
 ```
 MsGCtx     += hasError · errMsg[240] · errLine · curExc · callDepth     （裁决 2）
 MsG        += future: MsObjFuture*（GC root）· thunk: MsSpawnThunk* · runDepth · cancel: PlatAtomic
-MsSched    += vmLock: PlatMutex · bgDeadline: PlatAtomic（ms；-1 = 未起算）
+MsSched    += vmLock: PlatMutex · vmWaiting: PlatAtomic（在途 worker 数）· bgDeadline: PlatAtomic（ms；-1 = 未起算）
             · spawnCount / yieldCount / sliceCount / sliceNs（统计；vmLock 下写）
 MsVM       += onUncaught(vm, ud) · hostUd
 MsObjFuture { head · state · kind · result · err · g: MsG* · waiters: MsG** + count/cap }
@@ -106,12 +113,12 @@ MsSpawnThunk { chunk: Chunk · code[4] · lines[1] }                       （vm
 ### 3.1 worker 运行一个 G（`msWorkerRun`，字节码 G）
 
 ```
-lock(vmLock) → RUNNING → msGEnter → msVmRunFrames
+vmWaiting++ → lock(vmLock) → vmWaiting-- → RUNNING → msGEnter → msVmRunFrames
   frameCount == 0 ∨ 错误槽已置 → 结束: hasError? → 钩子打印 traceback + Future FAILED(curExc) : Future DONE(stack[0])
-                    非主 G: 释放 ctx 缓冲与 thunk、future = NULL（即死即收）；主 G 不经收尾（裁决 18）
+                    非主 G: 释放 ctx 缓冲与 thunk、memset ctx、future = NULL（即死即收）；主 G 不经收尾（裁决 18）
   state == RUNNING → 让出: RUNNABLE + 入全局 runq 尾（不唤醒）
   state == WAITING → await 挂起: 无事（已在 future->waiters）
-  → msGLeave → unlock；结束时 completedCount++ + broadcast
+  → msGLeave →［结束的非主 G 在此回收，仍在 vmLock 内——裁决 22］→ unlock；结束时 completedCount++ + broadcast
 ```
 
 - 让出点 = CHECK_SAFEPOINT 处理器：`frame->ip = ip` 后 `goto dispatchExit`（无错误）；恢复即重入 `msVmRunFrames`。
@@ -127,6 +134,7 @@ lock(vmLock) → RUNNING → msGEnter → msVmRunFrames
 cancel 标记置位 → 清标记，CANCEL（处理器以 RUNTIME_ERROR 抛 CancelledError 并 unwind；任何 runDepth）
 runDepth != 1  → RUN（嵌套层不可让出）
 backgroundWaitMs > 0 ∧ bgDeadline ≥ 0 ∧ now ≥ bgDeadline → YIELD（收尾截止）
+vmWaiting > 0（有 worker 已取走 G、正等 vmLock）→ YIELD（裁决 21）
 stop ∨ 存在 RUNNABLE 的 G → YIELD；否则 RUN
 ```
 
@@ -204,7 +212,7 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `perGErrorSlots` | 两 G 各自 raise / 捕获互不串扰；parked G 的 curExc 跨 GC 保活 |
 | `spawnResult` | `go func(){…}()` 返回值经 await 取回；`type()` = future；重复 await 同值 |
 | `spawnStorm` | 100 × go 各自累加后汇总 = 338350（确定性） |
-| `preemptInterleave` | 两热循环 G（各自写己方计数、中点读对方）: 对方进度 > 0；让出计数 > 0（单 mutator 语义下的白盒断言） |
+| `preemptInterleave` | 两热循环 G（各自写己方计数、中点读对方）: 对方进度 > 0；让出计数 > 0（缺省 worker 数，含在途路径——裁决 21） |
 | `awaitNonFuture` | `await 42` → 42 |
 | `uncaughtIsolated` | G 内 throw: 钩子捕获 traceback 含 "ValueError: boom" / "Traceback"；主 G 续跑、`hasError == false` |
 | `failedFutureReraise` | try { await 失败 Future } catch 得异常文本；C 层经 globals 轮询 `state == FAILED` |
