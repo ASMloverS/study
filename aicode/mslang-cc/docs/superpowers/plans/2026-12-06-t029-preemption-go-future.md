@@ -3041,6 +3041,81 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
 
 ---
 
+## Task 3b: Task 3 质量评审跟进——宿主打印的根槽重取与色彩探测缓存的原子化
+
+**Files:**
+- Modify: `tools/ms.c`（`printUncaught` 一处）、`src/plat/plat_term.c`（缓存原子化）
+
+**背景（Task 3 质量评审，结论"可合并"; 以下为两处一行级的加固）:**
+1. `printUncaught` 持裸 `inst` 跨越 `msInternBytes`（T023 既有写法）: 安全性依赖"异常实例到达打印前 `trace` 已入 intern 表"
+   的不变式；病态角落（raise 时值栈溢出致 `trace` 从未入表）下 intern 走分配 miss 路径，minor GC 可移动实例，
+   `msShapeFieldGet(inst, …)` 即读旧址。Task 3 让该函数多了一个 worker 线程上的调用点（钩子）。VM 层缺省打印
+   （`errors.c` 的 `msVmPrintUncaught`）已是正确写法: intern 之后从 `vm->curExc` 根槽重取——对齐之。
+2. `msPlatColorsEnabled` 的静态缓存 `probed` / `cached` 是无同步的惰性初始化；本任务后它首次可从 worker 线程被调用
+   （钩子内）。`ms.exe` 里实际不可达并发（钩子互相被 `vmLock` 串行化、宿主调用发生在 worker join 之后），但函数无线程安全契约
+   （28 §7: 共享可变状态必须注明保护）。
+
+- [ ] **Step 3b.1: 两处加固**（两处编辑，均为既有行为的等价改写）
+
+(a) `tools/ms.c` `printUncaught`——将
+
+```c
+  MsObjInstance* inst = (MsObjInstance*)vm->curExc.as.obj;
+  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配
+  MsValue tv;
+  MsObjList* trace =
+      tn != NULL && msShapeFieldGet(inst, tn, &tv) && msIsList(&tv) ? (MsObjList*)tv.as.obj : NULL;
+```
+
+替换为
+
+```c
+  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配。病态角落（"trace" 从未入表）下走
+  // 分配 miss 路径——实例经 curExc 根槽在 intern 之后重取（同 errors.c 缺省打印），不持裸指针跨越分配窗口
+  MsValue tv;
+  MsObjList* trace = tn != NULL && msShapeFieldGet((const MsObjInstance*)vm->curExc.as.obj, tn, &tv) &&
+                              msIsList(&tv)
+                          ? (MsObjList*)tv.as.obj
+                          : NULL;
+```
+
+(b) `src/plat/plat_term.c`——include 块（`#include <stdlib.h>` 之后）插入 `#include "plat/plat_atomic.h"`；将整个
+`msPlatColorsEnabled` 函数替换为
+
+```c
+bool msPlatColorsEnabled(void) {
+  // 进程级缓存: 0 = 未探测，1 = 关，2 = 开。首次调用可来自 worker 线程（T029：后台 G 的 traceback 钩子）——
+  // 探测结果 release 写入、acquire 读取；并发首调时各线程各探测一次（幂等无害），读者不会见到撕裂的中间态
+  static PlatAtomic cached = {0};
+  const ms_i64 seen = platAtomicLoad(&cached, memory_order_acquire);
+  if (seen != 0) {
+    return seen == 2;
+  }
+  const ms_i64 result = probeColors() ? 2 : 1;
+  platAtomicStore(&cached, result, memory_order_release);
+  return result == 2;
+}
+```
+
+并把 `src/plat/plat_term.h` 的声明注释改为 `// 进程级缓存（首次调用探测；线程安全——结果原子发布，并发首调各探测一次）`。
+
+若 `static PlatAtomic cached = {0};` 在 MSVC `/experimental:c11atomics` 下无法编译或告警，停下报告实际诊断，不要自行换方案。
+
+- [ ] **Step 3b.2: 验证 + 提交**
+
+Run: `cmake --build build`（零告警），然后 `ctest --test-dir build --output-on-failure` → 214/214；
+`ctest --test-dir build -R "^(fixture_go_|fixture_modules_go_await|exceptions|go_future)" --repeat until-fail:20 --output-on-failure` → 0 失败。
+
+提交信息:
+
+```text
+🐛 fix(tools): re-fetch the exception from its root slot in printUncaught and make the color probe cache atomic
+```
+
+Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
+
+---
+
 ## Task 4: cancel 与 runtime 调试模块
 
 **Files:**
@@ -3544,6 +3619,8 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (k) **Future settle 不发信号**，依赖"settle 只发生在目标 G 死亡路径 ⇒ `msWorkerRun` 随后 broadcast"这一不变式（`future.c` 已注明）——T031 的 `.then` / 回调链若引入非死亡的 settle 路径，必须自带唤醒。
 - (l) **`OP_SPAWN` 布局变更未再 bump `MS_COMPILER_VERSION`**: 版本 2 为本分支引入，无"版本 2 但不含 SPAWN/AWAIT"的已发布产物；"新编译器产物 + 旧二进制"的前向不兼容不在版本号拦截范围。
 - (m) **匿名函数帧在 traceback 里函数名为空**（`at  (file:line)`）: T023 既有行为（匿名 chunk 的 `nameLen == 0`），非 T029 引入；go 入口 thunk 帧则显示为 `at go (file:line)`。可作为后续打磨项（`<anonymous>` 占位）。
+- (n) **traceback 的源码行 `^` 指示假定错误发生在入口文件**（T023 遗留的单文件假设）: 被导入模块里的错误会按"入口源码 × 最内层帧行号"打印错位的源码行（如 `modules/go_await_init` 指向入口文件第 3 行）。
+- (o) **T031 引入函数级 await 后的 traceback 扇出**: ruling 10 下每一层失败 Future 都打印一份完整 traceback——语义正确，届时复核用户体验（同一底层错误 N 份 trace）。
 ```
 
 - [ ] **Step 5.7: 提交文档**
