@@ -446,7 +446,7 @@ int32_t msBackgroundWaitMs(void);
 
 ```c
   platAtomicInit(&g->cancel, 0);  // T029
-  g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错"基线（同 msVmInit）——首次换入得到的才是干净槽
+  g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错误"基线（同 msVmInit）——首次换入得到的才是干净槽
 ```
 
 (e) `msGEnter`——将

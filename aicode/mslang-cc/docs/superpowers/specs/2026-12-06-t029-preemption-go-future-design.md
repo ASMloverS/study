@@ -28,7 +28,8 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
 - **（4）主 G 不再"永不换出"**: 让出 / 挂起 / 结束均换出；`msSchedMain` 返回前换回主 G（`vm->g == mainG`），
   宿主 run 后读 `vm.hasError / errMsg / stackCap` 的行为不变。主 G 可被其他 worker 经窃取接续（GIL 保证正确）。
 - **（5）CHECK_SAFEPOINT 发射点**: 函数入口、循环头（for 三式 / for-in / while / 推导式；每轮一次，`continue`
-  路径必经）、`CALL` / `CALL_METHOD` 之前。既有 `gcSafepoint`（反向 JMP / FOR_ITER）位置不动。
+  路径必经）、脚本层调用表达式的 `CALL` / `CALL_METHOD` 之前（编译器生成的推导式 `append` / `add` 调用紧随循环头检查点，
+  不重复发射）。既有 `gcSafepoint`（反向 JMP / FOR_ITER）位置不动。
 - **（6）让出条件**: 预算（`MS_SAFEPOINT_BUDGET` = 1000）耗尽 ∧（其他 G RUNNABLE ∨ 停机 ∨ 后台收尾截止已过）∧
   `runDepth == 1`。单 G 时零让出——既有 207 项语义不变。嵌套执行层（原生回调 / 模块 init / 生成器恢复 / `__init__`）
   内的热循环不可抢占，返回最外层后再生效（嵌套 C 栈无法安全回卷）。
