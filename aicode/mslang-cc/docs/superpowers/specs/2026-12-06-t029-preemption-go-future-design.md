@@ -56,8 +56,14 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   runq 深度 / 窃取 / spawn / 让出 / 平均时间片 µs）——即 DoD"预算粒度 ~1ms（统计口径）"的证据。
 - **（15）T028 遗留 (c) 即死即收**: 非主 G 结束即释放栈 / 帧 / try 缓冲与 thunk（主 G 保留——宿主读 `stackCap`）；
   DEAD G 结构体仍留 `allG`（T028 计数类单测依赖）。
-- **（16）版本与快照**: `MS_COMPILER_VERSION` 1 → 2（SPAWN 操作数变更，T025"改指令编码必须 bump"）；5 个 `.bc`
-  快照重生；conformance `05-func-await-toplevel` 期望由"编译错 3"改为"运行错 1 + `undefined name 'f'`"。
+- **（16）版本与快照**: `MS_COMPILER_VERSION` 1 → 2（SPAWN 操作数变更，T025"改指令编码必须 bump"）；`.bc` 快照重跑
+  （实际仅含函数与调用的 `21-bc-05` 变化）；`test_compiler_basic.c` 精确指令序列断言与 `trace_dump.out` 金样随插桩同步（严格度不变）；
+  conformance `05-func-await-toplevel` 期望由"编译错 3"改为"运行错 1 + `undefined name 'f'`"。
+- **（17）G 的结束判定 = 入口帧弹出 ∨ 错误槽已置**（实现期发现）: 直写槽错误（`OP_INHERIT_INIT` 的 SyntaxError 等）只置
+  `hasError`、不 unwind 而留帧返回——若按"帧未弹尽"误判为让出，会入队 → 取走 → PRE_DISPATCH 见错即退 → 再入队而死循环；
+  让出 / 挂起路径经 PRE_DISPATCH 把关必无错误，故"带错误返回"恒为结束（T028 `msWorkerRun` 无条件置 DEAD 的语义保持）。
+- **（18）结束收尾只管带 Future 的后台 G**: 主 G 的 uncaught 物化与打印属宿主（`msVmRun` 返回后读错误槽；`ms.c` 按 `errMsg`
+  前缀 `SyntaxError:` 路由退出码 3）——worker 侧不得改写主 G 的错误槽。
 
 明确不做: channel / select（T030）、async fn 与 Future 完整消费链（T031）、runtime 公开模块（T036）、唤醒式取消、
 timers / netpoller（T032）、多 mutator 真并行（后续任务）。
@@ -94,8 +100,8 @@ MsSpawnThunk { chunk: Chunk · code[4] · lines[1] }                       （vm
 
 ```
 lock(vmLock) → RUNNING → msGEnter → msVmRunFrames
-  frameCount == 0 → 结束: hasError? → 钩子打印 traceback + Future FAILED(curExc) : Future DONE(stack[0])
-                    非主 G: 释放 ctx 缓冲与 thunk、future = NULL（即死即收）
+  frameCount == 0 ∨ 错误槽已置 → 结束: hasError? → 钩子打印 traceback + Future FAILED(curExc) : Future DONE(stack[0])
+                    非主 G: 释放 ctx 缓冲与 thunk、future = NULL（即死即收）；主 G 不经收尾（裁决 18）
   state == RUNNING → 让出: RUNNABLE + 入全局 runq 尾（不唤醒）
   state == WAITING → await 挂起: 无事（已在 future->waiters）
   → msGLeave → unlock；结束时 completedCount++ + broadcast
@@ -210,7 +216,8 @@ fixtures `tests/fixtures/go/`: `basic`（42）、`preempt`（两热循环 `20000
 `failed_await`（stdout `caught: ValueError: boom` / `still alive`）、`cancel`（`.env MS_RUNTIME_DEBUG=1`）；
 `tests/fixtures/modules/go_await_init/`（嵌套 await → 退出码 1）。
 
-conformance: `05-func-await-toplevel` 期望更新（裁决 16）；`21-bc-01..05` 快照重生。预计 ctest 207 → 215
+conformance: `05-func-await-toplevel` 期望更新（裁决 16）；`21-bc-01..05` 快照重跑（仅 `21-bc-05` 实际变化）；既有
+`test_compiler_basic` 精确序列断言与 `fixture_vm-basic_trace_dump` 金样随插桩同步。预计 ctest 207 → 215
 （conformance 80 / fixture 103 / unit 32）。
 
 回归门禁（T028 口径）: 三配置全量（缺省 / `MS_SCHED_WORKERS=1` / `=2` + `MS_GC_YOUNG_KB=4`）、线程相关用例

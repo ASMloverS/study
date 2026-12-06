@@ -59,7 +59,12 @@
 - 测试框架: `tests/unit/test_harness.h`（`TEST(name)` → `static void name(TestCtx* ctx)`；`EXPECT/EXPECT_EQ/EXPECT_STREQ`；
   `EXPECT_EQ` 实参不得带副作用）；`tests/unit/run_src_drive.h`（须首入；`RunResult`/`runSrc`/`slurpTmp`——后者 fclose 入参）；
   `compileSrc` / `main` 驱动模式抄 `tests/unit/test_sched.c:632-651`、`:820-861`。
-- conformance `.bc` 快照 5 个（`tests/conformance/21-bc-01..05`，LF）；`05-func-await-toplevel` 现期望 `.code` = 3（await 尚未支持）。
+- conformance `.bc` 快照 5 个（`tests/conformance/21-bc-01..05`，LF）——仅 `21-bc-05-doc-example` 含函数与调用，插桩后实际变化，其余 4 个
+  逐字节不变；`05-func-await-toplevel` 现期望 `.code` = 3（await 尚未支持）。
+- 另有两处既有期望随 CHECK_SAFEPOINT 插桩变化: `tests/unit/test_compiler_basic.c`（8 用例 50 条按下标断言函数原型的精确指令序列）、
+  `tests/fixtures/vm-basic/trace_dump.out`（`--trace` 逐指令日志金样）。
+- `msVmRunFrames` 的直写槽错误（`OP_INHERIT_INIT` 的 SyntaxError 等）只置 `hasError`、不 unwind 而留帧返回——worker 的结束判定须把
+  "带错误返回"视同 G 结束（见 Step 1.5 代码注释）。
 - 模块型 fixture 仅 `tests/fixtures/modules/<case>/main.ms` 注册为用例（其余 `.ms` 为被导入 helper）。
 
 ---
@@ -72,9 +77,9 @@
 - Create: `tests/unit/test_go_future.c`
 - Regenerate: `tests/conformance/21-bc-01..05.bc`（反汇编快照随 CHECK_SAFEPOINT 插桩变化）
 
-- [ ] **Step 1.1: 写失败测试**（`tests/unit/test_go_future.c` 新建；分两次写入：前 75 行 / 余下）
+- [ ] **Step 1.1: 写失败测试**（`tests/unit/test_go_future.c` 新建；分三次写入）
 
-第 1 次写入（文件头至输出捕获助手；`onUncaught` 钩子面 Task 3 再加）:
+第 1 次写入（文件头至输出捕获助手；`onUncaught` 钩子面 Task 2 再加）:
 
 ```c
 // T029 抢占与 go/Future 单测：让出 / per-G 错误槽 / 退出策略 → Future 与 SPAWN → await 与异常隔离 → cancel 与 runtime
@@ -140,7 +145,8 @@ typedef struct GoRun {
 } GoRun;
 
 static void goRunInit(GoRun* g, const char* src) {
-  g->out = tmpfile();
+  FILE* out = tmpfile();  // MSVC：声明即初始化形——赋值形触发 C4996（同 test_runner_selftest.c）
+  g->out = out;
   g->ok = compileSrc(src, &g->c, &g->arena);
   if (g->ok) {
     msVmInit(&g->vm);
@@ -318,7 +324,7 @@ ms_add_test(go_future ms_sched ms_vm ms_obj ms_gc ms_compiler ms_binder)  # T029
 Run: `cmake --build build`
 Expected: 编译失败——`msBackgroundWaitMs` / `msSchedStatsLine` / `yieldCount` / `bgDeadline`"未定义的标识符"（测试先行红）。
 
-- [ ] **Step 1.3: `src/sched/sched.h`——类型与 API**（5 处编辑）
+- [ ] **Step 1.3: `src/sched/sched.h`——类型与 API**（6 处编辑）
 
 (1) `MsGCtx` 尾部追加字段——将
 
@@ -393,7 +399,7 @@ int32_t msBackgroundWaitMs(void);
 (6) 文件头第 2 行注释——将 `// 寄存器换入换出（spec §2 不变式）。多 worker 并发执行字节码归 T029（per-worker 活寄存器）` 替换为
 `// 寄存器换入换出（spec §2 不变式）。T029：单 mutator 时间片——字节码 G 的执行由 vmLock 串行化（真并行见 T029 spec §8）`
 
-- [ ] **Step 1.4: `src/sched/sched.c`——换入换出、初始化 / 释放、让出与收尾判定、root 标记、stats 行、env**（9 处编辑）
+- [ ] **Step 1.4: `src/sched/sched.c`——换入换出、初始化 / 释放、让出与收尾判定、root 标记、stats 行、env**（10 处编辑）
 
 (a) include——在 `#include "gc/gc.h"` 之前插入 `#include "plat/plat_time.h"`（平台头先于项目其他模块）。
 
@@ -436,7 +442,12 @@ int32_t msBackgroundWaitMs(void);
   platMutexDestroy(&s->vmLock);  // T029
   platMutexDestroy(&s->mu);
 ```
-(d) `msGNew`——在 `  g->stackMaxBytes = s->stackMaxBytes;` 之后插入 `  platAtomicInit(&g->cancel, 0);  // T029`
+(d) `msGNew`——在 `  g->stackMaxBytes = s->stackMaxBytes;` 之后插入两行
+
+```c
+  platAtomicInit(&g->cancel, 0);  // T029
+  g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错"基线（同 msVmInit）——首次换入得到的才是干净槽
+```
 
 (e) `msGEnter`——将
 
@@ -615,7 +626,9 @@ static bool runBytecodeG(MsM* m, MsG* g) {
   if (vm->frameCount > 0) {
     msVmRunFrames(vm);
   }
-  const bool finished = vm->frameCount == 0;
+  // 结束 = 入口帧弹出 ∨ 错误槽已置。直写槽错误（OP_INHERIT_INIT 的 SyntaxError 等）只置 hasError、不 unwind 而留帧返回——
+  // 若误判为让出会入队 → 取走 → PRE_DISPATCH 见错即退 → 再入队，无限循环。让出 / 挂起路径必无错误（PRE_DISPATCH 把关）
+  const bool finished = vm->frameCount == 0 || vm->hasError;
   if (!finished && g->state == MS_G_RUNNING) {
     msGSetState(s, g, MS_G_RUNNABLE);
     msSchedDefer(s, g);
@@ -933,16 +946,16 @@ Expected: 构建零告警；序号 0（perGErrorSlots）、2（singleGNeverYield
 (6) CALL 前——`compileExpr` 的 `AST_CALL` 中将
 
 ```c
-      int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
-      emitConstOp(fs, OP_CALL_METHOD, k, n->line);
+        int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
+        emitConstOp(fs, OP_CALL_METHOD, k, n->line);
 ```
 
 替换为
 
 ```c
-      int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
-      emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：CALL 前检查点（21 §6）
-      emitConstOp(fs, OP_CALL_METHOD, k, n->line);
+        int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
+        emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：CALL 前检查点（21 §6）
+        emitConstOp(fs, OP_CALL_METHOD, k, n->line);
 ```
 
 并将（同 case 内，`compileExpr(fs, call...)` 循环之后）
@@ -966,7 +979,7 @@ Expected: 构建零告警；序号 0（perGErrorSlots）、2（singleGNeverYield
 // 2 = T029：CHECK_SAFEPOINT 插桩 + SPAWN 操作数（argc / flags）——旧缓存的代码缺检查点，整体作废重编译
 #define MS_COMPILER_VERSION 2u
 ```
-- [ ] **Step 1.9: 重生 5 个 `.bc` 反汇编快照**（`.ms` 未变、仅指令流变；`--update` 不覆盖快照，须手工重生。
+- [ ] **Step 1.9: 重跑 5 个 `.bc` 反汇编快照**（`.ms` 未变、仅指令流变；`--update` 不覆盖快照，须手工重生——实际只有含函数与调用的 `21-bc-05` 变化。
 
 禁止用 PowerShell `>` 重定向（PS 5.1 写 UTF-16LE）。在工程目录执行（.NET 捕获 stdout → CRLF 归一为 LF → UTF-8 无 BOM 回写）:
 
@@ -987,7 +1000,8 @@ foreach ($n in '21-bc-01-arith','21-bc-02-short-circuit','21-bc-03-extended-arg'
 git diff --stat -- tests/conformance
 ```
 
-Expected: 5 个 `.bc` 文件变更；逐段差异仅为新增 `CHECK_SAFEPOINT` 行及其引起的偏移 / `code N` 位移。`21-bc-05-doc-example.bc`
+Expected: 仅 `21-bc-05-doc-example.bc` 变更（其余 4 个程序无函数 / 调用 / 循环，逐字节不变——`git diff --stat` 只列 1 个文件）；
+差异仅为新增 `CHECK_SAFEPOINT` 行及其引起的偏移 / `code N` 位移。`21-bc-05-doc-example.bc`
 重生后应逐字为:
 
 ```text
@@ -1034,6 +1048,21 @@ lines 1
 ```
 
 若不一致，停止并核对 Step 1.8 的发射位置（不要改快照迁就实现）。
+
+- [ ] **Step 1.9b: 同步两处随插桩变化的既有测试期望**（编译器输出有意改变——spec 裁决 5；只改期望，不改断言的形式与严格度）
+
+(a) `tests/unit/test_compiler_basic.c`——8 个用例以 `decodeAll` + 下标断言函数原型的精确指令序列。按新发射规则更新每条期望:
+函数原型首条为 `OP_CHECK_SAFEPOINT`；原型内 CALL / CALL_METHOD 之前、循环头各一条。只允许两类编辑: 在期望序列的对应位置**插入**
+`EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[<i>]);` 并顺移其后的下标；把 `decodeAll` 返回值期望加上新增条数（数组容量不足时只扩大
+`ops` / `operands` 的维度常量）。**禁止**删除断言、把精确相等改成子串 / 过滤（例如让 `decodeAll` 跳过 CHECK_SAFEPOINT）、
+或改动与插桩无关的期望。
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^compiler_basic$" --output-on-failure` → 通过。
+报告里逐用例列出改动的断言数。
+
+(b) `tests/fixtures/vm-basic/trace_dump.out`——`--trace` 逐指令日志金样。`trace_dump.ms` 只有 `print(b)` 一处函数调用，其前新增
+一条 `CHECK_SAFEPOINT`。在工程目录执行 `python run_tests.py trace_dump --update`（只匹配这一个用例）后 `git diff` 复核:
+恰新增 1 行 `0022 CHECK_SAFEPOINT`，其后的 `CALL` / `3` / `POP` / `LOAD_NIL` / `RETURN` 偏移各 +1，无其他差异。
+Run: `ctest --test-dir build -R "^fixture_vm-basic_trace_dump$" --output-on-failure` → 通过。
 
 - [ ] **Step 1.10: 跑绿 + 全量回归 + 提交**
 
@@ -1296,7 +1325,8 @@ static void captureUncaught(MsVM* vm, void* ud) { msVmPrintUncaught(vm, (FILE*)u
 (3) `goRunInit`——将
 
 ```c
-  g->out = tmpfile();
+  FILE* out = tmpfile();  // MSVC：声明即初始化形——赋值形触发 C4996（同 test_runner_selftest.c）
+  g->out = out;
   g->ok = compileSrc(src, &g->c, &g->arena);
   if (g->ok) {
     msVmInit(&g->vm);
@@ -1304,11 +1334,13 @@ static void captureUncaught(MsVM* vm, void* ud) { msVmPrintUncaught(vm, (FILE*)u
   }
 ```
 
-替换为
+替换为（`tmpfile` 一律声明即初始化形——赋值形在 MSVC 触发 C4996）:
 
 ```c
-  g->out = tmpfile();
-  g->trace = tmpfile();
+  FILE* out = tmpfile();  // MSVC：声明即初始化形——赋值形触发 C4996（同 test_runner_selftest.c）
+  FILE* trace = tmpfile();
+  g->out = out;
+  g->trace = trace;
   g->ok = compileSrc(src, &g->c, &g->arena);
   if (g->ok) {
     msVmInit(&g->vm);
@@ -1862,14 +1894,18 @@ bool msVmSpawn(MsVM* vm, int32_t argc, ms_u8 callFlags, const Chunk* src, int32_
 
 (a) include——在 `#include "plat/plat_time.h"` 之后插入 `#include "sched/future.h"`。
 
-(b) `runBytecodeG` 之前插入
+(b) `runBytecodeG` 之前插入（**只管带 Future 的后台 G**——主 G 的 uncaught 报告属宿主: `msVmRun` 返回后读错误槽，`ms.c` 还按
+`errMsg` 前缀 `SyntaxError:` 路由退出码 3；若在此把主 G 的 nil-curExc 直写槽错误物化为异常实例，`errMsg` 会被改写而破坏该路由）:
 
 ```c
-// G 结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本 G，退出码不受影响）；
-// 否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
+// 后台 G（go 产生，带 Future）结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本 G，
+// 退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
 static void finishBytecodeG(MsVM* vm, MsG* g) {
+  if (g->future == NULL) {
+    return;  // 主 G：uncaught 的物化与打印属宿主，不得在此改写其错误槽
+  }
   if (vm->hasError) {
-    if (msIsNil(&vm->curExc)) {  // 直写槽来源（OOM 兜底等）：先物化为真实异常（同 msVmUnwind 的兜底）
+    if (msIsNil(&vm->curExc)) {  // 直写槽来源（SyntaxError / OOM 兜底等）：先物化为真实异常（同 msVmUnwind 的兜底）
       vm->hasError = false;
       msVmRaiseFromSlot(vm, vm->errLine);
     }
@@ -1894,25 +1930,16 @@ static void finishBytecodeG(MsVM* vm, MsG* g) {
 (c) `runBytecodeG`——将
 
 ```c
-  const bool finished = vm->frameCount == 0;
   if (!finished && g->state == MS_G_RUNNING) {
-    msGSetState(s, g, MS_G_RUNNABLE);
-    msSchedDefer(s, g);
-    s->yieldCount++;
-  }
 ```
 
-替换为
+替换为（`const bool finished = vm->frameCount == 0 || vm->hasError;` 这一行及其注释原样保留——"错误槽已置"也是结束: 直写槽
+错误不 unwind 而留帧，若误判为让出会入队 → 取走 → PRE_DISPATCH 见错即退 → 再入队而死循环）:
 
 ```c
-  const bool finished = vm->frameCount == 0;
   if (finished) {
     finishBytecodeG(vm, g);
   } else if (g->state == MS_G_RUNNING) {  // MS_G_WAITING（await 挂起，已在 future->waiters）不入队
-    msGSetState(s, g, MS_G_RUNNABLE);
-    msSchedDefer(s, g);
-    s->yieldCount++;
-  }
 ```
 (d) `msWorkerRun`——在 `  msGSetState(s, g, MS_G_DEAD);` 之后插入
 
