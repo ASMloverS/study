@@ -114,7 +114,7 @@ RERAISE                         （裸 throw 重抛）
 ```
 MAKE_CHAN <cap>   SEND   RECV   CLOSE_CHAN
 SELECT_SETUP <n>  SELECT_ARM <i>  SELECT_GO <defaultT?>  SELECT_COMMIT
-SPAWN            （go 语句：新 G）
+SPAWN <argc> <flags>（go 表达式：新 G 执行该调用，栈 [callee, a1..an] → [Future]；flags 同 CALL——T029）
 AWAIT            （挂起直至 Future 完成）
 ```
 
@@ -167,6 +167,7 @@ print(add(1, 2))
 - `CHECK_SAFEPOINT` 编译器插入于：函数入口、回边（循环尾）、CALL 之前。
 - 递减预算；预算尽 → 检查抢占请求（调度器）与 GC 握手（`23-gc.md`）。
 - 开销恒定 2 指令（递减 + 判零跳过），基准回归监控中。
+- 实现注记（T029）：循环头检查点每轮一次（`continue` 路径必经）；预算耗尽时求值一次让出 / 取消判定（单 mutator 时间片，24 §4）。预算常量 `MS_SAFEPOINT_BUDGET` 居 `sched/sched.h`，新 G 以满预算起步。
 
 ## 7. 序列化（.msc）
 

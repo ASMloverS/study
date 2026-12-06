@@ -42,6 +42,7 @@ await/chan阻塞/net IO   sleep/timer
 - 主 G 结束后：默认等 `runtime.backgroundWaitMs`（0，立即退出；可配置等待后台 goroutine/Future）。
 - 抢占：`CHECK_SAFEPOINT` 预算耗尽 → G 让出（协作式，粒度 ~1ms 指令预算）；无信号异步抢占（v1 不做，文档化长循环仍会分让出点，回边必插检查）。
 - 公平性：同优先级 FIFO + 时间片轮转；select 随机性在语言层保证（`08` §3）。
+- 实现注记（T029，实现 spec §1 裁决 1/5/6/17/19/21）：当前为**单 mutator + 时间片**——字节码 G 的执行由调度器 `vmLock` 串行化（同一时刻至多一个 worker 执行字节码）；`CHECK_SAFEPOINT` 发射于函数入口、循环头、脚本层 CALL 之前，预算（`MS_SAFEPOINT_BUDGET`，新 G 以满预算起步）耗尽时求值一次：有取消标记 → 抛 CancelledError；其他 G 就绪、有 worker 已取走 G 正等锁（在途计数）、停机或收尾截止已过 → 让出（让出的 G 入全局 runq 尾；释放者等他人取到锁后再找活，即交接）。让出仅发生在最外层执行层（原生回调 / 模块 init / 生成器恢复内的热循环不可抢占）。多线程真并行（per-worker 活寄存器、多 mutator STW 握手、nursery 分区）另立任务。
 
 ## 5. channel 实现
 
@@ -72,6 +73,7 @@ typedef struct MsObjChannel {
 - AWAIT 指令：Future 完成则续行；否则 G 入 waiters 并切走；完成方逐一唤醒。
 - 主 G 的顶层 await 同机制；主 G parked 期间其他 G 照常运行。
 - 未 await 的失败 Future：netpoller/调度器收尾扫描登记表，按 uncaught 打印。
+- 实现注记（T029，spec §1 裁决 7–10、18、22、23）：`go` 返回 `MS_OBJ_FUTURE` 堆对象 `{state, kind, result, err, g, waiters}`；子 G 的入口帧为 thunk 微 chunk（`[CALL argc flags][RETURN]`，复用 CALL 全部分支），trace 尾帧为 `at go (file:line)`。await 最小形态 = join：DONE → 结果、FAILED → 重抛、非 Future → 原值、PENDING → 最外层挂起；嵌套层（模块 init / 原生回调）的 PENDING await 报 RuntimeError（T031 解除）。后台 G uncaught 在死亡时即时经钩子打印 traceback 并置 FAILED（主 G 不经此路——其错误报告属宿主）；G 结束即回收其栈 / 帧缓冲（回收前闭合残留的开放 upvalue）。`runtime.cancel(fut)` 的投递点是目标 G 下一预算耗尽的 `CHECK_SAFEPOINT`（协作式：直线短代码的 G 可能在投递前正常结束）。
 
 ## 8. 并发正确性
 
@@ -85,7 +87,9 @@ typedef struct MsObjChannel {
 |------|------|------|
 | `MS_SCHED_WORKERS` | min(CPU 核数, 8) | worker 数（缺省封顶 8；显式设置可至 64） |
 | `MS_STACK_MAX` | 1GB | 单 G 栈字节预算（值栈 + 帧数组；`< 16KB`、超槽容量上限或非法回落缺省） |
+| `MS_BG_WAIT_MS` | 0 | 主 G 结束后等待后台 G 的上限（ms；十进制，非正 / 非法 = 0） |
 | `MS_BPOOL_MAX` | 4 | blocking pool 上限 |
 | `runtime.backgroundWaitMs` | 0 | 主 G 退出后等待后台时间 |
 
 - `runtime.goroutineStats()`：各状态计数、runq 深度、窃取次数。
+- 实现注记（T029）：`goroutineStats` = `msSchedStatsLine()` 一行文本（各状态计数 / runq 深度 / 窃取 / spawn / 让出 / 平均时间片），`MS_VM_STATS` 以 `sched:` 行输出；`runtime` 模块在 T036 公开前经 `MS_RUNTIME_DEBUG` 非空门控可 `import "runtime"`（仅 `cancel` / `goroutineStats`）。
