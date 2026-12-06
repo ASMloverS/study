@@ -3,7 +3,7 @@
 - 阶段: P8 调度器（roadmap 期 8）
 - 依赖: T028
 - 规模: M
-- 状态: 已完成（2026-12-07）——DoD 六项证据见 §4；实现 spec（含实现期裁决 1–23）: docs/superpowers/specs/2026-12-06-t029-preemption-go-future-design.md；实现计划：docs/superpowers/plans/2026-12-06-t029-preemption-go-future.md
+- 状态: 已完成（2026-12-07）——已合并至 main（merge commit `58cc17813`，开发分支已删除）；DoD 六项证据见 §4；实现 spec（含实现期裁决 1–23）: docs/superpowers/specs/2026-12-06-t029-preemption-go-future-design.md；实现计划：docs/superpowers/plans/2026-12-06-t029-preemption-go-future.md
 - 设计文档: `docs/language/24-scheduler.md` §4 §7、`08-concurrency.md` §1 §5 §7 §8、`21-bytecode.md` §3.8 §6
 
 ## 实现期关键裁决
