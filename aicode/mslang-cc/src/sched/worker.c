@@ -12,7 +12,7 @@
 #include "vm/call.h"
 
 // 后台 G（go 产生，带 Future）结束（仍换入、持 vmLock）：uncaught → traceback 即时打印 + Future FAILED（07 §3：仅终止本
-// G， 退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
+// G，退出码不受影响）；否则 Future DONE（返回值留存 stack[0]：OP_RETURN 的入口帧分支）
 static void finishBytecodeG(MsVM* vm, MsG* g) {
   if (g->future == NULL) {
     return;  // 主 G：uncaught 的物化与打印属宿主，不得在此改写其错误槽

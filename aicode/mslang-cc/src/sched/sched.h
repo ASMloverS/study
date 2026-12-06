@@ -16,8 +16,7 @@
 #define MS_SCHED_DEFAULT_MAX 8   // 缺省 worker 封顶（任务书 §6：大核机器默认偏高）
 #define MS_SCHED_MAX_WORKERS 64  // MS_SCHED_WORKERS 显式上限（workers 数组维度）
 #define MS_RUNQ_CAP 256          // 本地 runq 容量（满则旧半队溢入全局 runq）
-#define MS_SAFEPOINT_BUDGET \
-  1000  // CHECK_SAFEPOINT 预算（Debug MSVC ≈ 1ms 量级；耗尽时求值一次让出 / 取消判定）——新 G 以满预算起步
+#define MS_SAFEPOINT_BUDGET 1000  // 检查点预算（本机 Debug MSVC 实测 ≈ 0.24ms / 周期）；新 G 以满预算起步
 
 typedef enum MsGState { MS_G_DEAD = 0, MS_G_RUNNABLE, MS_G_RUNNING, MS_G_WAITING, MS_G_SLEEPING } MsGState;
 
@@ -103,7 +102,7 @@ struct MsSched {
                           // 读者为持 vmLock 的 worker（acquire）
   PlatMutex vmLock;  // T029 单 mutator 大锁：字节码 G 的 enter / 执行 / leave / GC 枚举 / 错误槽读写只在持锁线程
   PlatAtomic vmWaiting;  // T029：已取走字节码 G、正阻塞在 vmLock 上的 worker 数（在途 G——取 G 时即置 RUNNING，不计入
-                         // RUNNABLE）。 持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
+                         // RUNNABLE）。持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
   PlatAtomic vmLockEpoch;  // T029：vmLock 的取锁代际（每次取到锁 +1）。释放者等它变化 = 已有他人取到锁（SRWLock 非 FIFO
                            // 的交接保障）
   // ---- T029 统计（vmLock 内写；msSchedStatsLine 读）----
