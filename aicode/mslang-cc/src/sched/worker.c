@@ -63,6 +63,9 @@ static bool runBytecodeG(MsM* m, MsG* g) {
   }
   s->sliceNs += (ms_u64)(platTimeMonotonicNs() - t0);
   s->sliceCount++;
+  if (finished && g != s->mainG && vm->openUpvalues != NULL) {
+    msVmCloseUpvalues(vm, vm->stack);  // 直写槽错误不 unwind 而留帧：先闭合其全部开放 upvalue（值留 closed），才可回收栈缓冲
+  }
   msGLeave(vm);
   if (finished && g != s->mainG) {
     // T029 即死即收（T028 遗留 (c)）：非主 G 的缓冲与 thunk 随结束释放；主 G 保留（宿主 run 后读 stackCap）

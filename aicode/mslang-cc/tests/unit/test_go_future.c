@@ -685,6 +685,46 @@ TEST(goRequiresCall) {  // go 只作用于调用表达式（go x 编译错）；
   astArenaDestroy(&arena);
 }
 
+TEST(deadGUpvaluesClosed) {  // 直写槽错误（MRO 冲突，不 unwind）留帧而死的后台 G：开放 upvalue 先闭合再回收栈——闭包仍读到 7
+  GoRun g;
+  goRunInit(&g,
+            "var save = nil\n"
+            "func work() {\n"
+            "    var n = 7\n"
+            "    save = func() { return n }\n"
+            "    class X {\n"
+            "    }\n"
+            "    class Y {\n"
+            "    }\n"
+            "    class A : X, Y {\n"
+            "    }\n"
+            "    class B : Y, X {\n"
+            "    }\n"
+            "    class C : A, B {\n"
+            "    }\n"
+            "}\n"
+            "var j = go work()\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught\")\n"
+            "}\n"
+            "print(save())\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught\n7\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "SyntaxError: cannot create a consistent MRO") != NULL);
+    free(trace);
+  }
+  goRunFree(&g);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -712,6 +752,7 @@ int main(int argc, char** argv) {
       childArityErrorFails,
       preemptInterleave,
       goRequiresCall,
+      deadGUpvaluesClosed,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {
