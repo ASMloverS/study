@@ -235,6 +235,8 @@ void msSchedMain(MsVM* vm) {
       }
       const ms_i64 deadline = platAtomicLoad(&s->bgDeadline, memory_order_acquire);
       if (now >= deadline) {
+        // 弃置仅对最外层执行层的 G 成立（spec 裁决 6）：嵌套层热循环不可抢占（msSchedSafePoint 直接放行）——它在别的
+        // worker 上时 join 等到它返回，被主循环取到则在 msWorkerRun 内不返回；MS_BG_WAIT_MS 对其不构成上限
         break;  // 收尾截止已过：仍在跑的后台 G 弃置（其 worker 在下一检查点因 stop 让出，msSchedStop 的 join 收口）
       }
       if (!msSchedHasRunnable(s) && runningBackground(s) == 0) {

@@ -54,7 +54,8 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   `goroutineStats()`（返回一行 string）；对外模块归 T036。
 - **（13）`MS_BG_WAIT_MS`**（十进制 ms；≤ 0 / 非法 = 0）→ `sched->backgroundWaitMs`：主 G 结束后至多等 N ms
   （后台 G 全部结束则提前返回）；截止后运行中的 G 在下一检查点让出，由主循环收口。T028 `backgroundWaitPolicy`
-  行为不变（在途假 G 仍经 join 跑完）。
+  行为不变（在途假 G 仍经 join 跑完）。**边界**（终审补充，已实证）: 让出只发生在最外层执行层（裁决 6）——嵌套层热循环的
+  后台 G 不受该上限约束（它持 `vmLock` 直至返回最外层，`msSchedMain` 不返回），须在其进入嵌套层之前 `runtime.cancel`（取消判定先于层级判定）。
 - **（14）goroutineStats 埋点**: `msSchedStatsLine()` 生成一行文本；`MS_VM_STATS` 新增 `sched:` 行（各状态计数 /
   runq 深度 / 窃取 / spawn / 让出 / 平均时间片 µs）——即 DoD"预算粒度 ~1ms（统计口径）"的证据。
 - **（15）T028 遗留 (c) 即死即收**: 非主 G 结束即释放栈 / 帧 / try 缓冲与 thunk（主 G 保留——宿主读 `stackCap`）；
@@ -221,7 +222,7 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `singleGNeverYields` | 单 G 长循环: `yieldCount == 0`（既有语义不变） |
 | `perGErrorSlots` | 两 G 各自 raise / 捕获互不串扰；parked G 的 curExc 跨 GC 保活 |
 | `spawnResult` | `go func(){…}()` 返回值经 await 取回；`type()` = future；重复 await 同值 |
-| `spawnStorm` | 100 × go 各自累加后汇总 = 338350（确定性） |
+| `spawnStorm` | 100 × go 各自累加后汇总 = 328350（确定性） |
 | `preemptInterleave` | 两热循环 G（各自写己方计数、中点读对方）: 对方进度 > 0；让出计数 > 0（缺省 worker 数，含在途路径——裁决 21） |
 | `awaitNonFuture` | `await 42` → 42 |
 | `uncaughtIsolated` | G 内 throw: 钩子捕获 traceback 含 "ValueError: boom" / "Traceback"；主 G 续跑、`hasError == false` |
@@ -246,7 +247,7 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `abandonedGeneratorSurvives` | 子 G 留帧而死后，其上创建的生成器仍可在主 G 推进 |
 
 fixtures `tests/fixtures/go/`: `basic`（42）、`preempt`（两热循环 `200000 200000`）、`spawn_storm`（328350）、
-`isolation`（`.env MS_BG_WAIT_MS=2000`；stdout `main done`、`.err` 针 `ValueError: boom`、退出码 0）、
+`isolation`（`.env MS_BG_WAIT_MS=2000`；stdout `main done`、`.err` 针 `throw ValueError("boom")`（traceback 回显的抛出源码行）、退出码 0）、
 `failed_await`（stdout `caught: ValueError: boom` / `still alive`）、`cancel`（`.env MS_RUNTIME_DEBUG=1`）；
 `tests/fixtures/modules/go_await_init/`（嵌套 await → 退出码 1）。
 

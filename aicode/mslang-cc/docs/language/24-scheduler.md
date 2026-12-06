@@ -42,7 +42,7 @@ await/chan阻塞/net IO   sleep/timer
 - 主 G 结束后：默认等 `runtime.backgroundWaitMs`（0，立即退出；可配置等待后台 goroutine/Future）。
 - 抢占：`CHECK_SAFEPOINT` 预算耗尽 → G 让出（协作式，粒度 ~1ms 指令预算）；无信号异步抢占（v1 不做，文档化长循环仍会分让出点，回边必插检查）。
 - 公平性：同优先级 FIFO + 时间片轮转；select 随机性在语言层保证（`08` §3）。
-- 实现注记（T029，实现 spec §1 裁决 1/5/6/17/19/21）：当前为**单 mutator + 时间片**——字节码 G 的执行由调度器 `vmLock` 串行化（同一时刻至多一个 worker 执行字节码）；`CHECK_SAFEPOINT` 发射于函数入口、循环头、脚本层 CALL 之前，预算（`MS_SAFEPOINT_BUDGET` = 1000，新 G 以满预算起步；本机 Debug MSVC 实测 ≈ 0.24ms / 预算周期，细于 ~1ms 的设计目标）耗尽时求值一次：有取消标记 → 抛 CancelledError；其他 G 就绪、有 worker 已取走 G 正等锁（在途计数）、停机或收尾截止已过 → 让出（让出的 G 入全局 runq 尾；释放者等他人取到锁后再找活，即交接）。让出仅发生在最外层执行层（原生回调 / 模块 init / 生成器恢复内的热循环不可抢占）。多线程真并行（per-worker 活寄存器、多 mutator STW 握手、nursery 分区）另立任务。
+- 实现注记（T029，实现 spec §1 裁决 1/5/6/17/19/21）：当前为**单 mutator + 时间片**——字节码 G 的执行由调度器 `vmLock` 串行化（同一时刻至多一个 worker 执行字节码）；`CHECK_SAFEPOINT` 发射于函数入口、循环头、脚本层 CALL 之前，预算（`MS_SAFEPOINT_BUDGET` = 1000，新 G 以满预算起步；本机 Debug MSVC 实测 ≈ 0.24ms / 预算周期，细于 ~1ms 的设计目标）耗尽时求值一次：有取消标记 → 抛 CancelledError；其他 G 就绪、有 worker 已取走 G 正等锁（在途计数）、停机或收尾截止已过 → 让出（让出的 G 入全局 runq 尾；释放者等他人取到锁后再找活，即交接）。让出仅发生在最外层执行层（原生回调 / 模块 init / 生成器恢复内的热循环不可抢占）——处于嵌套层热循环的后台 G 因此不受 `MS_BG_WAIT_MS` 约束（收尾须等它返回最外层）；需要上限时应在它进入嵌套层之前 `runtime.cancel`（取消判定先于层级判定）。多线程真并行（per-worker 活寄存器、多 mutator STW 握手、nursery 分区）另立任务。
 
 ## 5. channel 实现
 

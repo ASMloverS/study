@@ -20,7 +20,7 @@
 - **Future = `MS_OBJ_FUTURE` 堆对象**；`g->future` 为 GC root，G 死亡即清；T028 遗留 (c) 即死即收（非主 G，在 `vmLock` 临界区内）。
 - **await 最小形态 = join**；嵌套层 PENDING await → RuntimeError（T031 解除）；后台 G uncaught 死亡时即时经钩子打印 traceback（`ms.c` 复用彩色形态）；主 G 不经结束收尾（其错误报告与退出码路由属宿主）。
 - **cancel 投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ 一个预算周期；`try` 内可捕获）；新 G 以满预算起步（否则函数入口的首个检查点先于 `try` 即判定）；不唤醒 WAITING 的 G（T030）。
-- **`runtime` 经 `MS_RUNTIME_DEBUG` 非空门控**可 `import "runtime"`（仅 `cancel` / `goroutineStats`）；`MS_BG_WAIT_MS` → `backgroundWaitMs`（收尾截止）。
+- **`runtime` 经 `MS_RUNTIME_DEBUG` 非空门控**可 `import "runtime"`（仅 `cancel` / `goroutineStats`）；`MS_BG_WAIT_MS` → `backgroundWaitMs`（收尾截止；只约束最外层执行层的 G——嵌套层热循环的后台 G 不受其约束，见遗留 (b)）。
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
 - **最外层 `entry` 恒为 G 基底帧**（评审跟进）: 让出后重入时 `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过）。
 - **收尾截止限时等待 + 感知在途 G**（评审跟进）: 后台 G 被别的 worker 窃取后可能不发任何信号地"截止让出 → 重入队"弹跳；主循环收尾窗口内用 `msSchedWaitChangeMs` 限时等待，退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途后台 G"；死锁报错在 `vmLock` 临界区内写。
@@ -126,12 +126,13 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - 稳定性: `go_future` / `sched` / `shape_ic` / `gc_mark` 各 30 轮（6 轮 × 30）、`go` fixtures 20 轮（3 轮 × 20）`--repeat until-fail` 0 失败 0 超时（格式化前的树与最终树均含）。
 - 时间片粒度（统计口径）: `fixture_go_preempt` 下 `MS_VM_STATS=1` 的 `sched:` 行 `slice_us=231–247`（最终 `cl` Debug 构建，11 次，均值 ≈238；`yields` 393–400）。即一个预算周期（1000 次 `CHECK_SAFEPOINT`，`MS_SAFEPOINT_BUDGET`）在本机 Debug MSVC 下实测 ≈ 0.24ms——比 §4 DoD 的"~1ms"目标细约 4 倍（粒度更细，对"不阻塞其他 G"只会更有利；预算常量保留 1000，`sched.h` 的注释已按实测改写）。
 - ASan + UBSan（本机手工配置，T028 口径）: 全量 215/215（53.5s）、`=2` + `MS_GC_YOUNG_KB=4` 215/215（59.1s）、`MS_GC_STRESS=1` 子集 8/8（21.8s），0 份报告（三份 `LastTest.log` 中 `AddressSanitizer` / `UndefinedBehaviorSanitizer` / `runtime error:` 标记均为 0）；格式化前的树与最终树各跑一遍，结果相同。
+- 整体终审（合并前，范围 `4d67c4e9a..983342aad`）独立复验: `--clean-first` 全新构建零告警；全量 215/215（缺省 12.3–13.7s、`MS_SCHED_WORKERS=1`、`=2` + `MS_GC_YOUNG_KB=4`）；`preemptInterleave` × 30 与 `go` fixtures 7 × 20 零失败；56/56 改动文件文本卫生合格、31/31 提交信息合规、`src` / `tools` 无调试残留。结论: 无代码缺陷；1 项 Important 为遗留 (b) 的收尾边界（已实证并补记），Minor 为 spec §6 两处笔误（已订正）与遗留 (r)。
 - 未验证: Linux / macOS 构建（含 POSIX 分支的 `platCondTimedWait`）；Release 构建时长；死锁报错路径的端到端（T030）。
 
 ## 遗留与须知（2026-12-07）
 
 - (a) **多 mutator 真并行未做**（本任务裁决）: per-worker 活寄存器、多 mutator STW 握手、nursery 分区、共享结构加锁、`MsValue` 槽原子性——另立任务；届时 `vmLock` 退化为局部锁，时间片让出机制保留。
-- (b) **嵌套层不可抢占 / 不可挂起**: 原生回调、模块 init、生成器恢复内的热循环返回最外层前不让出；嵌套层 PENDING await 报 RuntimeError（`fixture_modules_go_await_init`）——T031 解除。
+- (b) **嵌套层不可抢占 / 不可挂起**: 原生回调、模块 init、生成器恢复内的热循环返回最外层前不让出；嵌套层 PENDING await 报 RuntimeError（`fixture_modules_go_await_init`）——T031 解除。**`MS_BG_WAIT_MS` 对这类后台 G 不构成上限**（终审发现，已实证）: 该 G 持 `vmLock` 直至返回最外层——被主循环自己取到时在 `msWorkerRun` 内不返回，在别的 worker 上时过截止后的收尾卡在 `msSchedStop` 的 join（`restoreMainG` 亦需该锁）；两种情况 `msSchedMain` 都不返回。`MS_BG_WAIT_MS=200` 下 `go func() { [1].map(func(x) { while true { } return x }) }()` 8 秒仍未退出（同一循环置于函数体最外层时 ≈280ms 退出）。需要上限的脚本须在目标 G 进入嵌套层**之前** `runtime.cancel`（取消判定先于层级判定，嵌套层同样投递——同脚本加 `runtime.cancel(j)` 后 ≈120ms 退出；进入之后再发已不可能，没有 G 能取得 `vmLock`）。
 - (c) **取消不唤醒 WAITING 的 G**，投递有 ≤ 一个预算周期的延迟——唤醒式取消随 T030 票据撤销。协作式取消: 直线短代码（无 ≥ 一个预算周期的循环）的 G 可能在投递前正常结束，`runtime.cancel` 返回 `true` 并不保证生效。
 - (d) **Future 仅最小形态**: 无 `.then/.catch/all/race`；失败 Future 在 G 死亡时即时打印（无收尾扫描表）——T031。
 - (e) **`runtime` 为调试面**（`MS_RUNTIME_DEBUG` 门控）——T036 公开并移除门控。
@@ -140,7 +141,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
   （前拨无害——循环按单调钟复核）。本机未编译该分支；Linux 门禁前可改 `pthread_condattr_setclock(CLOCK_MONOTONIC)`。
 - (h) **收尾截止至多被越过"一轮循环"的时长**（`waitMs` 取自本轮开头的时刻；信息级，不影响"不早于截止退出"）。
 - (i) **`failDeadlock` 报错路径无端到端覆盖**: T029 脚本层不可达（主 G 已死且无可运行时循环先于死锁判定退出）——T030 的 `deadlock.ms` 接入。
-- (j) **主 G `await` 一个永不结束的子 G = 进程不退出**（与 Go 一致: 对方在跑不算死锁）——`MS_BG_WAIT_MS` 只在主 G 结束后起算；需要超时的脚本归 T032 timers。
+- (j) **主 G `await` 一个永不结束的子 G = 进程不退出**（与 Go 一致: 对方在跑不算死锁）——`MS_BG_WAIT_MS` 只在主 G 结束后起算；需要超时的脚本归 T032 timers。子 G 若卡在嵌套层热循环，主 G 结束后 `MS_BG_WAIT_MS` 同样不构成上限（见 (b)）。
 - (k) **Future settle 不发信号**，依赖"settle 只发生在目标 G 死亡路径 ⇒ `msWorkerRun` 随后 broadcast"这一不变式（`future.c` 已注明）——T031 的 `.then` / 回调链若引入非死亡的 settle 路径，必须自带唤醒。
 - (l) **`OP_SPAWN` 布局变更未再 bump `MS_COMPILER_VERSION`**: 版本 2 为本分支引入，无"版本 2 但不含 SPAWN/AWAIT"的已发布产物；"新编译器产物 + 旧二进制"的前向不兼容不在版本号拦截范围。
 - (m) **匿名函数帧在 traceback 里函数名为空**（`at  (file:line)`）: T023 既有行为（匿名 chunk 的 `nameLen == 0`），非 T029 引入；go 入口 thunk 帧则显示为 `at go (file:line)`。可作为后续打磨项（`<anonymous>` 占位）。
@@ -148,3 +149,4 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (o) **T031 引入函数级 await 后的 traceback 扇出**: ruling 10 下每一层失败 Future 都打印一份完整 traceback——语义正确，届时复核用户体验（同一底层错误 N 份 trace）。
 - (p) **新 G 以满预算起步的副作用**: 所有新建 G（不限于 `go`）的首次让出 / 取消 / 截止判定点在约一个预算周期之后（设计目标 ~1ms；本机 Debug MSVC 实测 ≈ 0.24ms，见验证口径）——首时间片上限随之变为"一个预算 + 入口前的直线代码"；与主 G 自 `msVmInit` 起的行为一致。
 - (q) **`finishBytecodeG` 内两处冗余判空**（顶部已按 `g->future == NULL` 早退）: 无行为影响，留待 T031 改动该函数时顺手清理。
+- (r) **`OP_SPAWN` 分配失败路径未同步 `frame->ip`**（终审发现）: `failOom` 物化异常时 `msExcAttachTrace` 按顶帧的旧 `ip` 定行，`trace[0]` 的行号可能是函数入口或最近一次调用处而非 `go` 所在行；`errLine`、错误类型与 catch / unwind 均正确（`errLine` 由处理器显式赋值）。仅堆分配失败时可达；修法一行（同 `OP_AWAIT` FAILED 分支的 `frame->ip = ip`），但仓库无 OOM 注入钩子、补测须先建设施——并入 T031（与 (q) 一并清理）。
