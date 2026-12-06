@@ -29,3 +29,4 @@ ms_add_test(msc_serialize ms_module ms_obj ms_gc ms_vm ms_compiler ms_binder)  #
 ms_add_test(gc_mark ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T027：并发标记 major GC
 ms_add_test(gc_weakref ms_obj ms_gc ms_vm ms_compiler ms_binder)  # T027：WeakRef
 ms_add_test(sched ms_sched ms_vm ms_obj ms_gc ms_compiler ms_binder)  # T028：调度器骨架与可增长栈
+ms_add_test(go_future ms_sched ms_vm ms_obj ms_gc ms_compiler ms_binder)  # T029：抢占 / go / Future

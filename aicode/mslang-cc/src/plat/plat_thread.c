@@ -5,6 +5,7 @@
 #if defined(_WIN32)
 #include <process.h>
 #else
+#include <errno.h>
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
@@ -93,6 +94,10 @@ void platCondDestroy(PlatCond* c) { (void)c; }
 
 void platCondWait(PlatCond* c, PlatMutex* m) { SleepConditionVariableSRW(&c->cond, &m->lock, INFINITE, 0); }
 
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms) {
+  return SleepConditionVariableSRW(&c->cond, &m->lock, ms, 0) != 0;  // 超时返回 0（GetLastError = ERROR_TIMEOUT）
+}
+
 void platCondSignal(PlatCond* c) { WakeConditionVariable(&c->cond); }
 
 void platCondBroadcast(PlatCond* c) { WakeAllConditionVariable(&c->cond); }
@@ -170,6 +175,18 @@ bool platCondInit(PlatCond* c) { return pthread_cond_init(&c->cond, NULL) == 0; 
 void platCondDestroy(PlatCond* c) { pthread_cond_destroy(&c->cond); }
 
 void platCondWait(PlatCond* c, PlatMutex* m) { pthread_cond_wait(&c->cond, &m->mutex); }
+
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms) {
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);  // pthread 条件变量缺省以 CLOCK_REALTIME 计时
+  until.tv_sec += (time_t)(ms / 1000u);
+  until.tv_nsec += (long)(ms % 1000u) * 1000000L;
+  if (until.tv_nsec >= 1000000000L) {
+    until.tv_sec += 1;
+    until.tv_nsec -= 1000000000L;
+  }
+  return pthread_cond_timedwait(&c->cond, &m->mutex, &until) != ETIMEDOUT;
+}
 
 void platCondSignal(PlatCond* c) { pthread_cond_signal(&c->cond); }
 

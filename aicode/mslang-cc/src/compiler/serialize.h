@@ -10,7 +10,8 @@
 #include "compiler/chunk.h"
 
 // 序列化格式版本 = 编译器版本（29 §7）：改动指令编码或本布局必须 bump
-#define MS_COMPILER_VERSION 1u
+// 2 = T029：CHECK_SAFEPOINT 插桩 + SPAWN 操作数（argc / flags）——旧缓存的代码缺检查点，整体作废重编译
+#define MS_COMPILER_VERSION 2u
 
 #define MS_MSC_MAGIC "MSC1"
 #define MS_MSC_MAGIC_LEN 4

@@ -272,11 +272,13 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
   int msgLen = s != NULL ? (int)s->byteLen : (int)strlen(vm->errMsg);
   fprintf(stderr, "%s%s:%d:%s %s%.*s%s\n", blue, path, vm->errLine > 0 ? vm->errLine : 0, reset, red,
           msgLen, msg, reset);
-  MsObjInstance* inst = (MsObjInstance*)vm->curExc.as.obj;
-  MsObjString* tn = msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配
+  MsObjString* tn =
+      msInternBytes(vm, "trace", 5);  // 附挂时已 intern：命中纯哈希零分配。病态角落（"trace" 从未入表）下走
+  // 分配 miss 路径——实例经 curExc 根槽在 intern 之后重取（同 errors.c 缺省打印），不持裸指针跨越分配窗口
   MsValue tv;
-  MsObjList* trace =
-      tn != NULL && msShapeFieldGet(inst, tn, &tv) && msIsList(&tv) ? (MsObjList*)tv.as.obj : NULL;
+  MsObjList* trace = tn != NULL && msShapeFieldGet((const MsObjInstance*)vm->curExc.as.obj, tn, &tv) && msIsList(&tv)
+                         ? (MsObjList*)tv.as.obj
+                         : NULL;
   if (trace == NULL) {
     return;
   }
@@ -309,6 +311,16 @@ static void printUncaught(MsVM* vm, const char* path, const char* src) {
   printSourceCaret(src, throwLine > 0 ? throwLine : (vm->errLine > 0 ? vm->errLine : 0), color);
 }
 
+// T029：后台 goroutine uncaught（07 §3：仅终止该 G）——宿主形态复用 printUncaught（彩色 + 源码行 ^）。
+// 回调时该 G 仍换入 VM（VM 错误槽即其错误态）；path / src 取入口脚本（runScript 落定的文件静态量）
+static const char* g_entryPath = NULL;
+static const char* g_entrySrc = NULL;
+
+static void onGoroutineUncaught(MsVM* vm, void* ud) {
+  (void)ud;
+  printUncaught(vm, g_entryPath, g_entrySrc);
+}
+
 // run（T011 接入执行）：前端 + 编译 + VM；诊断 stderr；编译错 3、运行时错误 1（27 §10）
 static int runScript(const char* path, bool trace) {
   size_t len = 0;
@@ -333,6 +345,9 @@ static int runScript(const char* path, bool trace) {
       MsVM vm;
       msVmInit(&vm);
       vm.trace = trace ? stdout : NULL;
+      vm.onUncaught = onGoroutineUncaught;  // T029：后台 G uncaught 走宿主 traceback 形态
+      g_entryPath = path;
+      g_entrySrc = src;
       msVmRun(&vm, &chunk);
       if (vm.hasError) {
         if (!msIsNil(&vm.curExc) && msIsInstance(&vm.curExc)) {

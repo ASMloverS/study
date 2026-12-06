@@ -24,6 +24,7 @@
 #include "obj/obj_tuple.h"
 #include "obj/shape.h"
 #include "plat/plat_math.h"
+#include "sched/future.h"
 #include "sched/sched.h"
 #include "sched/stack.h"
 #include "vm/call.h"
@@ -32,8 +33,7 @@
 #include "vm/errors.h"
 #include "vm/generator.h"
 #include "vm/ic.h"
-
-#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 回边预算（NOP 递减；抢占 T029）
+#include "vm/spawn.h"
 
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
 static void boundMark(MsVM* vm, MsObj* obj) {
@@ -115,6 +115,7 @@ void msVmInit(MsVM* vm) {
   gcSetMarkFn(MS_OBJ_UPVALUE, msObjUpvalueMarkChildren);  // T018：开放栈槽/闭合值
   gcSetMarkFn(MS_OBJ_COROUTINE, msObjCoroutineMarkChildren);  // T019：闭包/挂起栈/重联表 upvalue
   gcSetFreeFn(MS_OBJ_COROUTINE, msObjCoroutineFreeData);      // stack 与 links 数组随对象释放
+  msFutureInit();                                       // T029：Future 对象 mark / free（进程级表，幂等）
   gcSetMarkFn(MS_OBJ_MODULE, msObjModuleMarkChildren);  // T024：name/file/ns（对象本体永久代 + 注册表 root）
   msModuleRegistryInit(vm);  // T024：注册表（calloc；零 GC 基线不受扰）
   vm->openUpvalues = NULL;  // 开放链空（捕获归 Task 4）
@@ -123,6 +124,8 @@ void msVmInit(MsVM* vm) {
   msInternInit(vm->intern);
   vm->out = stdout;
   vm->trace = NULL;
+  vm->onUncaught = NULL;  // T029：后台 G uncaught 缺省打印到 stderr（宿主可注册钩子）
+  vm->hostUd = NULL;
   for (int i = 0; i < (int)(sizeof(vm->excClasses) / sizeof(vm->excClasses[0])); i++) {
     vm->excClasses[i] = NULL;  // T023：异常类缓存惰性填充（exceptions_data.c msExceptionsEnsure）
   }
@@ -155,6 +158,9 @@ void msVmFree(MsVM* vm) {
             (unsigned long long)vm->stats.icMega);
     fprintf(stderr, "vm: cache hit=%llu miss=%llu\n", (unsigned long long)vm->stats.cacheHit,
             (unsigned long long)vm->stats.cacheMiss);
+    char schedLine[192];  // T029：goroutineStats（各状态计数 / runq 深度 / 窃取 / 时间片）；调度器此时尚在
+    msSchedStatsLine(vm->sched, schedLine, sizeof(schedLine));
+    fprintf(stderr, "%s\n", schedLine);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
       // malloc= 标签沿用：口径=池空新块（T026 起为 arena bump 新 chunk），打印名不变保金样兼容
       static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter", "weakref"};
@@ -643,7 +649,11 @@ static bool msVmRaiseUnwind(MsVM* vm, int32_t entry, int32_t errLine, int32_t* o
 
 // 可重入 dispatch 核心（T018，21 §6）：执行至当前入口帧 RETURN 弹出；OP_CALL 帧切换经 msVmSetupCall
 void msVmRunFrames(MsVM* vm) {
-  const int32_t entry = vm->frameCount;  // 入口帧序：弹出即收口（嵌套执行 msVmCallValue 归 Task 5）
+  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
+  // T029：最外层的 entry 恒为 G 的基底帧——让出后重入时 frameCount 可能 > 1，若以当前 frameCount 为 entry，
+  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer
+  // 被跳过）
+  const int32_t entry = vm->g->runDepth == 1 ? 1 : vm->frameCount;  // 嵌套层：弹出即收口（msVmCallValue）
   MsFrame* frame = &vm->frames[vm->frameCount - 1];
   const Chunk* chunk = frame->chunk;
   const ms_u8* code = chunk->code;
@@ -804,6 +814,8 @@ void msVmRunFrames(MsVM* vm) {
   SET_HANDLER(OP_UNPACK_STAR);
   SET_HANDLER(OP_FORMAT_STRING);
   SET_HANDLER(OP_CHECK_SAFEPOINT);
+  SET_HANDLER(OP_SPAWN);         // T029：go 表达式（返回 Future）
+  SET_HANDLER(OP_AWAIT);         // T029：await 最小形态（join）
   SET_HANDLER(OP_PUSH_TRY);  // T023：try 记录栈（compileTry 发射）
   SET_HANDLER(OP_PUSH_FINALLY);  // T023：finallyEntry 修订（Task 6 发射方）
   SET_HANDLER(OP_POP_TRY);
@@ -2451,8 +2463,13 @@ void msVmRunFrames(MsVM* vm) {
         }
         msVmCloseUpvalues(vm, &vm->stack[base]);  // 帧返回：闭合其全部仍开放 upvalue（T018 §6）
         vm->frameCount--;
-        if (vm->frameCount == 0) {  // 模块帧：返回值弃置，栈归零
-          vm->stackTop = base;
+        if (vm->frameCount == 0) {  // 模块帧：返回值弃置，栈归零（主 G）
+          if (vm->g == vm->sched->mainG) {
+            vm->stackTop = base;
+          } else {
+            vm->stack[base] = ret;  // T029：go 入口帧——返回值留存栈 root，worker 交 Future
+            vm->stackTop = base + 1;
+          }
           goto dispatchExit;
         }
         vm->stack[base - 1] = ret;  // callee 槽改写返回值
@@ -3210,12 +3227,58 @@ void msVmRunFrames(MsVM* vm) {
         NEXT();
       }
 
-      OPCODE(OP_CHECK_SAFEPOINT)  // 预算递减 NOP（抢占/GC 握手 T029/T026）
+      OPCODE(OP_CHECK_SAFEPOINT)  // 预算递减；耗尽 → 取消注入 / 抢占让出（T029，spec §3.2）
       if (--vm->safepointBudget <= 0) {
         vm->safepointBudget = MS_SAFEPOINT_BUDGET;
+        const MsSafePoint sp = msSchedSafePoint(vm);
+        if (sp == MS_SP_YIELD) {
+          frame->ip = ip;    // 让出点：本指令之后；worker 换出本 G，恢复即重入 runFrames
+          goto dispatchExit;  // 无错误——dispatchExit 的 unwind 块不触发
+        }
+        if (sp == MS_SP_CANCEL) {
+          RUNTIME_ERROR("CancelledError: goroutine cancelled");  // 目标 G 的检查点抛出：try / catch 可捕获
+        }
       }
-      msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）
       NEXT();
+
+      OPCODE(OP_SPAWN) {  // <u8 argc> <u8 flags>（T029）：栈 [callee, a1..an] → [Future]；子 G 经 thunk 执行该调用
+        int32_t argc = code[ip++];
+        ms_u8 spawnFlags = code[ip++];
+        if (!msVmSpawn(vm, argc, spawnFlags, frame->chunk, chunkLineAt(chunk, instrOff))) {
+          vm->errLine = chunkLineAt(chunk, instrOff);
+          UNWIND_OR_EXIT();  // OOM 已置槽并物化（外层可 catch）
+          NEXT();
+        }
+        NEXT();
+      }
+
+      OPCODE(OP_AWAIT) {  // T029 最小形态（join，08 §5）：DONE → 结果；FAILED → 重抛；非 Future → 原值；PENDING → 挂起
+        MsValue v = vm->stack[vm->stackTop - 1];
+        if (!msIsFuture(&v)) {
+          NEXT();  // await 非 Future 值直接返回该值（08 §4 容错）
+        }
+        MsObjFuture* fut = (MsObjFuture*)v.as.obj;
+        if (fut->state == MS_FUT_DONE) {
+          vm->stack[vm->stackTop - 1] = fut->result;
+          NEXT();
+        }
+        if (fut->state == MS_FUT_FAILED) {
+          frame->ip = ip;
+          vm->errLine = chunkLineAt(chunk, instrOff);
+          if (msIsNil(&fut->err)) {
+            RUNTIME_ERROR("RuntimeError: goroutine failed without an exception object");
+          }
+          msVmRaise(vm, &fut->err);  // 重抛同一实例（trace 首抛已挂即保留）；fut 仍居栈顶 root
+          UNWIND_OR_EXIT();
+          NEXT();
+        }
+        if (vm->g->runDepth != 1) {  // 嵌套层（模块 init / 原生回调）的 C 栈无法挂起——T031 解除
+          RUNTIME_ERROR("RuntimeError: cannot await a pending Future in this context");
+        }
+        msFuturePark(vm, fut);
+        frame->ip = instrOff;  // 挂起：恢复后重执行本指令（此时 Future 已有终态）
+        goto dispatchExit;
+      }
 
       OPCODE(OP_FORMAT_STRING) {  // <const k-interp>：表达式值已在栈顶区；逐段 str 形态拼接（D10）
         // GC 纪律：两阶段全程栈 root——表达式值原位；各 form 逐个 push（list 递归内亦 push），
@@ -3432,5 +3495,6 @@ dispatchExit:
       RESUME_DISPATCH();
     }
   }
+  vm->g->runDepth--;  // T029：RESUME_DISPATCH 为真 goto，不会落穿到此
   return;
 }

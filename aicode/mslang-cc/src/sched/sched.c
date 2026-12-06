@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "plat/plat_time.h"
 #include "gc/gc.h"
 #include "obj/obj_func.h"
 #include "sched/stack.h"
@@ -110,7 +111,12 @@ void msSchedInit(MsVM* vm) {
   s->stackMaxBytes = msStackMaxBytes();
   platMutexInit(&s->mu);
   platCondInit(&s->cond);
+  platMutexInit(&s->vmLock);  // T029
   platAtomicInit(&s->stealCount, 0);
+  platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算
+  platAtomicInit(&s->vmWaiting, 0);    // T029：无在途 G
+  platAtomicInit(&s->vmLockEpoch, 0);  // T029：取锁代际
+  s->backgroundWaitMs = msBackgroundWaitMs();
   s->workers = calloc((size_t)s->workerCount, sizeof(MsM));
   MS_ASSERT(s->workers != NULL);
   for (int32_t i = 0; i < s->workerCount; i++) {
@@ -139,6 +145,7 @@ void msSchedFree(MsVM* vm) {
     free(g->ctx.stack);
     free(g->ctx.frames);
     free(g->ctx.tryStack);
+    free(g->thunk);  // T029：未跑完的 go 入口 thunk（单块 calloc；chunk.code 自指体内，不可 chunkFree）
     free(g);
     g = next;
   }
@@ -148,6 +155,7 @@ void msSchedFree(MsVM* vm) {
   free(s->workers);
   free(s->globalRunq);
   platCondDestroy(&s->cond);
+  platMutexDestroy(&s->vmLock);  // T029
   platMutexDestroy(&s->mu);
   free(s);
   vm->sched = NULL;
@@ -164,6 +172,11 @@ MsG* msGNew(MsSched* s, MsGFn fn, void* arg) {
   g->fn = fn;
   g->arg = arg;
   g->stackMaxBytes = s->stackMaxBytes;
+  platAtomicInit(&g->cancel, 0);  // T029
+  g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错误"基线（同 msVmInit）——首次换入得到的才是干净槽
+  g->ctx.safepointBudget =
+      MS_SAFEPOINT_BUDGET;  // T029：新 G 以满预算起步（同主 G）——首个判定点在约一个预算周期之后，
+                            // 刚 spawn 即被取消的 G 其 CancelledError 落在函数体入 try 之后的循环检查点
   platMutexLock(&s->mu);
   g->id = s->nextGId++;
   g->nextAll = s->allG;
@@ -216,6 +229,12 @@ void msGEnter(MsVM* vm, MsG* g) {
   vm->tryCount = c->tryCount;
   vm->tryCap = c->tryCap;
   vm->safepointBudget = c->safepointBudget;
+  // T029：错误槽 / C 层重入深度随 G 换入（MsVM 错误槽恒属于 vm->g）
+  vm->hasError = c->hasError;
+  memcpy(vm->errMsg, c->errMsg, sizeof(vm->errMsg));
+  vm->errLine = c->errLine;
+  vm->curExc = c->curExc;
+  vm->callDepth = c->callDepth;
   memset(c, 0, sizeof(*c));  // 所有权移出：RUNNING 期间 ctx 全零（不变式）
   vm->g = g;
 }
@@ -237,6 +256,17 @@ void msGLeave(MsVM* vm) {
   c->tryCount = vm->tryCount;
   c->tryCap = vm->tryCap;
   c->safepointBudget = vm->safepointBudget;
+  // T029：错误槽 / C 层重入深度随 G 换出（parked G 的 curExc 由 msSchedMarkRoots 标记）
+  c->hasError = vm->hasError;
+  memcpy(c->errMsg, vm->errMsg, sizeof(vm->errMsg));
+  c->errLine = vm->errLine;
+  c->curExc = vm->curExc;
+  c->callDepth = vm->callDepth;
+  vm->hasError = false;
+  vm->errMsg[0] = '\0';
+  vm->errLine = -1;
+  vm->curExc = msValueNil();
+  vm->callDepth = 0;
   vm->stack = NULL;
   vm->stackTop = vm->stackCap = 0;
   vm->frames = NULL;
@@ -309,6 +339,12 @@ int32_t msSchedGlobalLen(MsSched* s) {
   const int32_t n = s->globalTail - s->globalHead;
   platMutexUnlock(&s->mu);
   return n;
+}
+
+void msSchedDefer(MsSched* s, MsG* g) {  // 不唤醒：让出方自身的 findWork 立即取回（或被清醒的 worker 取走）
+  platMutexLock(&s->mu);
+  globalPushLocked(s, g);
+  platMutexUnlock(&s->mu);
 }
 
 // ---- 窃取：随机起点轮询其他 M，首个非空受害者取 len/2（≥1）；返回偷得数 ----
@@ -396,14 +432,25 @@ void msSchedPark(MsM* m) {  // 24 §4 (4)：无活则条件变量休眠；谓词
   platMutexUnlock(&s->mu);
 }
 
-// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）；返回当前 completedCount
-int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
+// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）/（limitMs ≥ 0 时）超时；
+// 返回当前 completedCount。限时变体供收尾截止使用：他 worker 上长跑或"截止让出 → 全局重入队 → 再取走"弹跳的 G
+// 不发出任何状态变化信号（defer 不唤醒、只有 DEAD 才 broadcast），无限等待会错过截止
+static int32_t waitChange(MsM* m, int32_t seenCompleted, int32_t limitMs) {
   MsSched* s = m->sched;
+  const ms_i64 wakeAt = limitMs >= 0 ? platTimeMonotonicMs() + limitMs : -1;
   platMutexLock(&s->mu);
   while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
-    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；统一口径时判定/计数/等待勿移出
-                         // mu
-    platCondWait(&s->cond, &s->mu);
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；判定 / 计数 / 等待勿移出 mu
+    if (wakeAt >= 0) {
+      const ms_i64 now = platTimeMonotonicMs();
+      if (now >= wakeAt) {
+        s->sleepingCount--;
+        break;
+      }
+      platCondTimedWait(&s->cond, &s->mu, (uint32_t)(wakeAt - now));
+    } else {
+      platCondWait(&s->cond, &s->mu);
+    }
     s->sleepingCount--;
   }
   const int32_t completed = s->completedCount;
@@ -411,8 +458,40 @@ int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) {
   return completed;
 }
 
-void msSchedSafePoint(MsVM* vm) {  // CHECK_SAFEPOINT 统一入口：T028 无抢占——空操作（T029 预算耗尽且 runq 非空 → yield）
-  (void)vm;
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) { return waitChange(m, seenCompleted, -1); }
+
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  MS_ASSERT(limitMs >= 0);  // 负值会落入无限等待分支——契约错误在此显形而非挂死
+  return waitChange(m, seenCompleted, limitMs);
+}
+
+// 让出判定（stop 与 RUNNABLE 同在 mu 内：一次加锁）
+static bool yieldWantedLocked(const MsSched* s) { return s->stop || hasRunnableLocked(s); }
+
+// CHECK_SAFEPOINT 统一入口（预算耗尽时调用，spec §3.2）。调用方为持 vmLock 的 mutator
+MsSafePoint msSchedSafePoint(MsVM* vm) {
+  MsSched* s = vm->sched;
+  MsG* g = vm->g;
+  if (platAtomicLoad(&g->cancel, memory_order_relaxed) != 0) {  // 取消注入（08 §7）：标记取走即交付一次
+    platAtomicStore(&g->cancel, 0, memory_order_relaxed);
+    return MS_SP_CANCEL;
+  }
+  if (g->runDepth != 1) {
+    return MS_SP_RUN;  // 嵌套执行层（原生回调 / 模块 init / 生成器恢复）的 C 栈无法安全回卷——不让出
+  }
+  if (s->backgroundWaitMs > 0) {  // 收尾截止已过：让出后由主循环收口（该 G 不再被取走）
+    const ms_i64 deadline = platAtomicLoad(&s->bgDeadline, memory_order_acquire);
+    if (deadline >= 0 && platTimeMonotonicMs() >= deadline) {
+      return MS_SP_YIELD;
+    }
+  }
+  if (platAtomicLoad(&s->vmWaiting, memory_order_acquire) > 0) {
+    return MS_SP_YIELD;  // 在途 G（已置 RUNNING、正等 vmLock）不计入 RUNNABLE——不让出它就永远轮不到
+  }
+  platMutexLock(&s->mu);
+  const bool yield = yieldWantedLocked(s);
+  platMutexUnlock(&s->mu);
+  return yield ? MS_SP_YIELD : MS_SP_RUN;  // 单 G 时零让出：既有语义不变
 }
 
 // 死锁判定（08 §9 框架）：无 RUNNABLE/RUNNING ∧ 至少一个 WAITING/SLEEPING ∧ eventsPending == 0。
@@ -440,14 +519,16 @@ bool msSchedDeadlocked(MsSched* s) {
 
 // gcMarkRoots 尾接（24 §8：parked G 的栈由调度器持有作 root）。活 G（vm->g）的栈已由 gcMarkRoots 既有循环扫描；
 // 其余 G 扫 ctx：栈段（FORWARD 模式原地修正）+ 各帧 closure/defers（同 msErrorsMarkRoots）+ 开放 upvalue 链
-// allG 无锁遍历：T028 单 mutator——链唯一写者 msGNew 与 GC 同在主线程；T029 多 mutator 须经 safepoint 停稳后枚举
+// allG 无锁遍历：T029 单 mutator 时间片——字节码 G 的枚举（GC）与入链 msGNew（SPAWN）同在持 vmLock 的线程
 void msSchedMarkRoots(MsVM* vm) {
   for (MsG* g = vm->sched->allG; g != NULL; g = g->nextAll) {
+    gcMarkObjField(vm, &g->future);  // T029：go-Future 是 G 的 root（脚本弃置 Future 后子 G 仍须安全完成）
     if (g == vm->g) {
       continue;
     }
     MsGCtx* c = &g->ctx;
     gcMarkValueRange(vm, c->stack, c->stackTop);
+    gcMarkSlot(vm, &c->curExc);  // T029：parked G 进行中的异常（nil 时 gcMarkSlot 自行跳过）
     for (int32_t i = 0; i < c->frameCount; i++) {
       gcMarkObjField(vm, &c->frames[i].closure);
       gcMarkObjField(vm, &c->frames[i].defers);
@@ -457,4 +538,33 @@ void msSchedMarkRoots(MsVM* vm) {
       link = &(*link)->next;
     }
   }
+}
+
+// goroutineStats 一行文本（24 §9；runtime 模块与 MS_VM_STATS 报表共用）
+int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap) {
+  int32_t runq = msSchedGlobalLen(s);
+  for (int32_t i = 0; i < s->workerCount; i++) {
+    runq += msSchedRunqLen(&s->workers[i]);
+  }
+  const ms_u64 sliceUs = s->sliceCount > 0 ? s->sliceNs / s->sliceCount / 1000u : 0;
+  return snprintf(buf, cap,
+                  "sched: runnable=%d running=%d waiting=%d sleeping=%d dead=%d runq=%d steals=%d "
+                  "spawned=%llu yields=%llu slice_us=%llu",
+                  msSchedCountState(s, MS_G_RUNNABLE), msSchedCountState(s, MS_G_RUNNING),
+                  msSchedCountState(s, MS_G_WAITING), msSchedCountState(s, MS_G_SLEEPING),
+                  msSchedCountState(s, MS_G_DEAD), runq, msSchedStealCount(s), (unsigned long long)s->spawnCount,
+                  (unsigned long long)s->yieldCount, (unsigned long long)sliceUs);
+}
+
+// env MS_BG_WAIT_MS（十进制 ms）：前导空白（strtol 自行跳过，须前置拦截）/ 尾随垃圾 / 非正 / 超一小时回落 0
+int32_t msBackgroundWaitMs(void) {
+  const char* env = getenv("MS_BG_WAIT_MS");
+  if (env != NULL && env[0] > ' ') {
+    char* end = NULL;
+    const long v = strtol(env, &end, 10);
+    if (end != env && *end == '\0' && v > 0 && v <= 3600000L) {
+      return (int32_t)v;
+    }
+  }
+  return 0;
 }

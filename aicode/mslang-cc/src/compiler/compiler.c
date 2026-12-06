@@ -698,6 +698,7 @@ static void compileComprBody(FuncState* fs, const AstNode* n, int32_t acc, int32
   compileExpr(fs, n->as.compr.fors[forIdx].iter);  // 迭代源在第 i 层子句域求值（03 §2）
   emitOp(fs, OP_GET_ITER, n->line);
   int32_t lTop = fs->chunk->codeLen;
+  emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：循环头检查点（每轮一次；continue 与回边皆落于此）
   int32_t jExit = emitJump(fs, OP_FOR_ITER, n->line);
   // T018：本子句 fresh 目标被后续子树闭包捕获（04 §4）——产出后、落盘前闭合上一轮开放 upvalue
   //（捕获槽以本推导式伪帧为根收集，与 compileFuncProto 的 isLocal 判定同基准）
@@ -999,6 +1000,7 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
           compileExpr(fs, n->as.call.args[i]);
         }
         int32_t k = nameConst(fs, m->as.memberExpr.name, m->as.memberExpr.nameLen);
+        emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：CALL 前检查点（21 §6）
         emitConstOp(fs, OP_CALL_METHOD, k, n->line);
         emitByte(fs, chunkAddIcSlot(fs->chunk));  // T022：IC 槽（接收者非实例/类时 VM 自然跳过）
         emitByte(fs, (ms_u8)n->as.call.count);
@@ -1009,6 +1011,7 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
       for (int32_t i = 0; i < n->as.call.count; i++) {
         compileExpr(fs, n->as.call.args[i]);
       }
+      emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：CALL 前检查点（21 §6）
       emitOp(fs, OP_CALL, n->line);
       emitByte(fs, (ms_u8)n->as.call.count);
       emitByte(fs, (ms_u8)(spreadLast ? 1 : 0));  // flags：末位展开位
@@ -1073,6 +1076,32 @@ static void compileExpr(FuncState* fs, const AstNode* n) {
       } else {  // binder 已诊断（MSE_BIND_THIS_OUTSIDE）：仅保持栈平衡占位
         emitOp(fs, OP_LOAD_NIL, n->line);
       }
+      break;
+    }
+    case AST_AWAIT:  // T029：await 最小形态（join）——操作数 + AWAIT（挂起 / 结果 / 重抛由 VM 分派）
+      compileExpr(fs, n->as.unary.operand);
+      emitOp(fs, OP_AWAIT, n->line);
+      break;
+    case AST_GO: {  // T029：go f(args) → [callee, a1..an] → SPAWN → [Future]（03 §8）
+      const AstNode* call = n->as.unary.operand;
+      if (call->kind != AST_CALL) {  // go 只作用于调用表达式（裸 go f 无 Future 可返回）
+        compErr(fs, n, 2, "'go' requires a call expression");
+        emitOp(fs, OP_LOAD_NIL, n->line);
+        break;
+      }
+      const int32_t argc = call->as.call.count;
+      if (argc > 255) {  // SPAWN argc 为 u8 操作数
+        compErr(fs, n, 1, "too many arguments in go call");
+        emitOp(fs, OP_LOAD_NIL, n->line);
+        break;
+      }
+      compileExpr(fs, call->as.call.callee);  // 任意可调用表达式（成员调用经 GET_ATTR 物化 bound）
+      for (int32_t i = 0; i < argc; i++) {
+        compileExpr(fs, call->as.call.args[i]);
+      }
+      emitOp(fs, OP_SPAWN, n->line);
+      emitByte(fs, (ms_u8)argc);
+      emitByte(fs, (ms_u8)(argc > 0 && call->as.call.spread[argc - 1] ? 1 : 0));  // flags 同 CALL：末位展开位
       break;
     }
     default:
@@ -1762,6 +1791,8 @@ static void compileFuncProto(FuncState* fs, const AstNode* n, bool isMethod, Chu
       proto->upvalDescs[i].index = (ms_u8)inner.upvals[i].index;
     }
   }
+  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6）；生成器恢复自保存的 ip
+                                                // 续跑、不重经此处（其抢占由循环头 / CALL 前检查点覆盖）
   if (body != NULL) {
     for (int32_t i = 0; i < body->as.list.count; i++) {
       compileStmt(&inner, body->as.list.items[i]);
@@ -1941,6 +1972,7 @@ static void compileFor(FuncState* fs, AstNode* n) {
     compileExpr(fs, n->as.forStmt.iter);
     emitOp(fs, OP_GET_ITER, n->line);
     int32_t lTop = fs->chunk->codeLen;
+    emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：循环头检查点
     currentLoop(fs)->contTarget = lTop;
     int32_t jExit = emitJump(fs, OP_FOR_ITER, n->line);
     AstNode* target = n->as.forStmt.target;
@@ -1979,6 +2011,7 @@ static void compileFor(FuncState* fs, AstNode* n) {
     compileStmt(fs, init);  // TRI：简单语句（可省略）
   }
   int32_t lTop = fs->chunk->codeLen;
+  emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：循环头检查点
   if (freshCarry) {
     localOp(fs, OP_LOAD_LOCAL, carry, n->line);
     localOp(fs, OP_STORE_LOCAL, fresh, n->line);  // W_k = carry（Go 1.22：每轮新鲜变量自携带拷贝）
@@ -2021,6 +2054,7 @@ static void compileFor(FuncState* fs, AstNode* n) {
 static void compileWhile(FuncState* fs, AstNode* n) {
   beginLoop(fs, false);
   int32_t lTop = fs->chunk->codeLen;
+  emitOp(fs, OP_CHECK_SAFEPOINT, n->line);  // T029：循环头检查点
   currentLoop(fs)->contTarget = lTop;
   compileExpr(fs, n->as.whileStmt.cond);
   int32_t jExit = emitJump(fs, OP_JMP_IF_FALSE, n->line);

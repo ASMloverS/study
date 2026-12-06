@@ -1,5 +1,5 @@
 // 调度器骨架（T028，24 §1-§4 §8 §9）：G（执行上下文 + 状态）/ M（worker + 本地 runq）/ 全局 runq / 窃取 / park；
-// 寄存器换入换出（spec §2 不变式）。多 worker 并发执行字节码归 T029（per-worker 活寄存器）
+// 寄存器换入换出（spec §2 不变式）。T029：单 mutator 时间片——字节码 G 的执行由 vmLock 串行化（真并行见 T029 spec §8）
 #ifndef INCLUDE_MS_SCHED_SCHED_H_
 #define INCLUDE_MS_SCHED_SCHED_H_
 
@@ -16,6 +16,7 @@
 #define MS_SCHED_DEFAULT_MAX 8   // 缺省 worker 封顶（任务书 §6：大核机器默认偏高）
 #define MS_SCHED_MAX_WORKERS 64  // MS_SCHED_WORKERS 显式上限（workers 数组维度）
 #define MS_RUNQ_CAP 256          // 本地 runq 容量（满则旧半队溢入全局 runq）
+#define MS_SAFEPOINT_BUDGET 1000  // 检查点预算（本机 Debug MSVC 实测 ≈ 0.24ms / 周期）；新 G 以满预算起步
 
 typedef enum MsGState { MS_G_DEAD = 0, MS_G_RUNNABLE, MS_G_RUNNING, MS_G_WAITING, MS_G_SLEEPING } MsGState;
 
@@ -32,9 +33,17 @@ typedef struct MsGCtx {
   MsTryRecord* tryStack;
   int32_t tryCount, tryCap;
   int32_t safepointBudget;
+  // T029：错误槽与 C 层重入深度按 G 换入换出（异常隔离的根 mechanism，spec 裁决 2）；curExc 为 GC root
+  bool hasError;
+  char errMsg[240];
+  int32_t errLine;
+  MsValue curExc;
+  int32_t callDepth;
 } MsGCtx;
 
 typedef struct MsM MsM;
+typedef struct MsObjFuture MsObjFuture;    // Future 对象（sched/future.h；按指针避免头环）
+typedef struct MsSpawnThunk MsSpawnThunk;  // go 入口 thunk（vm/spawn.h；按指针避免头环）
 
 struct MsG {
   MsGState state;
@@ -46,6 +55,11 @@ struct MsG {
   MsM* owner;  // 最近运行的 worker（NULL = 未运行过）；写者 = 正在运行该 G 的 worker；跨线程读（Task 5 GC roots）须经
                // safepoint 同步
   MsG* nextAll;  // allG 链
+  // ---- T029（字节码 G）：除 cancel 外均由运行它的 worker 在 vmLock 内读写 ----
+  MsObjFuture* future;  // go-Future：G 的 GC root（msSchedMarkRoots）；G 死亡时置 NULL
+  MsSpawnThunk* thunk;  // go 入口 thunk；G 死亡 / msSchedFree 时 free（单块分配）
+  int32_t runDepth;     // msVmRunFrames 嵌套深度；1 = 最外层（唯一可让出 / 挂起的层）
+  PlatAtomic cancel;  // 取消标记：runtime.cancel 置位，目标 G 下一预算耗尽的检查点消费（relaxed）
 };
 
 // 本地 runq（owner 尾进头出 FIFO；窃取者持锁从头取半队）
@@ -74,7 +88,7 @@ struct MsSched {
   MsM* workers;
   MsG* mainG;  // 主 G（msVmInit 创建；活于 VM）
   // 全部 G；入链（msGNew）受 mu 保护，整链拆解（msSchedFree）在全部 worker join 后进行；
-  // T028 root 枚举无锁——单 mutator，依据见 msSchedMarkRoots 注释；T029 多 mutator 须 safepoint 停稳
+  // T029：root 枚举无锁——字节码 G 的枚举与入链同在持 vmLock 的线程，依据见 msSchedMarkRoots 注释
   MsG* allG;
   int32_t nextGId;
   PlatMutex mu;   // 保护 allG / 全局 runq / sleepingCount / stop / G 状态迁移
@@ -82,10 +96,23 @@ struct MsSched {
   int32_t sleepingCount;
   int32_t completedCount;  // G 进入 DEAD 时 +1：主循环等待后台 G 结束的变更信号（mu 保护）
   bool stop;
-  int32_t backgroundWaitMs;  // runtime.backgroundWaitMs（24 §4；缺省 0 = 主 G 结束即退出；模块归 T036）
-  int32_t eventsPending;     // 死锁判定：定时器 / IO / 就绪 channel 待办计数（T028 恒 0）
-  bool deadlock;             // msSchedMain 判定死锁退出（ms.c → 退出码 2）
-  size_t stackMaxBytes;      // 新 G 的缺省栈预算（env 解析一次）
+  int32_t
+      backgroundWaitMs;  // runtime.backgroundWaitMs（24 §4；env MS_BG_WAIT_MS；缺省 0 = 主 G 结束即退出；模块归 T036）
+  PlatAtomic bgDeadline;  // T029：主 G 结束后的收尾截止（ms，单调钟；< 0 = 未起算）。写者主线程（release），
+                          // 读者为持 vmLock 的 worker（acquire）
+  PlatMutex vmLock;  // T029 单 mutator 大锁：字节码 G 的 enter / 执行 / leave / GC 枚举 / 错误槽读写只在持锁线程
+  PlatAtomic vmWaiting;  // T029：已取走字节码 G、正阻塞在 vmLock 上的 worker 数（在途 G——取 G 时即置 RUNNING，不计入
+                         // RUNNABLE）。持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
+  PlatAtomic vmLockEpoch;  // T029：vmLock 的取锁代际（每次取到锁 +1）。释放者等它变化 = 已有他人取到锁（SRWLock 非 FIFO
+                           // 的交接保障）
+  // ---- T029 统计（vmLock 内写；msSchedStatsLine 读）----
+  ms_u64 spawnCount;      // SPAWN 次数
+  ms_u64 yieldCount;      // 让出次数
+  ms_u64 sliceCount;      // 字节码 G 时间片（一次运行）计数
+  ms_u64 sliceNs;         // 时间片累计耗时（ns）
+  int32_t eventsPending;  // 死锁判定：定时器 / IO / 就绪 channel 待办计数（T028 恒 0）
+  bool deadlock;          // msSchedMain 判定死锁退出（ms.c → 退出码 2）
+  size_t stackMaxBytes;   // 新 G 的缺省栈预算（env 解析一次）
   PlatAtomic stealCount;
   MsG** globalRunq;  // 全局 runq（简单 FIFO，mu 保护）
   int32_t globalHead, globalTail, globalCap;
@@ -123,13 +150,27 @@ MsG* msSchedFindWork(MsM* m);      // 本地 → 全局 → 窃取 → [netpoll 
 void msSchedPark(MsM* m);          // 条件变量休眠直至 stop 或有 RUNNABLE
 int32_t msSchedWaitChange(
     MsM* m, int32_t seenCompleted);  // 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成；返回当前 completedCount
+// 限时变体（收尾截止）：limitMs ≥ 0 时至多等到时限——他 worker 上长跑 / 让出弹跳的 G
+// 不发任何状态变化信号，无限等待会错过截止
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs);
 // 判定 / 观测
 bool msSchedHasRunnable(MsSched* s);
 bool msSchedDeadlocked(MsSched* s);  // spec §3：无 RUNNABLE/RUNNING ∧ 全员 WAITING/SLEEPING ∧ eventsPending == 0
 bool msSchedStopping(MsSched* s);
 int32_t msSchedSleepingCount(MsSched* s);
 int32_t msSchedStealCount(MsSched* s);
-void msSchedSafePoint(MsVM* vm);  // CHECK_SAFEPOINT 统一入口（T028 空钩子；T029 抢占决策）
+// ---- T029 ----
+typedef enum MsSafePoint { MS_SP_RUN = 0, MS_SP_YIELD, MS_SP_CANCEL } MsSafePoint;
+// CHECK_SAFEPOINT 统一入口（预算耗尽时调用，spec §3.2）。CANCEL = 取消标记已取走（调用方抛 CancelledError）；
+// YIELD = 当前 G 应让出（调用方保存 ip 后退出 dispatch）；RUN = 续行。调用方为持 vmLock 的 mutator
+MsSafePoint msSchedSafePoint(MsVM* vm);
+// 让出的 G 入全局 runq 尾且不唤醒 worker（findWork 本地优先——回本地尾会饿死全局队列的 G；Go 同款）
+void msSchedDefer(MsSched* s, MsG* g);
+// goroutineStats 一行文本（24 §9；runtime 模块与 MS_VM_STATS 报表共用）；返回 snprintf 语义长度。
+// 调用方须为持 vmLock 的 mutator，或调度器已停（内部取 mu / runq 锁）
+int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);
+// env MS_BG_WAIT_MS（十进制 ms）：前导空白 / 尾随垃圾 / 非正 / 超一小时一律回落 0
+int32_t msBackgroundWaitMs(void);
 void msSchedMarkRoots(MsVM* vm);  // gcMarkRoots 尾接：parked G 的 ctx（Task 5）
 
 #endif  // INCLUDE_MS_SCHED_SCHED_H_

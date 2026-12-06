@@ -165,7 +165,7 @@ static void disasmChunk(const Chunk* c, FILE* out, bool isModule) {
     fprintf(out, "%04d %-16s", off, msOpNames[op]);
     // CALL/CALL_METHOD 尾字节为 flags：非零（末位 * 展开）才呈现，0 时保持基线文本不变（T018）
     int32_t nPrint = operandCount;
-    bool callFlags = op == OP_CALL || op == OP_CALL_METHOD;
+    bool callFlags = op == OP_CALL || op == OP_CALL_METHOD || op == OP_SPAWN;  // T029：SPAWN 尾字节同为 flags
     if (callFlags) {
       nPrint--;
     }

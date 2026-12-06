@@ -54,6 +54,7 @@ typedef struct PlatCond {
 bool platCondInit(PlatCond* c);
 void platCondDestroy(PlatCond* c);
 void platCondWait(PlatCond* c, PlatMutex* m);  // 存在虚假唤醒，调用方必须以谓词循环包裹
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms);  // 限时等待（false = 超时）；虚假唤醒同上
 void platCondSignal(PlatCond* c);
 void platCondBroadcast(PlatCond* c);
 

@@ -192,7 +192,7 @@ const MsOpndLayout msOpLayouts[OP__COUNT] = {
     OPL_U8,           // SELECT_ARM
     OPL_SPECIAL,      // SELECT_GO
     OPL_NONE,         // SELECT_COMMIT
-    OPL_NONE,         // SPAWN
+    OPL_U8_U8,        // SPAWN（argc + flags，T029；与 CALL 同形）
     OPL_NONE,         // AWAIT
     OPL_U8,           // BUILD_LIST
     OPL_U8,           // BUILD_MAP

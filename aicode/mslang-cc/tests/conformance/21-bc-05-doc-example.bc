@@ -5,7 +5,7 @@ consts 5
   2 string "print"
   3 int 1
   4 int 2
-code 27
+code 29
 0000 LOAD_CONST       0 ; <func add>
 0002 MAKE_FUNCTION    0
 0004 DEF_GLOBAL       1 ; "add"
@@ -14,11 +14,13 @@ code 27
 0011 LOAD_GLOBAL_IC   1 1 ; "add"
 0014 LOAD_CONST       3 ; 1
 0016 LOAD_CONST       4 ; 2
-0018 CALL             2
-0021 CALL             1
-0024 POP
-0025 LOAD_NIL
-0026 RETURN
+0018 CHECK_SAFEPOINT
+0019 CALL             2
+0022 CHECK_SAFEPOINT
+0023 CALL             1
+0026 POP
+0027 LOAD_NIL
+0028 RETURN
 upvalues 0
 icslots 2
 lines 2
@@ -26,11 +28,12 @@ lines 2
   0008 2
 ; func add
 consts 0
-code 6
-0000 LOAD_LOCAL       0
-0002 LOAD_LOCAL       1
-0004 BINARY_ADD
-0005 RETURN
+code 7
+0000 CHECK_SAFEPOINT
+0001 LOAD_LOCAL       0
+0003 LOAD_LOCAL       1
+0005 BINARY_ADD
+0006 RETURN
 upvalues 0
 icslots 0
 lines 1
