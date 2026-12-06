@@ -2630,6 +2630,103 @@ Expected: 208/208（含 `conformance_05-func-await-toplevel` 的更新期望）�
 Run（工程目录）: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
 ---
 
+## Task 2b: Task 2 自查跟进——后台 G 留帧而死时先闭合其开放 upvalue
+
+**Files:**
+- Modify: `src/sched/worker.c`（`runBytecodeG` 尾部）、`tests/unit/test_go_future.c`（追加 1 用例）
+
+**背景（控制器推演发现，Task 1 与 Task 2 两项修正的组合）:**
+1. Task 1 的结束判定把"错误槽已置"也算结束——直写槽错误（`OP_INHERIT_INIT` 的 MRO 冲突 SyntaxError、`OP_IMPORT` 的被导入模块
+   语法错等）只置 `hasError`、不 unwind、**留帧**返回（`vm.c` 的 `OP_INHERIT_INIT` 分支 `goto dispatchExit`）。
+2. Task 2 的即死即收在 G 结束时释放其栈 / 帧缓冲。
+
+若后台 G 在函数内创建过捕获其本地变量的闭包并让闭包逃逸（存入全局、交给别的 G），随后以直写槽错误留帧而死：其开放 upvalue 的
+`location` 仍指向它的栈槽——栈缓冲被释放后，`msObjUpvalueMarkChildren`（GC 标记）或闭包的 `LOAD_UPVAL` 即解引用已释放内存。
+正常返回与 uncaught 异常（unwind 逐帧闭合）两条死亡路径不受影响。修法: 回收前、仍在换入态时闭合该 G 的全部开放 upvalue
+（值留在 `closed`，与 unwind 逐帧闭合的语义一致）。
+
+- [ ] **Step 2b.1: 写失败测试**（`test_go_future.c` 在 `goRequiresCall` 之后、`int main` 之前追加；表尾（`      goRequiresCall,` 之后）
+  追加 `      deadGUpvaluesClosed,`，序号 22）
+
+```c
+TEST(deadGUpvaluesClosed) {  // 直写槽错误（MRO 冲突，不 unwind）留帧而死的后台 G：开放 upvalue 先闭合再回收栈——闭包仍读到 7
+  GoRun g;
+  goRunInit(&g,
+            "var save = nil\n"
+            "func work() {\n"
+            "    var n = 7\n"
+            "    save = func() { return n }\n"
+            "    class X {\n"
+            "    }\n"
+            "    class Y {\n"
+            "    }\n"
+            "    class A : X, Y {\n"
+            "    }\n"
+            "    class B : Y, X {\n"
+            "    }\n"
+            "    class C : A, B {\n"
+            "    }\n"
+            "}\n"
+            "var j = go work()\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught\")\n"
+            "}\n"
+            "print(save())\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught\n7\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    char* trace = goTrace(&g);
+    EXPECT(ctx, strstr(trace, "SyntaxError: cannot create a consistent MRO") != NULL);
+    free(trace);
+  }
+  goRunFree(&g);
+}
+```
+
+Run: `cmake --build build`，然后 `build\tests\test_go_future.exe 22`
+Expected: 红——输出缺 `7`（读到已释放栈上的垃圾值 / 崩溃）。把实际输出记入报告。
+
+- [ ] **Step 2b.2: `src/sched/worker.c`——回收前闭合开放 upvalue**
+
+`runBytecodeG` 尾部——将
+
+```c
+  msGLeave(vm);
+  if (finished && g != s->mainG) {
+```
+
+替换为
+
+```c
+  if (finished && g != s->mainG && vm->openUpvalues != NULL) {
+    msVmCloseUpvalues(vm, vm->stack);  // 直写槽错误不 unwind 而留帧：先闭合其全部开放 upvalue（值留 closed），才可回收栈缓冲
+  }
+  msGLeave(vm);
+  if (finished && g != s->mainG) {
+```
+
+- [ ] **Step 2b.3: 验证 + 提交**
+
+Run: `cmake --build build`，然后 `build\tests\test_go_future.exe 22` → 通过；`ctest --test-dir build -R "^go_future$" --output-on-failure` → 23/23；
+`ctest --test-dir build --output-on-failure` → 208/208。
+
+提交信息:
+
+```text
+🐛 fix(sched): close a dead G's open upvalues before reclaiming its stack
+```
+
+Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
+
+---
+
 ## Task 3: 宿主 traceback 钩子与端到端 fixtures
 
 **Files:**
@@ -2798,7 +2895,7 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
 - Create: `tests/fixtures/go/cancel.{ms,out,env}`
 
 - [ ] **Step 4.1: 写失败测试**（`test_go_future.c` 在 `goRequiresCall` 之后追加 4 用例；表尾追加 cancelCaught、cancelUncaught、
-cancelAsyncFutureFalse、runtimeGate，序号 22–25；分两次写入）
+cancelAsyncFutureFalse、runtimeGate，序号 23–26；分两次写入）
 
 第 1 次写入:
 
@@ -3060,7 +3157,7 @@ static const struct {
 - [ ] **Step 4.3: 跑绿 + 全量 + 提交**
 
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$|fixture_go_cancel" --output-on-failure`
-Expected: `go_future` 26 用例全过；`fixture_go_cancel` 通过。
+Expected: `go_future` 27 用例全过；`fixture_go_cancel` 通过。
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 215/215。
@@ -3195,6 +3292,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **收尾截止限时等待 + 感知在途 G**（评审跟进）: 后台 G 被别的 worker 窃取后可能不发任何信号地"截止让出 → 重入队"弹跳；主循环收尾窗口内用 `msSchedWaitChangeMs` 限时等待，退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途后台 G"；死锁报错在 `vmLock` 临界区内写。
 - **在途 G 计入让出判定 + 释放后交接等待**（实现期发现）: worker 取走字节码 G 时即置 RUNNING、随后才取 `vmLock`；持有者只看 RUNNABLE 则被窃走的 G 饿死——`MsSched.vmWaiting`（等锁前自增、取锁后自减）> 0 即让出；且 SRWLock 非 FIFO，释放者须等取锁代际变化（他人已取到锁）再去找活，否则会抢在被唤醒的在途者之前。
 - **即死即收在 `vmLock` 临界区内并 `memset` 清零 ctx**（实现期发现）: `msSchedMarkRoots` 无锁遍历含 DEAD 的 `allG`，ctx 的写入必须同在锁内且"指针 NULL ⇒ 计数 0"。
+- **留帧而死的 G 先闭合开放 upvalue 再回收栈**（实现期发现）: 直写槽错误不 unwind 而留帧——`msVmCloseUpvalues(vm, vm->stack)` 后才回收，否则逃逸闭包经 upvalue 读已释放内存。
 
 与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）。
 ```
@@ -3214,7 +3312,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 ```markdown
 ## 5. 测试计划（实际落地）
 
-### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，26 用例）
+### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，27 用例）
 
 | 用例 | 验证 |
 |------|------|
@@ -3240,6 +3338,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 | `childArityErrorFails` | 实参错误在子 G 内以 ArgumentError 失败 |
 | `preemptInterleave` | 两热循环 G 中点互见对方进度 > 0（缺省 worker 数——含子 G 被窃走后"在途"的路径） |
 | `goRequiresCall` | `go x` 编译错；SPAWN 进入反汇编 |
+| `deadGUpvaluesClosed` | 留帧而死的后台 G（直写槽错误）：开放 upvalue 先闭合再回收栈，逃逸闭包仍读到 7 |
 | `cancelCaught` | 目标 G 在 try 内捕获 CancelledError；完成后 cancel 返回 false |
 | `cancelUncaught` | 未捕获取消 → FAILED(CancelledError)，主 G await 重抛可捕获 |
 | `cancelAsyncFutureFalse` | async Future / 已完成 → false；非 Future → TypeError 槽 |

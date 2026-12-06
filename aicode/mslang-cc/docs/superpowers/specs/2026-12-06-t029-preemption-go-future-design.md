@@ -81,6 +81,9 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
 - **（22）即死即收在 `vmLock` 临界区内**（实现期发现）: `msSchedMarkRoots` 无锁遍历 `allG`（含 DEAD G），以"ctx 写入同在 vmLock 内"为
   前提；回收须在 `runBytecodeG` 的 `msGLeave` 之后、解锁之前完成，且 `memset` 清零整个 ctx（DEAD G 仍在 `allG`: 指针置 NULL 的同时
   计数须归零，否则 root 枚举解引用 NULL）。
+- **（23）留帧而死的 G 先闭合其开放 upvalue**（实现期发现，(17) 与 (22) 的组合）: 直写槽错误不 unwind 而留帧——帧上仍开放的
+  upvalue（`location` 指向本 G 栈槽，可能已被逃逸闭包 / 别的 G 共享）在栈缓冲回收后悬垂。回收前、仍在换入态时
+  `msVmCloseUpvalues(vm, vm->stack)` 闭合该 G 链上的全部 upvalue（值留 `closed`，与 unwind 逐帧闭合语义一致）。
 
 明确不做: channel / select（T030）、async fn 与 Future 完整消费链（T031）、runtime 公开模块（T036）、唤醒式取消、
 timers / netpoller（T032）、多 mutator 真并行（后续任务）。
@@ -121,7 +124,8 @@ vmWaiting++ → lock(vmLock) → vmWaiting-- → RUNNING → msGEnter → msVmRu
                     非主 G: 释放 ctx 缓冲与 thunk、memset ctx、future = NULL（即死即收）；主 G 不经收尾（裁决 18）
   state == RUNNING → 让出: RUNNABLE + 入全局 runq 尾（不唤醒）
   state == WAITING → await 挂起: 无事（已在 future->waiters）
-  → msGLeave →［结束的非主 G 在此回收，仍在 vmLock 内——裁决 22］→ unlock；结束时 completedCount++ + broadcast
+  →［结束的非主 G 若仍有开放 upvalue：全部闭合（裁决 23）］→ msGLeave →［结束的非主 G 在此回收，仍在 vmLock 内——裁决 22］
+  → unlock →［有在途者则等他人取到锁（裁决 21b）］；结束时 completedCount++ + broadcast
 ```
 
 - 让出点 = CHECK_SAFEPOINT 处理器：`frame->ip = ip` 后 `goto dispatchExit`（无错误）；恢复即重入 `msVmRunFrames`。
@@ -231,6 +235,7 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `waitChangeTimesOut` | 限时等待：无状态变化时于时限附近返回 |
 | `bytecodeGOnWorkerThread` | worker 线程持 vmLock 运行字节码 G（跨线程 enter / leave）的确定性用例 |
 | `goRequiresCall` | `go x` 编译错；`OP_SPAWN` 反汇编含 argc |
+| `deadGUpvaluesClosed` | 留帧而死的后台 G（直写槽错误）：开放 upvalue 先闭合再回收栈，逃逸闭包仍读到 7 |
 
 fixtures `tests/fixtures/go/`: `basic`（42）、`preempt`（两热循环 `200000 200000`）、`spawn_storm`（328350）、
 `isolation`（`.env MS_BG_WAIT_MS=2000`；stdout `main done`、`.err` 针 `ValueError: boom`、退出码 0）、
