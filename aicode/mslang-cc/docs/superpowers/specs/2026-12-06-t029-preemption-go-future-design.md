@@ -65,6 +65,12 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   让出 / 挂起路径经 PRE_DISPATCH 把关必无错误，故"带错误返回"恒为结束（T028 `msWorkerRun` 无条件置 DEAD 的语义保持）。
 - **（18）结束收尾只管带 Future 的后台 G**: 主 G 的 uncaught 物化与打印属宿主（`msVmRun` 返回后读错误槽；`ms.c` 按 `errMsg`
   前缀 `SyntaxError:` 路由退出码 3）——worker 侧不得改写主 G 的错误槽。
+- **（19）最外层 `entry` 恒为 G 基底帧**（实现期发现）: `msVmRunFrames` 在 `runDepth == 1` 时以 1 为 entry——让出后重入时
+  `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过），
+  且每弹一帧都多一次调度往返。
+- **（20）收尾截止须限时等待并感知在途 G**（实现期发现）: 主 G 结束的 broadcast 唤醒空闲 worker 窃取后台 G；截止过后该 G 在别的
+  线程上"让出 → 全局重入队 → 再取走"弹跳而不发任何信号。主循环在收尾窗口内用 `msSchedWaitChangeMs`（`platCondTimedWait`）限时等待，
+  退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途（RUNNING）后台 G"；死锁报错在 `vmLock` 临界区内写。
 
 明确不做: channel / select（T030）、async fn 与 Future 完整消费链（T031）、runtime 公开模块（T036）、唤醒式取消、
 timers / netpoller（T032）、多 mutator 真并行（后续任务）。
@@ -129,9 +135,9 @@ stop ∨ 存在 RUNNABLE 的 G → YIELD；否则 RUN
 
 ### 3.3 主循环与退出策略（`msSchedMain`）
 
-- start → `msWorkerRun(m0, mainG)` → 循环 { 主 G DEAD: 起算 `bgDeadline`；`bg ≤ 0` ∨ 无 RUNNABLE ∨ 已过截止 → 退出；
-  findWork → 运行；落空 → 死锁判定否则 `msSchedWaitChange` } → stop → **换回主 G**。
-- 死锁报错写错误槽前先持 `vmLock` 换回主 G（否则报错被换回覆盖）。
+- start → `msWorkerRun(m0, mainG)` → 循环 { 主 G DEAD 且 `bg ≤ 0` → 退出；`bg > 0`: 起算 `bgDeadline`，已过截止 ∨（无 RUNNABLE ∧
+  无在途后台 G）→ 退出，否则 findWork → 运行 / 落空则死锁判定否则 `msSchedWaitChange`（收尾窗口内用限时变体）} → stop → **换回主 G**。
+- 死锁报错 `failDeadlock`: 持 `vmLock` 换回主 G 后在临界区内写错误槽。
 - `MS_BG_WAIT_MS` 在 `msSchedInit` 解析一次；T028 的 in-flight 假 G 仍经 `msSchedStop` 的 join 跑完。
 
 ## 4. 编译器与 VM 指令
@@ -210,6 +216,9 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | fixture `modules/go_await_init` | 模块顶层 PENDING await（import 触发）→ RuntimeError 文案，退出码 1 |
 | `droppedFutureSurvivesGc` | `MS_GC_STRESS=1` + `MS_GC_YOUNG_KB=4`: 弃置 Future 的子 G 照常完成 |
 | `statsLine` | `msSchedStatsLine` 含全部字段；spawn / 让出计数随脚本递增 |
+| `yieldPreservesOuterCatch` | 函数深处让出后重入：异常 unwind 不被重入深度截断，外层 catch 生效 |
+| `waitChangeTimesOut` | 限时等待：无状态变化时于时限附近返回 |
+| `bytecodeGOnWorkerThread` | worker 线程持 vmLock 运行字节码 G（跨线程 enter / leave）的确定性用例 |
 | `goRequiresCall` | `go x` 编译错；`OP_SPAWN` 反汇编含 argc |
 
 fixtures `tests/fixtures/go/`: `basic`（42）、`preempt`（两热循环 `200000 200000`）、`spawn_storm`（328350）、

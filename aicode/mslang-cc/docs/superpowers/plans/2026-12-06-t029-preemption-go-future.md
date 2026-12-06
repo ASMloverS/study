@@ -789,10 +789,22 @@ void msSchedMain(MsVM* vm) {
 
 - [ ] **Step 1.6: `src/vm/vm.c`——runDepth、CHECK_SAFEPOINT 处理器、`sched:` 报表行**（4 处编辑）
 
-(a) `msVmRunFrames` 局部之后（`  int32_t unwIp_ = 0, unwTop_ = 0;   // T023：resume 点回带（同上）` 的下一行）插入
+(a) `msVmRunFrames` 开头——将
 
 ```c
+void msVmRunFrames(MsVM* vm) {
+  const int32_t entry = vm->frameCount;  // 入口帧序：弹出即收口（嵌套执行 msVmCallValue 归 Task 5）
+```
+
+替换为（`runDepth++` 须先于 `entry` 的计算；最外层 entry 恒为 G 基底帧的缘由见 Task 1b 背景 1——原稿把 `runDepth++` 放在局部声明
+之后、`entry` 取当前 `frameCount`，Task 1b 评审跟进已修正，此处为最终形态）:
+
+```c
+void msVmRunFrames(MsVM* vm) {
   vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
+  // T029：最外层的 entry 恒为 G 的基底帧——让出后重入时 frameCount 可能 > 1，若以当前 frameCount 为 entry，
+  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer 被跳过）
+  const int32_t entry = vm->g->runDepth == 1 ? 1 : vm->frameCount;  // 嵌套层：弹出即收口（msVmCallValue）
 ```
 
 (b) 函数尾——将
@@ -883,7 +895,7 @@ Expected: 构建零告警；序号 0（perGErrorSlots）、2（singleGNeverYield
 替换为
 
 ```c
-  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6；生成器每次恢复同样经此）
+  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6）；生成器恢复自保存的 ip 续跑、不重经此处（其抢占由循环头 / CALL 前检查点覆盖）
   if (body != NULL) {
     for (int32_t i = 0; i < body->as.list.count; i++) {
       compileStmt(&inner, body->as.list.items[i]);
@@ -1083,6 +1095,348 @@ Run（工程目录）: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Loca
 Expected: 新提交在 `t029-preemption-go-future` 分支上，其父为分支顶端的文档提交（`git log --oneline -4` 可见其下为计划提交与 spec 提交，均以 📝 开头）。
 ---
 
+## Task 1b: Task 1 评审跟进——重入基底帧、截止感知的收尾等待、死锁报错入锁、多 worker 确定性用例
+
+**Files:**
+- Modify: `src/vm/vm.c`（最外层 `entry` 恒为 1）、`src/plat/plat_thread.h` / `plat_thread.c`（`platCondTimedWait`）、
+  `src/sched/sched.h` / `sched.c`（`msSchedWaitChangeMs`）、`src/sched/worker.c`（退出策略循环 + `failDeadlock`）、
+  `src/compiler/compiler.c`（一处注释）、`tests/unit/test_go_future.c`（追加 3 用例）
+
+**背景（评审发现，Task 2 起可达）:**
+1. **重入截断异常 unwind（正确性）**: `msVmRunFrames` 以 `entry = vm->frameCount` 判定"弹穿入口帧 = 嵌套收口"。让出后重入时
+   `frameCount` 可能 > 1（在函数深处让出），此后每弹一帧都被当作嵌套收口而退出（多一次调度往返），**异常 unwind 也在重入深度处
+   截断——外层帧的 catch / defer 被跳过**（例: 在 `outer()` 的循环里让出，其后抛出的异常到不了调用方的 catch）。
+2. **收尾截止只在主线程清醒时被强制（挂死 / 提前退出）**: 主 G 结束的 broadcast 唤醒空闲 worker，它们窃取后台字节码 G 到别的线程上跑。
+   截止过后该 G 进入"让出 → 全局重入队 → 同一 worker 再取走 → 再让出"的弹跳——defer 不唤醒、只有 DEAD 才 broadcast，主循环的
+   `msSchedWaitChange` 无超时 → 永远等不到信号（**挂死**）；另一竞态下主循环见"无 RUNNABLE"（G 正在别处 RUNNING）立即退出
+   （**提前退出**，而非等到截止）。
+3. 多 worker 字节码路径（worker 线程持 `vmLock` 运行、跨线程 enter / leave）无确定性测试。
+4. 小项: `compiler.c` 函数入口检查点的注释"生成器每次恢复同样经此"失实（生成器自保存的 ip 续跑）；死锁报错在 `vmLock` 之外裸写错误槽。
+
+- [ ] **Step 1b.1: 写失败测试**（`test_go_future.c`——include 块 + `int main` 之前追加 3 用例；表尾（`      statsLine,` 之后）追加
+  `      yieldPreservesOuterCatch,`、`      waitChangeTimesOut,`、`      bytecodeGOnWorkerThread,`，序号 6–8；分两次写入）
+
+(1) include 块——将
+
+```c
+#include "plat/plat_time.h"
+#include "sched/sched.h"
+#include "test_harness.h"
+```
+
+替换为
+
+```c
+#include "obj/obj_map.h"
+#include "plat/plat_time.h"
+#include "sched/sched.h"
+#include "sched/stack.h"
+#include "test_harness.h"
+#include "vm/ic.h"
+```
+
+(2) `int main` 之前追加用例——第 1 次写入（用例 6–7）:
+
+```c
+TEST(yieldPreservesOuterCatch) {  // 函数深处让出后重入：异常 unwind 不被重入深度截断——外层帧的 catch 仍生效
+  setEnv("MS_SCHED_WORKERS", "1");
+  GoRun g;
+  goRunInit(&g,
+            "func inner() {\n"
+            "    var n = 0\n"
+            "    for i in range(200000) {\n"
+            "        n += i\n"
+            "    }\n"
+            "    throw ValueError(\"deep\")\n"
+            "}\n"
+            "func outer() {\n"
+            "    try {\n"
+            "        inner()\n"
+            "    } catch e {\n"
+            "        print(\"outer caught: ${e}\")\n"
+            "    }\n"
+            "}\n"
+            "outer()\n"
+            "print(\"main done\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    Say say = {g.out, ""};  // RUNNABLE 的假 G：令主 G 在 inner 的循环里（帧深 3）让出一次
+    msSchedEnqueue(g.vm.sched, msGNew(g.vm.sched, sayFn, &say));
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "outer caught: ValueError: deep\nmain done\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT(ctx, g.vm.sched->yieldCount >= 1);
+  }
+  setEnv("MS_SCHED_WORKERS", "");
+  goRunFree(&g);
+}
+
+TEST(waitChangeTimesOut) {  // msSchedWaitChangeMs：无状态变化时于时限附近返回——收尾截止不依赖任何信号
+  MsVM vm;
+  msVmInit(&vm);
+  const ms_i64 t0 = platTimeMonotonicMs();
+  const int32_t seen = msSchedWaitChangeMs(&vm.sched->workers[0], 0, 60);
+  const ms_i64 dt = platTimeMonotonicMs() - t0;
+  EXPECT_EQ(ctx, 0, seen);
+  EXPECT(ctx, dt >= 50 && dt < 5000);  // 宽松上界：只防"提前返回 / 永不返回"
+  msVmFree(&vm);
+}
+```
+第 2 次写入（用例 8——确定性多 worker 用例，T028 `waitChangeWakesAmongParked` 同款骨架）:
+
+```c
+TEST(bytecodeGOnWorkerThread) {  // worker 线程持 vmLock 运行字节码 G：换入时换出活于 VM 的主 G → 运行 → 换出 → DEAD → 完成 broadcast
+  setEnv("MS_SCHED_WORKERS", "2");
+  MsVM vm;
+  msVmInit(&vm);
+  setEnv("MS_SCHED_WORKERS", "");
+  MsSched* s = vm.sched;
+  FILE* out = tmpfile();  // MSVC：声明即初始化形（同 goRunInit）
+  vm.out = out;
+  Chunk c;
+  AstArena arena;
+  if (compileSrc("var t = 0\nfor i in range(3000) {\n    t += i\n}\nprint(t)\n", &c, &arena)) {
+    MsObjMap* ns = msObjMapNewPerm(&vm);  // bg 的全局表（vm.globals 尚未建；print 走内置回查）
+    chunkBindNs(&c, ns);
+    MsG* bg = msGNew(s, NULL, NULL);
+    msGEnter(&vm, bg);  // 主 G 换出；bg 栈首次分配
+    MsFrame frame = {&c, 0, 0, NULL, msIcBlockFor(&vm, &c), NULL};
+    EXPECT(ctx, msGFramePush(&vm, frame));
+    for (int32_t i = 0; i < c.localCount; i++) {
+      EXPECT(ctx, msVmPush(&vm, msValueNil()));  // 帧局部区（同 msVmRun 的模块帧装配）
+    }
+    msGLeave(&vm);
+    msGEnter(&vm, s->mainG);  // 主 G 重新活于 VM（T028 契约：run 前恒非空）
+    msSchedStart(s);
+    msSchedEnqueue(s, bg);  // 全局 runq + 唤醒 worker 1：只有它会取走 bg（本线程不参与 findWork）
+    const int32_t seen = msSchedWaitChange(&s->workers[0], 0);  // 本线程扮演主循环：睡到 bg 完成
+    EXPECT_EQ(ctx, 1, seen);
+    EXPECT(ctx, vm.g == NULL);  // worker 1 换出 bg 后 vm->g == NULL（换回主 G 是 msSchedMain 的事）
+    msSchedStop(s);
+    chunkFree(&c);
+    astArenaDestroy(&arena);
+  }
+  char* text = slurpTmp(out);
+  EXPECT_STREQ(ctx, "4498500\n", text);  // Σ 0..2999
+  free(text);
+  msVmFree(&vm);
+}
+```
+
+Run: `cmake --build build`
+Expected: 编译失败——`msSchedWaitChangeMs` 未定义（测试先行红）。
+
+- [ ] **Step 1b.2: `src/vm/vm.c`——最外层 `entry` 恒为 G 基底帧**
+
+(a) `msVmRunFrames` 开头——将
+
+```c
+void msVmRunFrames(MsVM* vm) {
+  const int32_t entry = vm->frameCount;  // 入口帧序：弹出即收口（嵌套执行 msVmCallValue 归 Task 5）
+```
+
+替换为
+
+```c
+void msVmRunFrames(MsVM* vm) {
+  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
+  // T029：最外层的 entry 恒为 G 的基底帧——让出后重入时 frameCount 可能 > 1，若以当前 frameCount 为 entry，
+  // 其后每弹一帧都会被当作"嵌套收口"而退出（多一次调度往返），异常 unwind 也会在重入深度处截断（外层帧的 catch / defer 被跳过）
+  const int32_t entry = vm->g->runDepth == 1 ? 1 : vm->frameCount;  // 嵌套层：弹出即收口（msVmCallValue）
+```
+
+(b) 删除原先位于 `  int32_t unwIp_ = 0, unwTop_ = 0;   // T023：resume 点回带（同上）` 之后的那一行
+`  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）`（已上移到函数首行）。
+- [ ] **Step 1b.3: 限时条件变量等待 + 调度器限时等待**
+
+(a) `src/plat/plat_thread.h`——在 `void platCondWait(PlatCond* c, PlatMutex* m);  // 存在虚假唤醒，调用方必须以谓词循环包裹` 之后插入
+
+```c
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms);  // 限时等待（false = 超时）；虚假唤醒同上
+```
+
+(b) `src/plat/plat_thread.c`——Windows 分支在 `void platCondWait(PlatCond* c, PlatMutex* m) { SleepConditionVariableSRW(&c->cond, &m->lock, INFINITE, 0); }`
+之后插入
+
+```c
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms) {
+  return SleepConditionVariableSRW(&c->cond, &m->lock, ms, 0) != 0;  // 超时返回 0（GetLastError = ERROR_TIMEOUT）
+}
+```
+
+POSIX 分支: include 块的 `#include <sched.h>` 之前插入 `#include <errno.h>`；在
+`void platCondWait(PlatCond* c, PlatMutex* m) { pthread_cond_wait(&c->cond, &m->mutex); }` 之后插入
+
+```c
+bool platCondTimedWait(PlatCond* c, PlatMutex* m, uint32_t ms) {
+  struct timespec until;
+  clock_gettime(CLOCK_REALTIME, &until);  // pthread 条件变量缺省以 CLOCK_REALTIME 计时
+  until.tv_sec += (time_t)(ms / 1000u);
+  until.tv_nsec += (long)(ms % 1000u) * 1000000L;
+  if (until.tv_nsec >= 1000000000L) {
+    until.tv_sec += 1;
+    until.tv_nsec -= 1000000000L;
+  }
+  return pthread_cond_timedwait(&c->cond, &m->mutex, &until) != ETIMEDOUT;
+}
+```
+
+(c) `src/sched/sched.h`——在 `msSchedWaitChange` 的声明（两行）之后插入
+
+```c
+// 限时变体（收尾截止）：limitMs ≥ 0 时至多等到时限——他 worker 上长跑 / 让出弹跳的 G 不发任何状态变化信号，无限等待会错过截止
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs);
+```
+
+(d) `src/sched/sched.c`——将整个 `msSchedWaitChange` 函数（含其上方两行注释 `// 主循环专用——休眠至 stop / …`）替换为
+
+```c
+// 主循环专用——休眠至 stop / 有 RUNNABLE / 有 G 完成（completedCount != seenCompleted）/（limitMs ≥ 0 时）超时；
+// 返回当前 completedCount。限时变体供收尾截止使用：他 worker 上长跑或"截止让出 → 全局重入队 → 再取走"弹跳的 G
+// 不发出任何状态变化信号（defer 不唤醒、只有 DEAD 才 broadcast），无限等待会错过截止
+static int32_t waitChange(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  MsSched* s = m->sched;
+  const ms_i64 wakeAt = limitMs >= 0 ? platTimeMonotonicMs() + limitMs : -1;
+  platMutexLock(&s->mu);
+  while (!s->stop && !hasRunnableLocked(s) && s->completedCount == seenCompleted) {
+    s->sleepingCount++;  // 仅环绕阻塞等待（与 msSchedPark 先计数的口径不同，各自正确）；判定 / 计数 / 等待勿移出 mu
+    if (wakeAt >= 0) {
+      const ms_i64 now = platTimeMonotonicMs();
+      if (now >= wakeAt) {
+        s->sleepingCount--;
+        break;
+      }
+      platCondTimedWait(&s->cond, &s->mu, (uint32_t)(wakeAt - now));
+    } else {
+      platCondWait(&s->cond, &s->mu);
+    }
+    s->sleepingCount--;
+  }
+  const int32_t completed = s->completedCount;
+  platMutexUnlock(&s->mu);
+  return completed;
+}
+
+int32_t msSchedWaitChange(MsM* m, int32_t seenCompleted) { return waitChange(m, seenCompleted, -1); }
+
+int32_t msSchedWaitChangeMs(MsM* m, int32_t seenCompleted, int32_t limitMs) {
+  return waitChange(m, seenCompleted, limitMs);
+}
+```
+- [ ] **Step 1b.4: `src/sched/worker.c`——截止感知的退出策略 + 死锁报错入锁**
+
+(a) `mainGDead` 之后插入
+
+```c
+// 除主 G 外正在运行的 G 数（他 worker 上在途的时间片）: 退出策略据区分"已无可运行"与"有 G 正在别处跑"
+static int32_t runningBackground(MsSched* s) {
+  platMutexLock(&s->mu);
+  int32_t n = 0;
+  for (MsG* g = s->allG; g != NULL; g = g->nextAll) {
+    n += g != s->mainG && g->state == MS_G_RUNNING ? 1 : 0;
+  }
+  platMutexUnlock(&s->mu);
+  return n;
+}
+```
+
+(b) `restoreMainG` 之后插入
+
+```c
+// 死锁报错（08 §9；退出码 2 由 ms.c 按 sched->deadlock 路由）。错误槽属于当前 G: 持 vmLock 换回主 G 后在临界区内写——
+// 不依赖"死锁成立 ⇒ 此刻无人持 vmLock"的论证
+static void failDeadlock(MsVM* vm) {
+  MsSched* s = vm->sched;
+  platMutexLock(&s->vmLock);
+  if (vm->g != s->mainG) {
+    msGEnter(vm, s->mainG);
+  }
+  snprintf(vm->errMsg, sizeof(vm->errMsg), "DeadlockError: all goroutines are asleep");
+  vm->errLine = -1;
+  vm->hasError = true;
+  s->deadlock = true;
+  platMutexUnlock(&s->vmLock);
+}
+```
+
+(c) 将整个 `msSchedMain` 函数（含其上方三行注释）替换为
+
+```c
+// 主线程入口（worker 0）：start → 主 G 直接运行（首次不入 runq）→ 退出策略循环 → stop → 换回主 G。
+// 退出策略（24 §4）：主 G DEAD 且 backgroundWaitMs ≤ 0 → 立即退出；否则至多等到收尾截止——后台 G 全部结束
+// （无可运行且无在途）则提前返回。等待带时限：在途 G 可能不发任何状态变化信号（见 sched.c waitChange 注释）
+void msSchedMain(MsVM* vm) {
+  MsSched* s = vm->sched;
+  MsM* m = &s->workers[0];
+  msSchedStart(s);
+  msWorkerRun(m, s->mainG);
+  int32_t seen = 0;  // 已观测的 completedCount：msSchedWaitChange 据此判定有无新完成的 G
+  bool deadlineArmed = false;
+  while (!msSchedStopping(s)) {
+    int32_t waitMs = -1;  // 本轮取不到 G 时的等待上限；-1 = 无限（仅主 G 结束后的收尾窗口有限时）
+    if (mainGDead(s)) {
+      if (s->backgroundWaitMs <= 0) {
+        break;
+      }
+      const ms_i64 now = platTimeMonotonicMs();
+      if (!deadlineArmed) {
+        platAtomicStore(&s->bgDeadline, now + s->backgroundWaitMs, memory_order_release);
+        deadlineArmed = true;
+      }
+      const ms_i64 deadline = platAtomicLoad(&s->bgDeadline, memory_order_acquire);
+      if (now >= deadline) {
+        break;  // 收尾截止已过：仍在跑的后台 G 弃置（其 worker 在下一检查点因 stop 让出，msSchedStop 的 join 收口）
+      }
+      if (!msSchedHasRunnable(s) && runningBackground(s) == 0) {
+        break;  // 后台 G 全部结束（T028 语义：全员等待的后台 G 不等）
+      }
+      waitMs = (int32_t)(deadline - now);
+    }
+    MsG* g = msSchedFindWork(m);
+    if (g == NULL) {
+      if (msSchedDeadlocked(s)) {
+        failDeadlock(vm);
+        break;
+      }
+      // 不可改用 msSchedPark：其谓词忽略 G 完成——后台 G 结束后主循环将睡死，退出策略 / 死锁判定不再被评估
+      seen = waitMs >= 0 ? msSchedWaitChangeMs(m, seen, waitMs) : msSchedWaitChange(m, seen);
+      continue;
+    }
+    msWorkerRun(m, g);
+  }
+  msSchedStop(s);
+  restoreMainG(vm);
+}
+```
+- [ ] **Step 1b.5: `src/compiler/compiler.c` 注释更正**——将
+
+`  emitOp(&inner, OP_CHECK_SAFEPOINT, n->line);  // T029：函数入口检查点（21 §6；生成器每次恢复同样经此）`
+
+的行尾注释改为 `// T029：函数入口检查点（21 §6）；生成器恢复自保存的 ip 续跑、不重经此处（其抢占由循环头 / CALL 前检查点覆盖）`
+
+- [ ] **Step 1b.6: 验证 + 提交**
+
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure`
+Expected: 构建零告警；9 用例全过（`yieldPreservesOuterCatch` 在 Step 1b.2 之前为红——主 G 以 uncaught 结束、输出缺 `outer caught` 行）。
+
+Run: `ctest --test-dir build -R "^(go_future|sched)$" --repeat until-fail:30 --output-on-failure`
+Expected: 0 失败（含 T028 的 `backgroundWaitPolicy` / `waitChangeWakesAmongParked`——前者在"在途假 G + 1ms 截止"下仍跑完慢 G）。
+
+Run: `ctest --test-dir build --output-on-failure`
+Expected: 208/208。
+
+提交信息:
+
+```text
+🐛 fix(sched): base the outermost entry frame on the G and make the exit-policy wait deadline-aware
+```
+
+Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
+
+---
+
 ## Task 2: Future 对象、SPAWN（go 入口 thunk）与 await 最小形态
 
 **Files:**
@@ -1091,10 +1445,10 @@ Expected: 新提交在 `t029-preemption-go-future` 分支上，其父为分支�
   `src/compiler/compiler.c`（`AST_GO` / `AST_AWAIT`）、`src/compiler/chunk.c`、`src/compiler/opcodes.h`、`src/compiler/disasm.c`、
   `src/vm/value.c`（`future` 类型名 / `<future>`）、`CMakeLists.txt`、`tests/unit/test_go_future.c`
 
-- [ ] **Step 2.1: 写失败测试**（`tests/unit/test_go_future.c` 追加 13 用例 + 运行面扩展：分六次写入；表中原 `      statsLine,`
-之后按下列顺序追加 13 行——spawnResult、spawnCalleeKinds、spawnStorm、droppedFutureSurvivesGc、bgWaitDeadline、bgWaitEarlyReturn、
+- [ ] **Step 2.1: 写失败测试**（`tests/unit/test_go_future.c` 追加 13 用例 + 运行面扩展：分六次写入；表尾（`      bytecodeGOnWorkerThread,`
+之后）按下列顺序追加 13 行——spawnResult、spawnCalleeKinds、spawnStorm、droppedFutureSurvivesGc、bgWaitDeadline、bgWaitEarlyReturn、
 awaitNonFuture、uncaughtIsolated、failedFutureReraise、errorsIsolatedBetweenGs、childArityErrorFails、preemptInterleave、goRequiresCall，
-序号 6–18）
+序号 9–21）
 
 第 1 次写入:
 
@@ -1247,7 +1601,7 @@ TEST(bgWaitDeadline) {  // MS_BG_WAIT_MS=200 + 无限循环子 G：msVmRun 于�
     EXPECT_STREQ(ctx, "main done\n", out);
     free(out);
     EXPECT(ctx, !g2.vm.hasError);
-    EXPECT_EQ(ctx, 0, (int32_t)g2.vm.sched->yieldCount);  // 未设 MS_BG_WAIT_MS：子 G 未及运行即退出
+    // 未设 MS_BG_WAIT_MS：主 G 结束即退出，子 G 未完成（仍 RUNNABLE——别的 worker 可能已窃取并跑过一个时间片，故不断言让出计数）
     EXPECT_EQ(ctx, 1, msSchedCountState(g2.vm.sched, MS_G_RUNNABLE));
   }
   goRunFree(&g2);
@@ -1288,9 +1642,12 @@ TEST(bgWaitEarlyReturn) {  // MS_BG_WAIT_MS=5000 + 短命子 G：后台 G 全部
 (1) include 块——将
 
 ```c
+#include "obj/obj_map.h"
 #include "plat/plat_time.h"
 #include "sched/sched.h"
+#include "sched/stack.h"
 #include "test_harness.h"
+#include "vm/ic.h"
 ```
 
 替换为
@@ -1301,7 +1658,9 @@ TEST(bgWaitEarlyReturn) {  // MS_BG_WAIT_MS=5000 + 短命子 G：后台 G 全部
 #include "plat/plat_time.h"
 #include "sched/future.h"
 #include "sched/sched.h"
+#include "sched/stack.h"
 #include "test_harness.h"
+#include "vm/ic.h"
 ```
 
 (2) `GoRun`——将原 typedef（注释行 `// go 用例运行面：stdout 捕获 + run 后的 VM 句柄（调用方观测调度器 / globals，再 goRunFree）`
@@ -2130,7 +2489,7 @@ void msVmPrintUncaught(MsVM* vm, FILE* out) {
 - [ ] **Step 2.8: 构建跑绿 + 全量 + 提交**
 
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure`
-Expected: 构建零告警；19 用例全过。排查提示: `spawnResult` 若输出 `future` 后挂起——查 `OP_AWAIT` 挂起是否让主 G 入 waiters 且
+Expected: 构建零告警；22 用例全过。排查提示: `spawnResult` 若输出 `future` 后挂起——查 `OP_AWAIT` 挂起是否让主 G 入 waiters 且
 `msFutureComplete` 唤醒入 runq；`spawnStorm` 若结果 ≠ 328350——查循环变量 `i` 是否被闭包按轮捕获（`emitIterTargetClose`）；
 `uncaughtIsolated` 的 traceback 缺 `at go (t.ms:1)`——查 thunk 的 name / file / 行号表。
 
@@ -2314,7 +2673,7 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
 - Create: `tests/fixtures/go/cancel.{ms,out,env}`
 
 - [ ] **Step 4.1: 写失败测试**（`test_go_future.c` 在 `goRequiresCall` 之后追加 4 用例；表尾追加 cancelCaught、cancelUncaught、
-cancelAsyncFutureFalse、runtimeGate，序号 19–22；分两次写入）
+cancelAsyncFutureFalse、runtimeGate，序号 22–25；分两次写入）
 
 第 1 次写入:
 
@@ -2576,7 +2935,7 @@ static const struct {
 - [ ] **Step 4.3: 跑绿 + 全量 + 提交**
 
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$|fixture_go_cancel" --output-on-failure`
-Expected: `go_future` 23 用例全过；`fixture_go_cancel` 通过。
+Expected: `go_future` 26 用例全过；`fixture_go_cancel` 通过。
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 215/215。
@@ -2707,6 +3066,8 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **cancel 投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ 一个预算周期；`try` 内可捕获）；不唤醒 WAITING 的 G（T030）。
 - **`runtime` 经 `MS_RUNTIME_DEBUG` 非空门控**可 `import "runtime"`（仅 `cancel` / `goroutineStats`）；`MS_BG_WAIT_MS` → `backgroundWaitMs`（收尾截止）。
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
+- **最外层 `entry` 恒为 G 基底帧**（评审跟进）: 让出后重入时 `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过）。
+- **收尾截止限时等待 + 感知在途 G**（评审跟进）: 后台 G 被别的 worker 窃取后可能不发任何信号地"截止让出 → 重入队"弹跳；主循环收尾窗口内用 `msSchedWaitChangeMs` 限时等待，退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途后台 G"；死锁报错在 `vmLock` 临界区内写。
 
 与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）。
 ```
@@ -2726,7 +3087,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 ```markdown
 ## 5. 测试计划（实际落地）
 
-### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，23 用例）
+### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，26 用例）
 
 | 用例 | 验证 |
 |------|------|
@@ -2736,6 +3097,9 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 | `deadlineForcesYield` | 收尾截止已过：热循环 G 在检查点让出 |
 | `bgWaitEnv` | `MS_BG_WAIT_MS` 解析（有效 / 回落）与 `msSchedInit` 读入 |
 | `statsLine` | goroutineStats 一行文本字段齐全 |
+| `yieldPreservesOuterCatch` | 函数深处让出后重入：异常 unwind 不被重入深度截断（外层 catch 生效） |
+| `waitChangeTimesOut` | 限时等待：无状态变化时于时限附近返回（收尾截止不依赖信号） |
+| `bytecodeGOnWorkerThread` | worker 线程持 vmLock 运行字节码 G（跨线程 enter / leave / 完成 broadcast） |
 | `spawnResult` | go 返回 Future：type / await 取回 / 重复 await 同值 |
 | `spawnCalleeKinds` | thunk 复用 OP_CALL：类实例化 / native / 生成器 callee |
 | `spawnStorm` | 100 × go 各自累加后汇总 = 328350 |
