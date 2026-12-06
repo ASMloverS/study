@@ -33,7 +33,7 @@
 #include "vm/generator.h"
 #include "vm/ic.h"
 
-#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 回边预算（NOP 递减；抢占 T029）
+#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 预算（Debug MSVC ≈ 1ms 量级；耗尽时求值一次让出 / 取消判定，T029）
 
 // bound 方法 children 标记（T013 D5 / T020 泛化）：receiver + 方法值（native 对象或函数/闭包）
 static void boundMark(MsVM* vm, MsObj* obj) {
@@ -155,6 +155,9 @@ void msVmFree(MsVM* vm) {
             (unsigned long long)vm->stats.icMega);
     fprintf(stderr, "vm: cache hit=%llu miss=%llu\n", (unsigned long long)vm->stats.cacheHit,
             (unsigned long long)vm->stats.cacheMiss);
+    char schedLine[192];  // T029：goroutineStats（各状态计数 / runq 深度 / 窃取 / 时间片）；调度器此时尚在
+    msSchedStatsLine(vm->sched, schedLine, sizeof(schedLine));
+    fprintf(stderr, "%s\n", schedLine);
     if (vm->heap != NULL) {  // T022：slab 池三计数（22 §9；零态 VM 无 heap；先于 gcHeapFree 读取）
       // malloc= 标签沿用：口径=池空新块（T026 起为 arena bump 新 chunk），打印名不变保金样兼容
       static const char* kSlabNames[MS_SLAB_COUNT] = {"upvalue", "bound", "iter", "striter", "listiter", "weakref"};
@@ -654,6 +657,7 @@ void msVmRunFrames(MsVM* vm) {
   ms_u8 op = OP_NOP;
   bool unwResumed_ = false;          // T023：unwind-resume 共享结果（宏展开面——函数级声明控栈帧体积）
   int32_t unwIp_ = 0, unwTop_ = 0;   // T023：resume 点回带（同上）
+  vm->g->runDepth++;  // T029：嵌套深度；1 = 最外层（唯一可让出 / await 挂起的层）
 
 // T023：错误槽已置位时的统一 unwind-resume（raise 后调用）：捕获命中 → 刷新帧缓存续跑；
 // 否则直落 dispatchExit 收口（resume 时 stackTop = catch 基线 + 异常值，窗口内脏值已弃）。
@@ -3210,11 +3214,18 @@ void msVmRunFrames(MsVM* vm) {
         NEXT();
       }
 
-      OPCODE(OP_CHECK_SAFEPOINT)  // 预算递减 NOP（抢占/GC 握手 T029/T026）
+      OPCODE(OP_CHECK_SAFEPOINT)  // 预算递减；耗尽 → 取消注入 / 抢占让出（T029，spec §3.2）
       if (--vm->safepointBudget <= 0) {
         vm->safepointBudget = MS_SAFEPOINT_BUDGET;
+        const MsSafePoint sp = msSchedSafePoint(vm);
+        if (sp == MS_SP_YIELD) {
+          frame->ip = ip;    // 让出点：本指令之后；worker 换出本 G，恢复即重入 runFrames
+          goto dispatchExit;  // 无错误——dispatchExit 的 unwind 块不触发
+        }
+        if (sp == MS_SP_CANCEL) {
+          RUNTIME_ERROR("CancelledError: goroutine cancelled");  // 目标 G 的检查点抛出：try / catch 可捕获
+        }
       }
-      msSchedSafePoint(vm);  // T028：G 切换点统一入口（抢占决策 T029）
       NEXT();
 
       OPCODE(OP_FORMAT_STRING) {  // <const k-interp>：表达式值已在栈顶区；逐段 str 形态拼接（D10）
@@ -3432,5 +3443,6 @@ dispatchExit:
       RESUME_DISPATCH();
     }
   }
+  vm->g->runDepth--;  // T029：RESUME_DISPATCH 为真 goto，不会落穿到此
   return;
 }

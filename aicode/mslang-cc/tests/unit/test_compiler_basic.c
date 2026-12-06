@@ -254,17 +254,18 @@ TEST(localReadWriteInFunc) {
   EXPECT_EQ(ctx, CONST_INT, proto->consts[0].kind);
   ms_u8 ops[12];
   int32_t operands[12];
-  EXPECT_EQ(ctx, 8, decodeAll(proto, ops, operands, 12));
-  EXPECT_EQ(ctx, OP_LOAD_CONST, ops[0]);
-  EXPECT_EQ(ctx, OP_STORE_LOCAL, ops[1]);
-  EXPECT_EQ(ctx, 0, operands[1]);
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[2]);
+  EXPECT_EQ(ctx, 9, decodeAll(proto, ops, operands, 12));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
+  EXPECT_EQ(ctx, OP_LOAD_CONST, ops[1]);
+  EXPECT_EQ(ctx, OP_STORE_LOCAL, ops[2]);
   EXPECT_EQ(ctx, 0, operands[2]);
-  EXPECT_EQ(ctx, OP_LOAD_CONST, ops[3]);
-  EXPECT_EQ(ctx, OP_BINARY_ADD, ops[4]);
-  EXPECT_EQ(ctx, OP_STORE_LOCAL, ops[5]);
-  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[6]);  // epilogue
-  EXPECT_EQ(ctx, OP_RETURN, ops[7]);
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[3]);
+  EXPECT_EQ(ctx, 0, operands[3]);
+  EXPECT_EQ(ctx, OP_LOAD_CONST, ops[4]);
+  EXPECT_EQ(ctx, OP_BINARY_ADD, ops[5]);
+  EXPECT_EQ(ctx, OP_STORE_LOCAL, ops[6]);
+  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[7]);  // epilogue
+  EXPECT_EQ(ctx, OP_RETURN, ops[8]);
   chunkFree(&c);
 }
 
@@ -278,13 +279,14 @@ TEST(funcProtoWithReturnHasNoEpilogue) {
   EXPECT(ctx, proto->nameLen == 3 && strncmp(proto->name, "add", 3) == 0);
   ms_u8 ops[8];
   int32_t operands[8];
-  EXPECT_EQ(ctx, 4, decodeAll(proto, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[0]);
-  EXPECT_EQ(ctx, 0, operands[0]);  // a → slot 0
+  EXPECT_EQ(ctx, 5, decodeAll(proto, ops, operands, 8));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
   EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[1]);
-  EXPECT_EQ(ctx, 1, operands[1]);  // b → slot 1
-  EXPECT_EQ(ctx, OP_BINARY_ADD, ops[2]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[3]);  // 末指令 RETURN：不补 epilogue
+  EXPECT_EQ(ctx, 0, operands[1]);  // a → slot 0
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[2]);
+  EXPECT_EQ(ctx, 1, operands[2]);  // b → slot 1
+  EXPECT_EQ(ctx, OP_BINARY_ADD, ops[3]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[4]);  // 末指令 RETURN：不补 epilogue
   ms_u8 mods[8];
   int32_t modOperands[8];
   EXPECT_EQ(ctx, 6, decodeAll(&c, mods, modOperands, 8));
@@ -305,9 +307,10 @@ TEST(emptyFuncBodyGetsEpilogue) {
   const Chunk* proto = c.consts[0].as.proto;
   ms_u8 ops[4];
   int32_t operands[4];
-  EXPECT_EQ(ctx, 2, decodeAll(proto, ops, operands, 4));
-  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[0]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[1]);
+  EXPECT_EQ(ctx, 3, decodeAll(proto, ops, operands, 4));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
+  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[1]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[2]);
   chunkFree(&c);
 }
 
@@ -365,13 +368,14 @@ TEST(shortCircuitAnd) {
   const Chunk* proto = c.consts[0].as.proto;
   ms_u8 ops[8];
   int32_t operands[8];
-  EXPECT_EQ(ctx, 4, decodeAll(proto, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[0]);
-  EXPECT_EQ(ctx, OP_JMP_IF_FALSE_OR_POP, ops[1]);
-  EXPECT_EQ(ctx, 6, operands[1]);  // 跳到 RETURN（rhs 后）
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[2]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[3]);
-  EXPECT_EQ(ctx, 7, proto->codeLen);
+  EXPECT_EQ(ctx, 5, decodeAll(proto, ops, operands, 8));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[1]);
+  EXPECT_EQ(ctx, OP_JMP_IF_FALSE_OR_POP, ops[2]);
+  EXPECT_EQ(ctx, 7, operands[2]);  // 跳到 RETURN（rhs 后）
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[3]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[4]);
+  EXPECT_EQ(ctx, 8, proto->codeLen);
   chunkFree(&c);
 }
 
@@ -382,8 +386,9 @@ TEST(shortCircuitOr) {
   const Chunk* proto = c.consts[0].as.proto;
   ms_u8 ops[8];
   int32_t operands[8];
-  EXPECT_EQ(ctx, 4, decodeAll(proto, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_JMP_IF_TRUE_OR_POP, ops[1]);
+  EXPECT_EQ(ctx, 5, decodeAll(proto, ops, operands, 8));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
+  EXPECT_EQ(ctx, OP_JMP_IF_TRUE_OR_POP, ops[2]);
   chunkFree(&c);
 }
 
@@ -394,16 +399,17 @@ TEST(ternaryJumpShape) {
   const Chunk* proto = c.consts[0].as.proto;
   ms_u8 ops[8];
   int32_t operands[8];
-  EXPECT_EQ(ctx, 6, decodeAll(proto, ops, operands, 8));
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[0]);
-  EXPECT_EQ(ctx, OP_JMP_IF_FALSE, ops[1]);
-  EXPECT_EQ(ctx, 8, operands[1]);  // Lelse = else 分支
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[2]);
-  EXPECT_EQ(ctx, OP_JMP, ops[3]);
-  EXPECT_EQ(ctx, 10, operands[3]);  // Lend = 末尾
-  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[4]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[5]);
-  EXPECT_EQ(ctx, 11, proto->codeLen);
+  EXPECT_EQ(ctx, 7, decodeAll(proto, ops, operands, 8));
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[0]);
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[1]);
+  EXPECT_EQ(ctx, OP_JMP_IF_FALSE, ops[2]);
+  EXPECT_EQ(ctx, 9, operands[2]);  // Lelse = else 分支
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[3]);
+  EXPECT_EQ(ctx, OP_JMP, ops[4]);
+  EXPECT_EQ(ctx, 11, operands[4]);  // Lend = 末尾
+  EXPECT_EQ(ctx, OP_LOAD_LOCAL, ops[5]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[6]);
+  EXPECT_EQ(ctx, 12, proto->codeLen);
   chunkFree(&c);
 }
 
@@ -490,14 +496,15 @@ TEST(callStubPrint) {
   EXPECT_EQ(ctx, 0, diags.count);
   ms_u8 ops[8];
   int32_t operands[8];
-  EXPECT_EQ(ctx, 6, decodeAll(&c, ops, operands, 8));
+  EXPECT_EQ(ctx, 7, decodeAll(&c, ops, operands, 8));
   EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[0]);  // "print"（T022：全局名 IC 变体）
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[1]);   // 1
-  EXPECT_EQ(ctx, OP_CALL, ops[2]);
-  EXPECT_EQ(ctx, 1, operands[2]);
-  EXPECT_EQ(ctx, OP_POP, ops[3]);  // 表达式语句丢弃返回值
-  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[4]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[5]);
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[2]);
+  EXPECT_EQ(ctx, OP_CALL, ops[3]);
+  EXPECT_EQ(ctx, 1, operands[3]);
+  EXPECT_EQ(ctx, OP_POP, ops[4]);  // 表达式语句丢弃返回值
+  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[5]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[6]);
   chunkFree(&c);
 }
 
@@ -520,14 +527,16 @@ TEST(callStubNested) {
   EXPECT_EQ(ctx, OP_LOAD_GLOBAL_IC, ops[5]);
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[6]);
   EXPECT_EQ(ctx, OP_LOAD_CONST, ops[7]);
-  EXPECT_EQ(ctx, OP_CALL, ops[8]);
-  EXPECT_EQ(ctx, 2, operands[8]);
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[8]);
   EXPECT_EQ(ctx, OP_CALL, ops[9]);
-  EXPECT_EQ(ctx, 1, operands[9]);
-  EXPECT_EQ(ctx, OP_POP, ops[10]);
-  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[11]);
-  EXPECT_EQ(ctx, OP_RETURN, ops[12]);
-  EXPECT_EQ(ctx, 13, n);
+  EXPECT_EQ(ctx, 2, operands[9]);
+  EXPECT_EQ(ctx, OP_CHECK_SAFEPOINT, ops[10]);
+  EXPECT_EQ(ctx, OP_CALL, ops[11]);
+  EXPECT_EQ(ctx, 1, operands[11]);
+  EXPECT_EQ(ctx, OP_POP, ops[12]);
+  EXPECT_EQ(ctx, OP_LOAD_NIL, ops[13]);
+  EXPECT_EQ(ctx, OP_RETURN, ops[14]);
+  EXPECT_EQ(ctx, 15, n);
   chunkFree(&c);
 }
 
