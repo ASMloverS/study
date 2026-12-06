@@ -2373,6 +2373,8 @@ static void finishBytecodeG(MsVM* vm, MsG* g) {
   return finished;
 ```
 
+（上方代码块的末两行 `platMutexUnlock` / `return` 在 (e) 的"交接等待"里还会再改一次——最终形态见 (e) 末尾。）
+
 并把文件头第 2 行注释 `// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / 结束收口` 改为
 `// T029：字节码 G 持 vmLock 运行（单 mutator 时间片），一次运行以让出 / await 挂起 / 结束三态收口`。
 
@@ -2385,10 +2387,11 @@ RUNNABLE → 持有者整个循环不让出、在途 G 饿死——`preemptInter
 ```c
   PlatAtomic vmWaiting;    // T029：已取走字节码 G、正阻塞在 vmLock 上的 worker 数（在途 G——取 G 时即置 RUNNING，不计入 RUNNABLE）。
                             // 持有者据此在检查点让出；acq_rel 自增先于加锁、自减紧随取锁
+  PlatAtomic vmLockEpoch;  // T029：vmLock 的取锁代际（每次取到锁 +1）。释放者等它变化 = 已有他人取到锁（SRWLock 非 FIFO 的交接保障）
 ```
 
-- `src/sched/sched.c` `msSchedInit`——在 `  platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算` 之后插入
-  `  platAtomicInit(&s->vmWaiting, 0);  // T029：无在途 G`
+- `src/sched/sched.c` `msSchedInit`——在 `  platAtomicInit(&s->bgDeadline, -1);  // T029：< 0 = 收尾截止未起算` 之后插入两行:
+  `  platAtomicInit(&s->vmWaiting, 0);  // T029：无在途 G` 与 `  platAtomicInit(&s->vmLockEpoch, 0);  // T029：取锁代际`
 - `src/sched/sched.c` `msSchedSafePoint`——在 `  platMutexLock(&s->mu);`（`yieldWantedLocked` 之前）插入
 
 ```c
@@ -2410,7 +2413,30 @@ RUNNABLE → 持有者整个循环不让出、在途 G 饿死——`preemptInter
   platAtomicAdd(&s->vmWaiting, 1, memory_order_acq_rel);  // 在途：令 vmLock 持有者在下一检查点让出
   platMutexLock(&s->vmLock);  // T029 单 mutator：同一时刻至多一个 worker 执行字节码
   platAtomicAdd(&s->vmWaiting, -1, memory_order_acq_rel);
+  const ms_i64 epoch = platAtomicAdd(&s->vmLockEpoch, 1, memory_order_acq_rel) + 1;  // 本次取锁的代际
   const ms_i64 t0 = platTimeMonotonicNs();  // 时间片自取到锁起算（不含等待）
+```
+
+- `src/sched/worker.c` `runBytecodeG` 尾部——**交接等待**（在途计数只保证持有者"让出"，不保证锁"交到"在途者手里: SRWLock 非 FIFO，
+  释放者若立刻再取锁会抢在被唤醒的在途者之前——实测同一 worker 连续重取锁 16–192 个时间片、在途 G 首次取到锁晚 103ms；仅有在途
+  计数时 `preemptInterleave` 在缺省 worker 数下 11/50）。将 (d) 代码块末尾的
+
+```c
+  platMutexUnlock(&s->vmLock);
+  return finished;
+```
+
+替换为
+
+```c
+  // 持锁期间读在途数：此刻计数者必在等待（取到锁者已自减）；释放后等取锁代际变化（= 已有他人取到锁）再去找活。
+  // 有界退让（28 §7：禁自旋 > 1000 次）：超限按原行为继续，无死锁路径
+  const ms_i64 waiters = platAtomicLoad(&s->vmWaiting, memory_order_acquire);
+  platMutexUnlock(&s->vmLock);
+  for (int32_t i = 0; waiters > 0 && i < 1000 && platAtomicLoad(&s->vmLockEpoch, memory_order_acquire) == epoch; i++) {
+    platThreadYield();
+  }
+  return finished;
 ```
 
 - [ ] **Step 2.6: uncaught 回调面——`src/vm/vm.h`（钩子字段 + 声明）、`src/vm/vm.c`（初始化）、`src/vm/errors.c`（缺省打印）**
@@ -2588,8 +2614,12 @@ Expected: 构建零告警；22 用例全过。排查提示: `spawnResult` 若输
 `uncaughtIsolated` 的 traceback 缺 `at go (t.ms:1)`——查 thunk 的 name / file / 行号表；`preemptInterleave` 若输出 `false true` 且让出计数为 0——
 查在途计数 `vmWaiting`（Step 2.5 (e)）：子 G 被别的 worker 窃走后处于在途（RUNNING、等 vmLock），持有者必须据此让出。
 
+多 worker 锤打（在途 / 交接是竞态窗口。注意: 用例 1 / 6 / 8 结尾会清空 `MS_SCHED_WORKERS`，整体运行钉不住 worker 数——钉数须单跑用例）:
+`build\tests\test_go_future.exe 20`（preemptInterleave）缺省 × 50、`MS_SCHED_WORKERS` = 2 / 4 / 8 各 × 30；`build\tests\test_go_future.exe 12`
+（droppedFutureSurvivesGc）缺省 × 20；`build\tests\test_go_future.exe`（整体）缺省 × 20——全部 0 失败。
+
 Run: `ctest --test-dir build --output-on-failure`
-Expected: 208/208。
+Expected: 208/208（含 `conformance_05-func-await-toplevel` 的更新期望）。
 
 提交信息:
 
@@ -3163,7 +3193,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
 - **最外层 `entry` 恒为 G 基底帧**（评审跟进）: 让出后重入时 `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过）。
 - **收尾截止限时等待 + 感知在途 G**（评审跟进）: 后台 G 被别的 worker 窃取后可能不发任何信号地"截止让出 → 重入队"弹跳；主循环收尾窗口内用 `msSchedWaitChangeMs` 限时等待，退出条件为"已过截止 ∨ 无 RUNNABLE 且无在途后台 G"；死锁报错在 `vmLock` 临界区内写。
-- **在途 G 计入让出判定**（实现期发现）: worker 取走字节码 G 时即置 RUNNING、随后才取 `vmLock`；持有者只看 RUNNABLE 则被窃走的 G 饿死——`MsSched.vmWaiting`（等锁前自增、取锁后自减）> 0 即让出。
+- **在途 G 计入让出判定 + 释放后交接等待**（实现期发现）: worker 取走字节码 G 时即置 RUNNING、随后才取 `vmLock`；持有者只看 RUNNABLE 则被窃走的 G 饿死——`MsSched.vmWaiting`（等锁前自增、取锁后自减）> 0 即让出；且 SRWLock 非 FIFO，释放者须等取锁代际变化（他人已取到锁）再去找活，否则会抢在被唤醒的在途者之前。
 - **即死即收在 `vmLock` 临界区内并 `memset` 清零 ctx**（实现期发现）: `msSchedMarkRoots` 无锁遍历含 DEAD 的 `allG`，ctx 的写入必须同在锁内且"指针 NULL ⇒ 计数 0"。
 
 与 §2 原始设计的差异: 并发模型（"多线程真并行" → 单 mutator 时间片，真并行另立任务）；cancel 注入点细化（"CHECK_SAFEPOINT 检查取消标记" → 预算耗尽的检查点）；`runtime` 暴露方式（env `MS_RUNTIME_DEBUG` 门控的内置模块）。

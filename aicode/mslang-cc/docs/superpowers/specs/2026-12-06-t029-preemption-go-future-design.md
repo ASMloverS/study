@@ -75,6 +75,9 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   一视同仁"），随后才取 `vmLock`；持有者若只看 RUNNABLE，被窃走到途的 G 永远轮不到（缺省 worker 数下 `preemptInterleave` ≈90% 失败）。
   修法: `MsSched.vmWaiting`——worker 等锁前自增、取锁后自减，持有者在检查点见其 > 0 即让出。落选: "取到锁才置 RUNNING"（在途期间空闲
   worker 的 park 谓词恒真 → 自旋）。
+- **（21b）释放后交接等待**（实现期发现，(21) 的另一半）: SRWLock 非 FIFO——让出的持有者释放后若立刻再取锁，会抢在被唤醒的在途者之前
+  （实测同一 worker 连续重取 16–192 个时间片、在途 G 首次取到锁晚 103ms）。`runBytecodeG` 在持锁期间读在途数，释放后等取锁代际
+  `vmLockEpoch` 变化（已有他人取到锁）再去找活，至多 1000 次 `platThreadYield`（有界，超限按原行为继续）。
 - **（22）即死即收在 `vmLock` 临界区内**（实现期发现）: `msSchedMarkRoots` 无锁遍历 `allG`（含 DEAD G），以"ctx 写入同在 vmLock 内"为
   前提；回收须在 `runBytecodeG` 的 `msGLeave` 之后、解锁之前完成，且 `memset` 清零整个 ctx（DEAD G 仍在 `allG`: 指针置 NULL 的同时
   计数须归零，否则 root 枚举解引用 NULL）。
