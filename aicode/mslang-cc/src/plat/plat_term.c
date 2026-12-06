@@ -3,6 +3,8 @@
 
 #include <stdlib.h>
 
+#include "plat/plat_atomic.h"
+
 // NO_COLOR 非空即显式关闭（07 §3）；NULL/空串视为未设置
 static bool noColorSet(void) {
   const char* nc = getenv("NO_COLOR");
@@ -50,11 +52,14 @@ static bool probeColors(void) {
 #endif
 
 bool msPlatColorsEnabled(void) {
-  static bool probed = false;
-  static bool cached = false;
-  if (!probed) {
-    cached = probeColors();
-    probed = true;
+  // 进程级缓存: 0 = 未探测，1 = 关，2 = 开。首次调用可来自 worker 线程（T029：后台 G 的 traceback 钩子）——
+  // 探测结果 release 写入、acquire 读取；并发首调时各线程各探测一次（幂等无害），读者不会见到撕裂的中间态
+  static PlatAtomic cached = {0};
+  const ms_i64 seen = platAtomicLoad(&cached, memory_order_acquire);
+  if (seen != 0) {
+    return seen == 2;
   }
-  return cached;
+  const ms_i64 result = probeColors() ? 2 : 1;
+  platAtomicStore(&cached, result, memory_order_release);
+  return result == 2;
 }
