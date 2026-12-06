@@ -2727,6 +2727,160 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
 
 ---
 
+## Task 2c: Task 2 质量评审跟进——补强断言、钉住探针行为、不变式注释
+
+**Files:**
+- Modify: `tests/unit/test_go_future.c`（`goRequiresCall` 补强 + 追加 3 用例）、`src/sched/future.c`（一处注释）
+
+**背景（Task 2 质量评审，结论"可合并"; 以下为遗留的测试钉子与备忘）:**
+1. `goRequiresCall` 的正向分支 `if (compileSrc(…)) {…}` 无断言——若 `go f(1)` 不再可编译，SPAWN 反汇编断言被静默跳过。
+2. 评审者用手工探针验证了 4 条计划外行为均正确，但无测试钉住: `go f(*args)` 末位展开、子 G 再 spawn 孙 G、弃置生成器
+   （协程在子 G 上创建、子 G 留帧而死、主 G 上 `next()` 继续推进）、模块 init 内 await 守卫（后者即 Task 3 的 fixture
+   `modules/go_await_init`，不另加）。
+3. `future.c` 的 settle 不发信号、依赖"settle 只发生在 G 死亡路径 ⇒ `msWorkerRun` 随后 broadcast"这一不变式——T031 的 `.then`
+   若引入非死亡的 settle 路径必须自带唤醒，须在代码处注明。
+4. 版本裁决（无需改码）: `OP_SPAWN` 布局 `OPL_NONE → OPL_U8_U8` 不再 bump `MS_COMPILER_VERSION`——版本 2 是本分支 Task 1 才引入的，
+   不存在"版本 2 但不含 SPAWN/AWAIT"的已发布产物。
+
+- [ ] **Step 2c.1: 补强 `goRequiresCall` + 追加 3 用例**（表尾（`      deadGUpvaluesClosed,` 之后）追加 `      spawnSpread,`、
+  `      nestedSpawn,`、`      abandonedGeneratorSurvives,`，序号 23–25）
+
+(a) `goRequiresCall`——将
+
+```c
+  if (compileSrc("func f(a) {\n    return a\n}\nvar j = go f(1)\n", &c, &arena)) {
+```
+
+替换为
+
+```c
+  const bool okc = compileSrc("func f(a) {\n    return a\n}\nvar j = go f(1)\n", &c, &arena);
+  EXPECT(ctx, okc);  // 正向分支不得静默跳过
+  if (okc) {
+```
+
+(b) `deadGUpvaluesClosed` 之后、`int main` 之前追加（分两次写入）——第 1 次:
+
+```c
+TEST(spawnSpread) {  // go f(*args)：末位 * 展开经 SPAWN 的 flags 位透传给 thunk 的 CALL
+  GoRun g;
+  goRunInit(&g,
+            "func add(a, b) {\n"
+            "    return a + b\n"
+            "}\n"
+            "var args = [3, 4]\n"
+            "var j = go add(*args)\n"
+            "print(await j)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "7\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+
+TEST(nestedSpawn) {  // 子 G 在自己的 dispatch 循环里再 spawn 孙 G（非主 G 中途切 G）；Future 经全局交回主 G
+  GoRun g;
+  goRunInit(&g,
+            "var inner = nil\n"
+            "var j = go func() {\n"
+            "    inner = go func() { return 41 }()\n"
+            "    return 1\n"
+            "}()\n"
+            "await j\n"
+            "print(await inner)\n"
+            "print(\"done\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "41\ndone\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 2, (int32_t)g.vm.sched->spawnCount);
+  }
+  goRunFree(&g);
+}
+```
+第 2 次:
+
+```c
+TEST(abandonedGeneratorSurvives) {  // 子 G 上创建的生成器在子 G 留帧而死后仍可在主 G 推进（协程挂起栈是独立副本）
+  GoRun g;
+  goRunInit(&g,
+            "var co = nil\n"
+            "func work() {\n"
+            "    co = nums()\n"
+            "    class X {\n"
+            "    }\n"
+            "    class Y {\n"
+            "    }\n"
+            "    class A : X, Y {\n"
+            "    }\n"
+            "    class B : Y, X {\n"
+            "    }\n"
+            "    class C : A, B {\n"
+            "    }\n"
+            "}\n"
+            "func* nums() {\n"
+            "    var n = 5\n"
+            "    yield n\n"
+            "    yield 6\n"
+            "}\n"
+            "var j = go work()\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught\")\n"
+            "}\n"
+            "print(next(co), next(co))\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught\n5 6\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+```
+
+- [ ] **Step 2c.2: `src/sched/future.c`——注明唤醒不变式**（供 T031 接入 `.then` 前阅读）
+
+将
+
+```c
+  MS_ASSERT(fut->state == MS_FUT_PENDING);  // 完成方唯一：目标 G 死亡时所在的 worker
+```
+
+替换为
+
+```c
+  MS_ASSERT(fut->state == MS_FUT_PENDING);  // 完成方唯一：目标 G 死亡时所在的 worker
+  // 唤醒不变式（T031 接入 .then / 回调链前必读）：本函数不 signal——settle 只发生在目标 G 的死亡路径，msWorkerRun 随后
+  // completedCount++ 并 broadcast；若将来引入非死亡的 settle 路径，必须自带唤醒
+```
+
+- [ ] **Step 2c.3: 验证 + 提交**
+
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$" --output-on-failure` → 26/26；三个新用例单跑各 × 20 → 0 失败；
+`ctest --test-dir build --output-on-failure` → 208/208。
+
+提交信息:
+
+```text
+🧪 test(vm): pin go spread, nested spawn and abandoned-generator behaviors
+```
+
+Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t029_commit_msg.txt; git log --oneline -1`
+
+---
+
 ## Task 3: 宿主 traceback 钩子与端到端 fixtures
 
 **Files:**
@@ -2894,8 +3048,8 @@ Run: `git add -A; git commit -q -F C:\Users\asmlo\AppData\Local\Temp\opencode\t0
   `tests/unit/test_go_future.c`（追加 4 用例）
 - Create: `tests/fixtures/go/cancel.{ms,out,env}`
 
-- [ ] **Step 4.1: 写失败测试**（`test_go_future.c` 在 `goRequiresCall` 之后追加 4 用例；表尾追加 cancelCaught、cancelUncaught、
-cancelAsyncFutureFalse、runtimeGate，序号 23–26；分两次写入）
+- [ ] **Step 4.1: 写失败测试**（`test_go_future.c` 在 `abandonedGeneratorSurvives` 之后追加 4 用例；表尾追加 cancelCaught、cancelUncaught、
+cancelAsyncFutureFalse、runtimeGate，序号 26–29；分两次写入）
 
 第 1 次写入:
 
@@ -3157,7 +3311,7 @@ static const struct {
 - [ ] **Step 4.3: 跑绿 + 全量 + 提交**
 
 Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$|fixture_go_cancel" --output-on-failure`
-Expected: `go_future` 27 用例全过；`fixture_go_cancel` 通过。
+Expected: `go_future` 30 用例全过；`fixture_go_cancel` 通过。
 
 Run: `ctest --test-dir build --output-on-failure`
 Expected: 215/215。
@@ -3312,7 +3466,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 ```markdown
 ## 5. 测试计划（实际落地）
 
-### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，27 用例）
+### 5.1 C 单测 `tests/unit/test_go_future.c`（ctest `go_future`，30 用例）
 
 | 用例 | 验证 |
 |------|------|
@@ -3339,6 +3493,9 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 | `preemptInterleave` | 两热循环 G 中点互见对方进度 > 0（缺省 worker 数——含子 G 被窃走后"在途"的路径） |
 | `goRequiresCall` | `go x` 编译错；SPAWN 进入反汇编 |
 | `deadGUpvaluesClosed` | 留帧而死的后台 G（直写槽错误）：开放 upvalue 先闭合再回收栈，逃逸闭包仍读到 7 |
+| `spawnSpread` | `go f(*args)` 末位展开经 SPAWN flags 透传 |
+| `nestedSpawn` | 子 G 再 spawn 孙 G（非主 G 中途切 G） |
+| `abandonedGeneratorSurvives` | 子 G 留帧而死后，其上创建的生成器仍可在主 G 推进 |
 | `cancelCaught` | 目标 G 在 try 内捕获 CancelledError；完成后 cancel 返回 false |
 | `cancelUncaught` | 未捕获取消 → FAILED(CancelledError)，主 G await 重抛可捕获 |
 | `cancelAsyncFutureFalse` | async Future / 已完成 → false；非 Future → TypeError 槽 |
@@ -3383,6 +3540,9 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
   （前拨无害——循环按单调钟复核）。本机未编译该分支；Linux 门禁前可改 `pthread_condattr_setclock(CLOCK_MONOTONIC)`。
 - (h) **收尾截止至多被越过"一轮循环"的时长**（`waitMs` 取自本轮开头的时刻；信息级，不影响"不早于截止退出"）。
 - (i) **`failDeadlock` 报错路径无端到端覆盖**: T029 脚本层不可达（主 G 已死且无可运行时循环先于死锁判定退出）——T030 的 `deadlock.ms` 接入。
+- (j) **主 G `await` 一个永不结束的子 G = 进程不退出**（与 Go 一致: 对方在跑不算死锁）——`MS_BG_WAIT_MS` 只在主 G 结束后起算；需要超时的脚本归 T032 timers。
+- (k) **Future settle 不发信号**，依赖"settle 只发生在目标 G 死亡路径 ⇒ `msWorkerRun` 随后 broadcast"这一不变式（`future.c` 已注明）——T031 的 `.then` / 回调链若引入非死亡的 settle 路径，必须自带唤醒。
+- (l) **`OP_SPAWN` 布局变更未再 bump `MS_COMPILER_VERSION`**: 版本 2 为本分支引入，无"版本 2 但不含 SPAWN/AWAIT"的已发布产物；"新编译器产物 + 旧二进制"的前向不兼容不在版本号拦截范围。
 ```
 
 - [ ] **Step 5.7: 提交文档**

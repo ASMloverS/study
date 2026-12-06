@@ -59,7 +59,8 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   DEAD G 结构体仍留 `allG`（T028 计数类单测依赖）。
 - **（16）版本与快照**: `MS_COMPILER_VERSION` 1 → 2（SPAWN 操作数变更，T025"改指令编码必须 bump"）；`.bc` 快照重跑
   （实际仅含函数与调用的 `21-bc-05` 变化）；`test_compiler_basic.c` 精确指令序列断言与 `trace_dump.out` 金样随插桩同步（严格度不变）；
-  conformance `05-func-await-toplevel` 期望由"编译错 3"改为"运行错 1 + `undefined name 'f'`"。
+  conformance `05-func-await-toplevel` 期望由"编译错 3"改为"运行错 1 + `undefined name 'f'`"。`OP_SPAWN` 布局变更（Task 2）不再 bump:
+  版本 2 是本分支 Task 1 才引入的，不存在"版本 2 但不含 SPAWN / AWAIT"的已发布产物。
 - **（17）G 的结束判定 = 入口帧弹出 ∨ 错误槽已置**（实现期发现）: 直写槽错误（`OP_INHERIT_INIT` 的 SyntaxError 等）只置
   `hasError`、不 unwind 而留帧返回——若按"帧未弹尽"误判为让出，会入队 → 取走 → PRE_DISPATCH 见错即退 → 再入队而死循环；
   让出 / 挂起路径经 PRE_DISPATCH 把关必无错误，故"带错误返回"恒为结束（T028 `msWorkerRun` 无条件置 DEAD 的语义保持）。
@@ -236,6 +237,9 @@ int32_t msSchedStatsLine(MsSched* s, char* buf, int32_t cap);  // "sched: runnab
 | `bytecodeGOnWorkerThread` | worker 线程持 vmLock 运行字节码 G（跨线程 enter / leave）的确定性用例 |
 | `goRequiresCall` | `go x` 编译错；`OP_SPAWN` 反汇编含 argc |
 | `deadGUpvaluesClosed` | 留帧而死的后台 G（直写槽错误）：开放 upvalue 先闭合再回收栈，逃逸闭包仍读到 7 |
+| `spawnSpread` | `go f(*args)` 末位展开经 SPAWN flags 透传 |
+| `nestedSpawn` | 子 G 再 spawn 孙 G（非主 G 中途切 G） |
+| `abandonedGeneratorSurvives` | 子 G 留帧而死后，其上创建的生成器仍可在主 G 推进 |
 
 fixtures `tests/fixtures/go/`: `basic`（42）、`preempt`（两热循环 `200000 200000`）、`spawn_storm`（328350）、
 `isolation`（`.env MS_BG_WAIT_MS=2000`；stdout `main done`、`.err` 针 `ValueError: boom`、退出码 0）、
