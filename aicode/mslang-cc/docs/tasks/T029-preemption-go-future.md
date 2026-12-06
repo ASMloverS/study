@@ -124,7 +124,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - **`vm.c` 高于基线 +54**（2761 → 2815；严格诊断数 2623 → 2674，+51）: 全部落在 `OPCODE` 分发区与 `dispatchExit` 块——clang-format 的整文件输出会把该区整体去缩进，区内每一行均被判违规（T027 的 "+7 已裁决接受"、T028 的 "+40" 为同一伪影）。T029 新增 / 改动行里与 clang-format 输出 `diff -w` 有差异的仅 3 处（`msFutureInit` 尾注释对齐、`msVmRunFrames` 入口注释折行、`SET_HANDLER(OP_SPAWN / OP_AWAIT)` 尾注释对齐），已修；修后 T029 行与 clang-format 输出 `diff -w` 零差异，基线行未重排。
 - **格式度量补充**（T028 三坑之外）: 计划脚本按 `error:` 行计数，而 `clang-format --dry-run` 的每条诊断还会回显违规源码行，源码里的 `RuntimeError:` 同样命中（PowerShell `-match` 不区分大小写）——`vm.c` 的绝对值因此多计 138（基线）/ 141（现在）行。base 与 now 同口径、差值可比；引用绝对数时宜用严格诊断数（仅计 `文件:行:列: error:` 行，18 文件合计 2840 → 2890）。
 - 稳定性: `go_future` / `sched` / `shape_ic` / `gc_mark` 各 30 轮（6 轮 × 30）、`go` fixtures 20 轮（3 轮 × 20）`--repeat until-fail` 0 失败 0 超时（格式化前的树与最终树均含）。
-- 时间片粒度（统计口径）: `fixture_go_preempt` 下 `MS_VM_STATS=1` 的 `sched:` 行 `slice_us=231–247`（最终 `cl` Debug 构建，11 次，均值 ≈238；`yields` 393–400）。即一个预算周期（1000 次 `CHECK_SAFEPOINT`，`MS_SAFEPOINT_BUDGET`）在本机 Debug MSVC 下实测 ≈ 0.24ms——比 §4 DoD 与 `sched.h` 注释中"~1ms 量级"的表述细约 4 倍（粒度更细，对"不阻塞其他 G"只会更有利；预算常量保留 1000，`sched.h` 的注释已按实测改写）。
+- 时间片粒度（统计口径）: `fixture_go_preempt` 下 `MS_VM_STATS=1` 的 `sched:` 行 `slice_us=231–247`（最终 `cl` Debug 构建，11 次，均值 ≈238；`yields` 393–400）。即一个预算周期（1000 次 `CHECK_SAFEPOINT`，`MS_SAFEPOINT_BUDGET`）在本机 Debug MSVC 下实测 ≈ 0.24ms——比 §4 DoD 的"~1ms"目标细约 4 倍（粒度更细，对"不阻塞其他 G"只会更有利；预算常量保留 1000，`sched.h` 的注释已按实测改写）。
 - ASan + UBSan（本机手工配置，T028 口径）: 全量 215/215（53.5s）、`=2` + `MS_GC_YOUNG_KB=4` 215/215（59.1s）、`MS_GC_STRESS=1` 子集 8/8（21.8s），0 份报告（三份 `LastTest.log` 中 `AddressSanitizer` / `UndefinedBehaviorSanitizer` / `runtime error:` 标记均为 0）；格式化前的树与最终树各跑一遍，结果相同。
 - 未验证: Linux / macOS 构建（含 POSIX 分支的 `platCondTimedWait`）；Release 构建时长；死锁报错路径的端到端（T030）。
 
@@ -146,5 +146,5 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 - (m) **匿名函数帧在 traceback 里函数名为空**（`at  (file:line)`）: T023 既有行为（匿名 chunk 的 `nameLen == 0`），非 T029 引入；go 入口 thunk 帧则显示为 `at go (file:line)`。可作为后续打磨项（`<anonymous>` 占位）。
 - (n) **traceback 的源码行 `^` 指示假定错误发生在入口文件**（T023 遗留的单文件假设）: 被导入模块里的错误会按"入口源码 × 最内层帧行号"打印错位的源码行（如 `modules/go_await_init` 指向入口文件第 3 行）。
 - (o) **T031 引入函数级 await 后的 traceback 扇出**: ruling 10 下每一层失败 Future 都打印一份完整 traceback——语义正确，届时复核用户体验（同一底层错误 N 份 trace）。
-- (p) **新 G 以满预算起步的副作用**: 所有新建 G（不限于 `go`）的首次让出 / 取消 / 截止判定点在约一个预算周期之后（Debug MSVC 注释口径 ≈ 1ms；本机实测 ≈ 0.24ms，见验证口径）——首时间片上限随之变为"一个预算 + 入口前的直线代码"；与主 G 自 `msVmInit` 起的行为一致。
+- (p) **新 G 以满预算起步的副作用**: 所有新建 G（不限于 `go`）的首次让出 / 取消 / 截止判定点在约一个预算周期之后（设计目标 ~1ms；本机 Debug MSVC 实测 ≈ 0.24ms，见验证口径）——首时间片上限随之变为"一个预算 + 入口前的直线代码"；与主 G 自 `msVmInit` 起的行为一致。
 - (q) **`finishBytecodeG` 内两处冗余判空**（顶部已按 `g->future == NULL` 早退）: 无行为影响，留待 T031 改动该函数时顺手清理。
