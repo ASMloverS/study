@@ -3375,13 +3375,45 @@ static const struct {
 };
 ```
 
-`msBuiltinLibLookup` 与 `msBuiltinLibBuild` 的 `for (int32_t i = 0; kBuiltinLibs[i].name != NULL; i++) {` 之后各插入
+`msBuiltinLibLookup` 与 `msBuiltinLibBuild` 的 `for` 行（既有代码为 `for (int i = 0; kBuiltinLibs[i].name != NULL; i++) {`——循环变量类型
+保持原样，勿改为 `int32_t`）之后各插入
 
 ```c
     if (kBuiltinLibs[i].debugOnly && !runtimeDebugEnabled()) {
       continue;  // 调试面未开启：视同不存在（import 走后续解析级 → ImportError）
     }
 ```
+
+- [ ] **Step 4.2b: 新 G 以满预算起步**（实现期发现——Step 4.3 的 `cancelCaught` / `fixture_go_cancel` 恒定失败）
+
+**现象**: 计划脚本里 `print(runtime.cancel(j))` 紧跟 `go`，主 G 持 `vmLock` 直到 `await` 挂起——子 G 首次运行时取消标记已置位。
+新 G 的 ctx 全零 ⇒ 预算为 0 ⇒ **函数入口的第一条 `OP_CHECK_SAFEPOINT` 即判定**（`--0 <= 0`），而入口检查点先于函数体内的 `try`
+建立 ⇒ CancelledError uncaught ⇒ Future FAILED ⇒ 主 G 的 `await j` 重抛死亡。
+
+**裁决**: 这是语义缺陷而非测试问题——spec 裁决 11 明写"≤ ~1000 个 safepoint，故 `try { while … }` 可捕获"，预算为 0 起步使该
+承诺对刚创建的 G 恰好不成立。修法: **新 G 以满预算起步**（与主 G 一致——主 G 自 `msVmInit` 起 `safepointBudget =
+MS_SAFEPOINT_BUDGET`），首个判定点落在约一个预算周期之后（即函数体进入 `try` 之后的循环检查点）；测试脚本一字不改。
+代价: 直线短代码的 G 可能在投递前正常结束——协作式取消的既定语义（"投递有 ≤ 一个预算周期的延迟"），记入任务书。
+
+(a) `src/sched/sched.h`——在 `#define MS_RUNQ_CAP 256          // 本地 runq 容量（满则旧半队溢入全局 runq）` 之后插入
+
+```c
+#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 预算（Debug MSVC ≈ 1ms 量级；耗尽时求值一次让出 / 取消判定）——新 G 以满预算起步
+```
+
+(b) `src/vm/vm.c`——删除 `#define MS_SAFEPOINT_BUDGET 1000  // CHECK_SAFEPOINT 预算（Debug MSVC ≈ 1ms 量级；耗尽时求值一次让出 / 取消判定，T029）`
+这一行（常量移至 `sched/sched.h`；`vm.c` 已包含该头）。
+
+(c) `src/sched/sched.c` `msGNew`——在 `  g->ctx.errLine = -1;  // T029：换出态错误槽自创建即"无错误"基线（同 msVmInit）——首次换入得到的才是干净槽`
+之后插入
+
+```c
+  g->ctx.safepointBudget = MS_SAFEPOINT_BUDGET;  // T029：新 G 以满预算起步（同主 G）——首个判定点在约一个预算周期之后，
+                                                 // 刚 spawn 即被取消的 G 其 CancelledError 落在函数体入 try 之后的循环检查点
+```
+
+Run: `cmake --build build`，然后 `ctest --test-dir build -R "^go_future$|fixture_go_cancel" --output-on-failure`
+Expected: `go_future` 30/30、`fixture_go_cancel` 通过。
 
 - [ ] **Step 4.3: 跑绿 + 全量 + 提交**
 
@@ -3514,7 +3546,7 @@ Expected: 每个文件 `now ≤ base`。超出者: 仅对落在 T029 新增 / �
 - **go 入口 = thunk 帧**（`[CALL argc flags][RETURN]`）: 复用 OP_CALL 全部分支；`OP_SPAWN` 布局 `OPL_NONE → OPL_U8_U8`；`MS_COMPILER_VERSION` 1 → 2。
 - **Future = `MS_OBJ_FUTURE` 堆对象**；`g->future` 为 GC root，G 死亡即清；T028 遗留 (c) 即死即收（非主 G）。
 - **await 最小形态 = join**；嵌套层 PENDING await → RuntimeError（T031 解除）；后台 G uncaught 死亡时即时经钩子打印 traceback（`ms.c` 复用彩色形态）。
-- **cancel 投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ 一个预算周期；`try` 内可捕获）；不唤醒 WAITING 的 G（T030）。
+- **cancel 投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ 一个预算周期；`try` 内可捕获）；新 G 以满预算起步（否则函数入口的首个检查点先于 `try` 即判定）；不唤醒 WAITING 的 G（T030）。
 - **`runtime` 经 `MS_RUNTIME_DEBUG` 非空门控**可 `import "runtime"`（仅 `cancel` / `goroutineStats`）；`MS_BG_WAIT_MS` → `backgroundWaitMs`（收尾截止）。
 - **goroutineStats 埋点**: `msSchedStatsLine()`；`MS_VM_STATS` 新增 `sched:` 行（含平均时间片 µs = DoD"预算粒度 ~1ms（统计口径）"证据）。
 - **最外层 `entry` 恒为 G 基底帧**（评审跟进）: 让出后重入时 `frameCount` 可能 > 1，若以当前 `frameCount` 为 entry，异常 unwind 会在重入深度处截断（外层帧的 catch / defer 被跳过）。
@@ -3607,7 +3639,7 @@ conformance: `05-func-await-toplevel` 期望由编译错 3 改为运行错 1（`
 
 - (a) **多 mutator 真并行未做**（本任务裁决）: per-worker 活寄存器、多 mutator STW 握手、nursery 分区、共享结构加锁、`MsValue` 槽原子性——另立任务；届时 `vmLock` 退化为局部锁，时间片让出机制保留。
 - (b) **嵌套层不可抢占 / 不可挂起**: 原生回调、模块 init、生成器恢复内的热循环返回最外层前不让出；嵌套层 PENDING await 报 RuntimeError（`fixture_modules_go_await_init`）——T031 解除。
-- (c) **取消不唤醒 WAITING 的 G**，投递有 ≤ 一个预算周期的延迟——唤醒式取消随 T030 票据撤销。
+- (c) **取消不唤醒 WAITING 的 G**，投递有 ≤ 一个预算周期的延迟——唤醒式取消随 T030 票据撤销。协作式取消: 直线短代码（无 ≥ 一个预算周期的循环）的 G 可能在投递前正常结束，`runtime.cancel` 返回 `true` 并不保证生效。
 - (d) **Future 仅最小形态**: 无 `.then/.catch/all/race`；失败 Future 在 G 死亡时即时打印（无收尾扫描表）——T031。
 - (e) **`runtime` 为调试面**（`MS_RUNTIME_DEBUG` 门控）——T036 公开并移除门控。
 - (f) **trace 项解析有两份**: `msVmPrintUncaught`（VM 层缺省形态）与 `tools/ms.c` 的彩色形态——后续可统一到 VM 层。

@@ -47,7 +47,9 @@ Future 对象基础（state/result/err/waiters；await 最小形态 = join）、
   主 G uncaught → 退出码 1（不变）。失败 Future 被 await 时再次重抛（两条 traceback 属预期）。
 - **（11）cancel**（08 §7）: PENDING 的 go-Future → 置目标 G 取消标记返回 `true`；async-Future / 已完成 → `false`；
   非 Future → TypeError。**投递点 = 目标 G 下一预算耗尽的 CHECK_SAFEPOINT**（≤ ~1000 个 safepoint，故
-  `try { while … }` 可捕获 CancelledError）；不唤醒 WAITING 的 G（唤醒式取消随 T030 票据撤销）。
+  `try { while … }` 可捕获 CancelledError）。**新 G 以满预算起步**（同主 G——实现期发现: ctx 全零 ⇒ 预算 0 ⇒ 函数入口的首个
+  检查点即判定，先于函数体内的 `try`，刚 spawn 即被取消的 G 只会 uncaught），首个判定点落在函数体入 try 之后的循环检查点；
+  直线短代码的 G 可能在投递前正常结束（协作式取消的既定语义）。不唤醒 WAITING 的 G（唤醒式取消随 T030 票据撤销）。
 - **（12）`runtime` 经环境变量暴露**: `MS_RUNTIME_DEBUG` 非空时 `import "runtime"` 可用，仅 `cancel(fut)`、
   `goroutineStats()`（返回一行 string）；对外模块归 T036。
 - **（13）`MS_BG_WAIT_MS`**（十进制 ms；≤ 0 / 非法 = 0）→ `sched->backgroundWaitMs`：主 G 结束后至多等 N ms
