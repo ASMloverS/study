@@ -674,7 +674,9 @@ TEST(goRequiresCall) {  // go 只作用于调用表达式（go x 编译错）；
   free(r2.out);
   AstArena arena;
   Chunk c;
-  if (compileSrc("func f(a) {\n    return a\n}\nvar j = go f(1)\n", &c, &arena)) {
+  const bool okc = compileSrc("func f(a) {\n    return a\n}\nvar j = go f(1)\n", &c, &arena);
+  EXPECT(ctx, okc);  // 正向分支不得静默跳过
+  if (okc) {
     FILE* dis = tmpfile();
     compilerDisasm(&c, dis);
     char* text = slurpTmp(dis);
@@ -725,6 +727,90 @@ TEST(deadGUpvaluesClosed) {  // 直写槽错误（MRO 冲突，不 unwind）留�
   goRunFree(&g);
 }
 
+TEST(spawnSpread) {  // go f(*args)：末位 * 展开经 SPAWN 的 flags 位透传给 thunk 的 CALL
+  GoRun g;
+  goRunInit(&g,
+            "func add(a, b) {\n"
+            "    return a + b\n"
+            "}\n"
+            "var args = [3, 4]\n"
+            "var j = go add(*args)\n"
+            "print(await j)\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "7\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+
+TEST(nestedSpawn) {  // 子 G 在自己的 dispatch 循环里再 spawn 孙 G（非主 G 中途切 G）；Future 经全局交回主 G
+  GoRun g;
+  goRunInit(&g,
+            "var inner = nil\n"
+            "var j = go func() {\n"
+            "    inner = go func() { return 41 }()\n"
+            "    return 1\n"
+            "}()\n"
+            "await j\n"
+            "print(await inner)\n"
+            "print(\"done\")\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "41\ndone\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+    EXPECT_EQ(ctx, 2, (int32_t)g.vm.sched->spawnCount);
+  }
+  goRunFree(&g);
+}
+
+TEST(abandonedGeneratorSurvives) {  // 子 G 上创建的生成器在子 G 留帧而死后仍可在主 G 推进（协程挂起栈是独立副本）
+  GoRun g;
+  goRunInit(&g,
+            "var co = nil\n"
+            "func work() {\n"
+            "    co = nums()\n"
+            "    class X {\n"
+            "    }\n"
+            "    class Y {\n"
+            "    }\n"
+            "    class A : X, Y {\n"
+            "    }\n"
+            "    class B : Y, X {\n"
+            "    }\n"
+            "    class C : A, B {\n"
+            "    }\n"
+            "}\n"
+            "func* nums() {\n"
+            "    var n = 5\n"
+            "    yield n\n"
+            "    yield 6\n"
+            "}\n"
+            "var j = go work()\n"
+            "try {\n"
+            "    await j\n"
+            "    print(\"not reached\")\n"
+            "} catch e {\n"
+            "    print(\"caught\")\n"
+            "}\n"
+            "print(next(co), next(co))\n");
+  EXPECT(ctx, g.ok);
+  if (g.ok) {
+    msVmRun(&g.vm, &g.c);
+    char* out = goOut(&g);
+    EXPECT_STREQ(ctx, "caught\n5 6\n", out);
+    free(out);
+    EXPECT(ctx, !g.vm.hasError);
+  }
+  goRunFree(&g);
+}
+
 int main(int argc, char** argv) {
   TestCtx ctx = {0};
   int only = argc > 1 ? atoi(argv[1]) : -1;
@@ -753,6 +839,9 @@ int main(int argc, char** argv) {
       preemptInterleave,
       goRequiresCall,
       deadGUpvaluesClosed,
+      spawnSpread,
+      nestedSpawn,
+      abandonedGeneratorSurvives,
   };
   int total = (int)(sizeof(tests) / sizeof(tests[0]));
   for (int i = 0; i < total; i++) {

@@ -40,6 +40,8 @@ bool msIsFuture(const MsValue* v) { return v->kind == MS_VAL_OBJ && v->as.obj->t
 
 static void futureSettle(MsVM* vm, MsM* m, MsObjFuture* fut, MsFutureState state, const MsValue* value) {
   MS_ASSERT(fut->state == MS_FUT_PENDING);  // 完成方唯一：目标 G 死亡时所在的 worker
+  // 唤醒不变式（T031 接入 .then / 回调链前必读）：本函数不 signal——settle 只发生在目标 G 的死亡路径，msWorkerRun 随后
+  // completedCount++ 并 broadcast；若将来引入非死亡的 settle 路径，必须自带唤醒
   msWriteBarrier(vm, &fut->head, state == MS_FUT_DONE ? &fut->result : &fut->err, *value);
   fut->state = (ms_u8)state;
   for (int32_t i = 0; i < fut->waiterCount; i++) {  // 完成方逐一唤醒（24 §7）
